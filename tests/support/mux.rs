@@ -21,6 +21,10 @@ pub(crate) fn tcp(
     encode_packet(6, 2, 1, 0, &header).unwrap()
 }
 
+pub(crate) fn syn_ack(source: u16, destination: u16) -> Vec<u8> {
+    tcp(source, destination, 0, 1, 0x12, &[])
+}
+
 pub(crate) fn version_packet() -> Vec<u8> {
     encode_packet(0, 0, 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
 }

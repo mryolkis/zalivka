@@ -4,7 +4,8 @@
 //! native APIs and platform selection belong here.
 #[cfg(feature = "gui")]
 mod desktop;
-pub(crate) mod drivers;
+#[doc(hidden)]
+pub mod drivers;
 mod localization;
 #[cfg(windows)]
 pub(crate) mod logging;
@@ -30,3 +31,8 @@ pub use desktop::{attach_parent_console, system_font};
 pub(crate) use localization::system_languages;
 pub(crate) use paths::available_space;
 pub use paths::{app_directory, config_directory};
+
+/// Decode complete little-endian UTF-16 code units from a byte buffer.
+fn utf16_le(bytes: &[u8]) -> Vec<u16> {
+    bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect()
+}

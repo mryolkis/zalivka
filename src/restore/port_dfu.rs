@@ -50,12 +50,7 @@ pub(super) fn boot(
     }
     let usb = RecoveryUsb::wait_at_port(&topology, hardware)
         .context("Port DFU did not reconnect as SoC DFU; check the model's DFU port: https://support.apple.com/120694")?;
-    crate::log!(
-        Info,
-        "boot",
-        "SoC DFU connected, ECID {:016x}",
-        usb.info.ecid
-    );
+    crate::log!(Info, "boot", "SoC DFU connected, ECID {:016x}", usb.info.ecid);
     Ok(usb)
 }
 
@@ -63,25 +58,19 @@ fn request(device: &crate::device::DeviceInfo, identity: &Identity) -> Result<Va
     ensure!(device.mode == Mode::PortDfu, "expected Port DFU");
     ensure!(!device.ap_nonce.is_empty(), "Port DFU nonce is unavailable");
     let mut fields = tss::host_fields();
-    for (suffix, actual) in [
-        ("ChipID", u64::from(device.chip_id)),
-        ("BoardID", u64::from(device.board_id)),
-    ] {
+    for (suffix, actual) in
+        [("ChipID", u64::from(device.chip_id)), ("BoardID", u64::from(device.board_id))]
+    {
         let key = format!("USBPortController1,{suffix}");
         ensure!(
-            wire::number(wire::get(&identity.value, &[&key])?)? == actual,
+            wire::number_at(&identity.value, &[&key])? == actual,
             "Port DFU {suffix} differs from the firmware; check the DFU USB port"
         );
         fields.insert(key, actual.into());
     }
-    let domain = wire::number(wire::get(
-        &identity.value,
-        &["USBPortController1,SecurityDomain"],
-    )?)?;
+    let domain = wire::number_at(&identity.value, &["USBPortController1,SecurityDomain"])?;
     ensure!(
-        device
-            .security_domain
-            .is_none_or(|actual| u64::from(actual) == domain),
+        device.security_domain.is_none_or(|actual| u64::from(actual) == domain),
         "Port DFU security domain differs from firmware"
     );
     fields.insert("USBPortController1,SecurityDomain".into(), domain.into());
@@ -89,22 +78,15 @@ fn request(device: &crate::device::DeviceInfo, identity: &Identity) -> Result<Va
     fields.extend([
         ("@USBPortController1,Ticket".into(), true.into()),
         ("USBPortController1,ECID".into(), device.ecid.into()),
-        (
-            "USBPortController1,SecurityMode".into(),
-            (fuse & 1 != 0).into(),
-        ),
-        (
-            "USBPortController1,ProductionMode".into(),
-            (fuse & 2 != 0).into(),
-        ),
+        ("USBPortController1,SecurityMode".into(), (fuse & 1 != 0).into()),
+        ("USBPortController1,ProductionMode".into(), (fuse & 2 != 0).into()),
         // Port DFU exposes the controller nonce in reverse byte order.
         (
             "USBPortController1,Nonce".into(),
             Value::Data(device.ap_nonce.iter().rev().copied().collect()),
         ),
     ]);
-    let mut component =
-        wire::dictionary(wire::get(&identity.value, &["Manifest", FIRMWARE])?)?.clone();
+    let mut component = wire::dictionary_at(&identity.value, &["Manifest", FIRMWARE])?.clone();
     component.remove("Info");
     ensure!(
         component
@@ -119,10 +101,7 @@ fn request(device: &crate::device::DeviceInfo, identity: &Identity) -> Result<Va
 
 fn be32(bytes: &[u8], offset: usize) -> Result<usize> {
     Ok(u32::from_be_bytes(
-        bytes
-            .get(offset..offset + 4)
-            .context("truncated UARP field")?
-            .try_into()?,
+        bytes.get(offset..offset + 4).context("truncated UARP field")?.try_into()?,
     ) as usize)
 }
 
@@ -157,9 +136,7 @@ fn unarchive(archive: &Value) -> Result<Value> {
             let index = usize::try_from(uid.get())?;
             ensure!(active.insert(index), "cyclic UARP archive reference");
             let value = resolve(
-                objects
-                    .get(index)
-                    .context("UARP archive reference outside object table")?,
+                objects.get(index).context("UARP archive reference outside object table")?,
                 objects,
                 active,
                 remaining,
@@ -174,22 +151,14 @@ fn unarchive(archive: &Value) -> Result<Value> {
                 .and_then(Value::as_array)
                 .context("unsupported UARP archive object")?;
             if let Some(keys) = fields.get("NS.keys") {
-                let keys = keys
-                    .as_array()
-                    .context("invalid archived dictionary keys")?;
-                ensure!(
-                    keys.len() == values.len(),
-                    "UARP archived dictionary size mismatch"
-                );
+                let keys = keys.as_array().context("invalid archived dictionary keys")?;
+                ensure!(keys.len() == values.len(), "UARP archived dictionary size mismatch");
                 let mut out = plist::Dictionary::new();
                 for (key, value) in keys.iter().zip(values) {
                     let key = resolve(key, objects, active, remaining, depth + 1)?
                         .into_string()
                         .context("non-string UARP dictionary key")?;
-                    ensure!(
-                        !out.contains_key(&key),
-                        "duplicate UARP dictionary key {key}"
-                    );
+                    ensure!(!out.contains_key(&key), "duplicate UARP dictionary key {key}");
                     out.insert(key, resolve(value, objects, active, remaining, depth + 1)?);
                 }
                 return Ok(Value::Dictionary(out));
@@ -200,10 +169,7 @@ fn unarchive(archive: &Value) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Array);
         }
-        ensure!(
-            !matches!(value, Value::Array(_)),
-            "unsupported raw UARP archive array"
-        );
+        ensure!(!matches!(value, Value::Array(_)), "unsupported raw UARP archive array");
         Ok(value.clone())
     }
     resolve(
@@ -222,30 +188,9 @@ struct Payloads<'a> {
     version: u32,
 }
 
-fn payloads(bytes: &[u8], board: u64, revision: u64) -> Result<Payloads<'_>> {
-    ensure!(
-        bytes.len() <= 32 * 1024 * 1024,
-        "Ace3 UARP exceeds size limit"
-    );
-    ensure!(
-        be32(bytes, 0)? == 2 && be32(bytes, 4)? == 44,
-        "unsupported Ace3 UARP format"
-    );
-    let start = be32(bytes, 36)?;
-    let end = start
-        .checked_add(be32(bytes, 40)?)
-        .context("UARP index overflow")?;
-    let metadata_offset = be32(bytes, 8)?;
-    ensure!(
-        start >= 44 && end <= metadata_offset && metadata_offset <= bytes.len(),
-        "invalid UARP index or metadata range"
-    );
-    // Reuse the container validator for row sizes, payload bounds and overlap.
-    crate::firmware::payload_ranges(bytes, bytes.len() as u64)?;
-    let archive = wire::decode_plist(&bytes[metadata_offset..])?;
-    let metadata = unarchive(&archive)?;
+fn payload_tags(metadata: &Value, board: u64, revision: u64) -> Result<[&str; 3]> {
     let mut selection = None;
-    for payload in wire::get(&metadata, &["SuperBinary Payloads"])?
+    for payload in wire::get(metadata, &["SuperBinary Payloads"])?
         .as_array()
         .context("invalid SuperBinary Payloads")?
     {
@@ -257,84 +202,87 @@ fn payloads(bytes: &[u8], board: u64, revision: u64) -> Result<Payloads<'_>> {
         {
             continue;
         }
-        if wire::number(wire::get(meta, &["Personalization Board ID (64 bits)"])?)? != board {
+        if wire::number_at(meta, &["Personalization Board ID (64 bits)"])? != board {
             continue;
         }
         for matching in wire::get(meta, &["Personalization Matching Data"])?
             .as_array()
             .context("invalid UARP matching data")?
         {
-            let min = wire::number(wire::get(
+            let min = wire::number_at(
                 matching,
                 &["Personalization Matching Data Product Revision Minimum"],
-            )?)?;
-            let max = wire::number(wire::get(
+            )?;
+            let max = wire::number_at(
                 matching,
                 &["Personalization Matching Data Product Revision Maximum"],
-            )?)?;
+            )?;
             ensure!(min <= max, "invalid UARP product revision range");
             if !(min..=max).contains(&revision) {
                 continue;
             }
             ensure!(selection.is_none(), "ambiguous UARP board/revision match");
             let tags = wire::string(matching, &["Personalization Matching Data Payload Tags"])?;
-            let (patch, config) = tags
-                .split_once(',')
-                .context("unsupported Ace3 payload composition")?;
-            let dl = wire::string(payload, &["Payload 4CC"])?;
+            let (patch, config) =
+                tags.split_once(',').context("unsupported Ace3 payload composition")?;
+            let digest_list = wire::string(payload, &["Payload 4CC"])?;
             ensure!(
-                [patch, config, dl]
-                    .iter()
-                    .all(|s| s.len() == 4 && s.is_ascii()),
+                [patch, config, digest_list].iter().all(|s| s.len() == 4 && s.is_ascii()),
                 "invalid Ace3 payload tags"
             );
             ensure!(
-                patch != config && patch != dl && config != dl,
+                patch != config && patch != digest_list && config != digest_list,
                 "duplicate Ace3 payload roles"
             );
-            selection = Some((patch, config, dl));
+            selection = Some([patch, config, digest_list]);
         }
     }
-    let (patch, config, dl) =
-        selection.context("Ace3 UARP has no matching board and product revision")?;
+    selection.context("Ace3 UARP has no matching board and product revision")
+}
+
+fn patch_version(row: &[u8]) -> Result<u32> {
+    let major = be32(row, 8)?;
+    let minor = be32(row, 12)?;
+    let patch = be32(row, 16)?;
+    let release = if major >= 0xe00 { 0xe00 } else { 0 };
+    let major = major - release;
+    ensure!(major <= 99 && minor <= 999 && patch <= 99, "unsupported Ace3 firmware version");
+    let bcd = |n: usize| (n / 100) * 256 + ((n / 10) % 10) * 16 + n % 10;
+    Ok((((bcd(major) | release) << 20) | (bcd(minor) << 8) | bcd(patch)) as u32)
+}
+
+fn payloads(bytes: &[u8], board: u64, revision: u64) -> Result<Payloads<'_>> {
+    ensure!(bytes.len() <= 32 * 1024 * 1024, "Ace3 UARP exceeds size limit");
+    ensure!(be32(bytes, 0)? == 2 && be32(bytes, 4)? == 44, "unsupported Ace3 UARP format");
+    let start = be32(bytes, 36)?;
+    let end = start.checked_add(be32(bytes, 40)?).context("UARP index overflow")?;
+    let metadata_offset = be32(bytes, 8)?;
+    ensure!(
+        start >= 44 && end <= metadata_offset && metadata_offset <= bytes.len(),
+        "invalid UARP index or metadata range"
+    );
+    // Reuse the container validator for row sizes, payload bounds and overlap.
+    crate::firmware::payload_ranges(bytes, bytes.len() as u64)?;
+    let archive = wire::decode_plist(&bytes[metadata_offset..])?;
+    let metadata = unarchive(&archive)?;
+    let tags = payload_tags(&metadata, board, revision)?;
     let mut selected = [None; 3];
     let mut version = None;
-    let mut position = start;
-    while position < end {
-        let row = &bytes[position..end];
-        let size = be32(row, 0)?;
-        ensure!(size >= 40 && size <= row.len(), "invalid Ace3 UARP row");
-        let offset = be32(row, 32)?;
-        let length = be32(row, 36)?;
-        for (i, tag) in [patch, config, dl].iter().enumerate() {
-            if row.get(4..8) == Some(tag.as_bytes()) {
-                ensure!(selected[i].is_none(), "duplicate Ace3 payload {tag}");
-                let last = offset
-                    .checked_add(length)
-                    .context("Ace3 payload range overflow")?;
-                ensure!(
-                    offset >= end && last <= metadata_offset && length > 0,
-                    "invalid Ace3 payload range"
-                );
-                selected[i] = Some(&bytes[offset..last]);
-                if i == 0 {
-                    let major = be32(row, 8)?;
-                    let minor = be32(row, 12)?;
-                    let patch = be32(row, 16)?;
-                    let release = if major >= 0xe00 { 0xe00 } else { 0 };
-                    let major = major - release;
-                    ensure!(
-                        major <= 99 && minor <= 999 && patch <= 99,
-                        "unsupported Ace3 firmware version"
-                    );
-                    let bcd = |n: usize| (n / 100) * 256 + ((n / 10) % 10) * 16 + n % 10;
-                    version = Some(
-                        (((bcd(major) | release) << 20) | (bcd(minor) << 8) | bcd(patch)) as u32,
-                    );
-                }
-            }
+    let mut rows = &bytes[start..end];
+    while !rows.is_empty() {
+        let (row, range) = crate::firmware::take_uarp_row(&mut rows)?;
+        let Some(index) = tags.iter().position(|tag| &row[4..8] == tag.as_bytes()) else {
+            continue;
+        };
+        ensure!(selected[index].is_none(), "duplicate Ace3 payload {}", tags[index]);
+        ensure!(
+            range.start >= end as u64 && range.end <= metadata_offset as u64 && !range.is_empty(),
+            "invalid Ace3 payload range"
+        );
+        selected[index] = Some(&bytes[range.start as usize..range.end as usize]);
+        if index == 0 {
+            version = Some(patch_version(row)?);
         }
-        position += size;
     }
     let [patch, config, digest_list] = selected.map(|v| v.context("missing Ace3 payload"));
     Ok(Payloads {
@@ -346,15 +294,10 @@ fn payloads(bytes: &[u8], board: u64, revision: u64) -> Result<Payloads<'_>> {
 }
 
 fn binary(payloads: Payloads<'_>, ticket: &[u8]) -> Result<Vec<u8>> {
-    let parts = [
-        payloads.patch,
-        payloads.config,
-        ticket,
-        payloads.digest_list,
-    ];
-    let size = parts.iter().try_fold(64usize, |n, p| {
-        n.checked_add(p.len()).context("Ace3 size overflow")
-    })?;
+    let parts = [payloads.patch, payloads.config, ticket, payloads.digest_list];
+    let size = parts
+        .iter()
+        .try_fold(64usize, |n, p| n.checked_add(p.len()).context("Ace3 size overflow"))?;
     ensure!(
         !ticket.is_empty() && size.div_ceil(64) <= usize::from(u16::MAX),
         "Ace3 image is empty or exceeds Port DFU transfer limit"

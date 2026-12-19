@@ -31,14 +31,8 @@ fn kerberos_authenticates_http_and_fdr_tunnels() {
         "platform::unix::negotiate::tests::kerberos_authenticates_http_and_fdr_tunnels";
     if std::env::var_os("ZALIVKA_KERBEROS_READY").is_none() {
         let status = Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/kerberos.py"
-            ))
-            .env(
-                "ZALIVKA_KERBEROS_TEST_BIN",
-                std::env::current_exe().unwrap(),
-            )
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/kerberos.py"))
+            .env("ZALIVKA_KERBEROS_TEST_BIN", std::env::current_exe().unwrap())
             .env("ZALIVKA_KERBEROS_TEST_NAME", NAME)
             .status()
             .unwrap();
@@ -116,8 +110,7 @@ fn kerberos_authenticates_http_and_fdr_tunnels() {
                     stream,
                 );
                 assert!(read_header(&mut tls).starts_with("GET /ticket HTTP/1.1"));
-                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
-                    .unwrap();
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK").unwrap();
                 tls.flush().unwrap();
             } else {
                 let mut bytes = [0; 4];
@@ -131,12 +124,9 @@ fn kerberos_authenticates_http_and_fdr_tunnels() {
             let root = crate::test_net::localhost_root();
             let config = ureq::Agent::config_builder()
                 .proxy(None)
-                .tls_config(crate::net::tls_config(
-                    ureq::tls::RootCerts::new_with_certs(&[ureq::tls::Certificate::from_der(
-                        root.as_ref(),
-                    )
-                    .to_owned()]),
-                ))
+                .tls_config(crate::net::tls_config(ureq::tls::RootCerts::new_with_certs(&[
+                    ureq::tls::Certificate::from_der(root.as_ref()).to_owned(),
+                ])))
                 .build();
             let client = ureq::Agent::with_parts(
                 config.clone(),

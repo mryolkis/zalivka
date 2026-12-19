@@ -19,7 +19,7 @@ fn asr_trace_volume_stays_bounded_as_the_firmware_payload_grows() {
             .iter()
             .flat_map(|message| wire::xml(message).unwrap())
             .collect();
-            let mut handshake = tcp(12345, 1, 0, 1, 0x12, &[]);
+            let mut handshake = syn_ack(12345, 1);
             // The fixture accepts up to 16 MiB without needing additional ACKs.
             handshake[30..32].copy_from_slice(&u16::MAX.to_be_bytes());
             let mut commands = tcp(12345, 1, 1, 1, 0x10, &incoming);
@@ -39,18 +39,8 @@ fn asr_trace_volume_stays_bounded_as_the_firmware_payload_grows() {
         assert!(records.iter().any(|record| record.source == "transfer"
             && record.message.contains("complete")
             && record.message.contains("MiB/s")));
-        assert!(
-            !records
-                .iter()
-                .any(|record| record.message.contains("TX offset="))
-        );
-        assert!(
-            records
-                .iter()
-                .map(|record| record.message.len())
-                .sum::<usize>()
-                < 8192
-        );
+        assert!(!records.iter().any(|record| record.message.contains("TX offset=")));
+        assert!(records.iter().map(|record| record.message.len()).sum::<usize>() < 8192);
         record_counts.push(records.len());
     }
     assert_eq!(record_counts[0], record_counts[1]);
@@ -60,10 +50,7 @@ fn asr_trace_volume_stays_bounded_as_the_firmware_payload_grows() {
 fn asr_oob_and_checksummed_payload_work_with_fragmentation() {
     let image = vec![0xa5; 131079];
     let commands = [
-        wire::dict([
-            ("Command", "Initiate".into()),
-            ("Checksum Chunks", true.into()),
-        ]),
+        wire::dict([("Command", "Initiate".into()), ("Checksum Chunks", true.into())]),
         wire::dict([
             ("Command", "OOBData".into()),
             ("OOB Offset", 131070u64.into()),
@@ -71,18 +58,10 @@ fn asr_oob_and_checksummed_payload_work_with_fragmentation() {
         ]),
         wire::dict([("Command", "Payload".into())]),
     ];
-    let incoming = commands
-        .iter()
-        .flat_map(|c| wire::xml(c).unwrap())
-        .collect();
-    let mut stream = Duplex::new(incoming, 3);
+    let incoming = commands.iter().flat_map(|c| wire::xml(c).unwrap()).collect();
+    let mut stream = Duplex::fragmented(incoming, 3);
     asr::transfer(&mut stream, &mut Cursor::new(&image), image.len() as u64).unwrap();
-    let end = stream
-        .output
-        .windows(8)
-        .position(|w| w == b"</plist>")
-        .unwrap()
-        + 8;
+    let end = stream.output.windows(8).position(|w| w == b"</plist>").unwrap() + 8;
     let output = &stream.output[end..];
     assert_eq!(&output[..7], &image[131070..131077]);
     assert_eq!(output.len(), 7 + image.len() + 40);
@@ -90,31 +69,19 @@ fn asr_oob_and_checksummed_payload_work_with_fragmentation() {
         &output[7 + 131072..7 + 131072 + 20],
         sha1::Sha1::digest(&image[..131072]).as_slice()
     );
-    assert_eq!(
-        &output[output.len() - 20..],
-        sha1::Sha1::digest(&image[131072..]).as_slice()
-    );
+    assert_eq!(&output[output.len() - 20..], sha1::Sha1::digest(&image[131072..]).as_slice());
 }
 
 #[test]
 fn asr_keeps_checksums_in_payload_packets_instead_of_tiny_mux_writes() {
     let image: Vec<u8> = (0..131079).map(|i| (i % 251) as u8).collect();
     let commands = [
-        wire::dict([
-            ("Command", "Initiate".into()),
-            ("Checksum Chunks", true.into()),
-        ]),
+        wire::dict([("Command", "Initiate".into()), ("Checksum Chunks", true.into())]),
         wire::dict([("Command", "Payload".into())]),
     ];
-    let incoming: Vec<u8> = commands
-        .iter()
-        .flat_map(|m| wire::xml(m).unwrap())
-        .collect();
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(12345, 1, 0, 1, 0x12, &[]),
-        tcp(12345, 1, 1, 1, 0x10, &incoming),
-    ]);
+    let incoming: Vec<u8> = commands.iter().flat_map(|m| wire::xml(m).unwrap()).collect();
+    let (usb, output) =
+        mock_mux(vec![version_packet(), syn_ack(12345, 1), tcp(12345, 1, 1, 1, 0x10, &incoming)]);
     let session = Session::new(usb).unwrap();
     let mut stream = session.connect(12345).unwrap();
     asr::transfer(&mut stream, &mut Cursor::new(&image), image.len() as u64).unwrap();
@@ -148,16 +115,13 @@ fn asr_batches_keep_every_checksum_boundary_and_final_partial_block() {
         for size in [0, 131072 - 1, 131072, 4 * 131072, 5 * 131072 + 17] {
             let image: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let incoming: Vec<u8> = [
-                wire::dict([
-                    ("Command", "Initiate".into()),
-                    ("Checksum Chunks", checksum.into()),
-                ]),
+                wire::dict([("Command", "Initiate".into()), ("Checksum Chunks", checksum.into())]),
                 wire::dict([("Command", "Payload".into())]),
             ]
             .iter()
             .flat_map(|m| wire::xml(m).unwrap())
             .collect();
-            let mut stream = Duplex::new(incoming, 3);
+            let mut stream = Duplex::fragmented(incoming, 3);
             asr::transfer(&mut stream, &mut Cursor::new(&image), size as u64).unwrap();
             let mut sent = Cursor::new(&stream.output);
             wire::receive_xml(&mut sent).unwrap();
@@ -185,13 +149,8 @@ fn asr_rejects_out_of_bounds_oob_before_sending_image() {
             ("OOB Length", 2u64.into()),
         ]),
     ];
-    let mut stream = Duplex::new(
-        messages
-            .iter()
-            .flat_map(|c| wire::xml(c).unwrap())
-            .collect(),
-        512,
-    );
+    let mut stream =
+        Duplex::fragmented(messages.iter().flat_map(|c| wire::xml(c).unwrap()).collect(), 512);
     assert!(asr::transfer(&mut stream, &mut Cursor::new(vec![1; 10]), 10).is_err());
 }
 
@@ -199,10 +158,7 @@ fn asr_rejects_out_of_bounds_oob_before_sending_image() {
 fn asr_repeated_initiate_preserves_or_updates_checksum_mode() {
     let image = vec![0xa5; 33];
     for change in [None, Some(false), Some(true)] {
-        let first = wire::dict([
-            ("Command", "Initiate".into()),
-            ("Checksum Chunks", true.into()),
-        ]);
+        let first = wire::dict([("Command", "Initiate".into()), ("Checksum Chunks", true.into())]);
         let mut second = wire::dict([("Command", "Initiate".into())]);
         if let Some(mode) = change {
             second
@@ -211,46 +167,29 @@ fn asr_repeated_initiate_preserves_or_updates_checksum_mode() {
                 .insert("Checksum Chunks".into(), mode.into());
         }
         let messages = [first, second, wire::dict([("Command", "Payload".into())])];
-        let mut stream = Duplex::new(
-            messages
-                .iter()
-                .flat_map(|m| wire::xml(m).unwrap())
-                .collect(),
-            1,
-        );
+        let mut stream =
+            Duplex::fragmented(messages.iter().flat_map(|m| wire::xml(m).unwrap()).collect(), 1);
         asr::transfer(&mut stream, &mut Cursor::new(&image), image.len() as u64).unwrap();
         let mut output = Cursor::new(stream.output);
         let first = wire::receive_xml(&mut output).unwrap();
         assert!(wire::get(&first, &["Checksum Chunk Size"]).is_ok());
         let second = wire::receive_xml(&mut output).unwrap();
         let checksum = change.unwrap_or(true);
-        assert_eq!(
-            wire::get(&second, &["Checksum Chunk Size"]).is_ok(),
-            checksum
-        );
+        assert_eq!(wire::get(&second, &["Checksum Chunk Size"]).is_ok(), checksum);
         let mut payload = vec![];
         output.read_to_end(&mut payload).unwrap();
         assert!(payload.starts_with(&image));
         assert_eq!(payload.len(), image.len() + if checksum { 20 } else { 0 });
         if checksum {
-            assert_eq!(
-                &payload[image.len()..],
-                sha1::Sha1::digest(&image).as_slice()
-            );
+            assert_eq!(&payload[image.len()..], sha1::Sha1::digest(&image).as_slice());
         }
     }
 }
 
 #[test]
 fn asr_uses_default_for_zero_port_and_rejects_invalid_port() {
-    assert_eq!(
-        wire::data_port(&wire::dict([("DataPort", 0u64.into())]), 12345).unwrap(),
-        12345
-    );
-    assert_eq!(
-        wire::data_port(&wire::dict([("DataPort", 4567u64.into())]), 12345).unwrap(),
-        4567
-    );
+    assert_eq!(wire::data_port(&wire::dict([("DataPort", 0u64.into())]), 12345).unwrap(), 12345);
+    assert_eq!(wire::data_port(&wire::dict([("DataPort", 4567u64.into())]), 12345).unwrap(), 4567);
     assert!(wire::data_port(&wire::dict([("DataPort", 65536u64.into())]), 12345).is_err());
 }
 
@@ -263,10 +202,7 @@ fn asr_flushes_each_reply_before_waiting_for_another_command() {
     }
     impl Read for BufferedDuplex {
         fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-            assert!(
-                self.pending.is_empty(),
-                "ASR waited with an unflushed reply"
-            );
+            assert!(self.pending.is_empty(), "ASR waited with an unflushed reply");
             let Some(command) = self.input.front_mut() else {
                 return Ok(0);
             };
@@ -299,10 +235,7 @@ fn asr_flushes_each_reply_before_waiting_for_another_command() {
         wire::dict([("Command", "Payload".into())]),
     ];
     let mut stream = BufferedDuplex {
-        input: commands
-            .iter()
-            .map(|message| wire::xml(message).unwrap())
-            .collect(),
+        input: commands.iter().map(|message| wire::xml(message).unwrap()).collect(),
         pending: vec![],
         flushed: vec![],
     };

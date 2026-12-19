@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn recovery_variant(value: &Value) -> Result<Option<&str>> {
-    let info = wire::dictionary(wire::get(value, &["Info"])?)?;
+    let info = wire::dictionary_at(value, &["Info"])?;
     let mut selected = None;
     for key in ["MacOSVariant", "RecoveryVariant"] {
         if let Some(value) = info.get(key) {
@@ -58,11 +58,24 @@ pub struct IdentitySummary {
     pub components: usize,
 }
 
+pub(super) type FileTypes = HashMap<String, Option<[u8; 4]>>;
+
+pub(super) fn component_type(
+    name: &str,
+    entry: &Value,
+    types: &FileTypes,
+) -> Result<Option<[u8; 4]>> {
+    if let Some(tag) = crate::img4::component_tag(name, Some(entry))? {
+        return Ok(Some(tag));
+    }
+    Ok(component_path(entry)?.and_then(|path| types.get(path)).copied().flatten())
+}
+
 #[derive(Clone, Debug)]
 pub struct Identity {
     pub index: usize,
     pub value: Value,
-    pub(super) file_types: HashMap<String, Option<[u8; 4]>>,
+    pub(super) file_types: FileTypes,
     pub(super) measurement_types: HashMap<String, [u8; 4]>,
 }
 
@@ -76,14 +89,11 @@ impl Identity {
         );
         for (name, actual) in [("ApChipID", device.chip_id), ("ApBoardID", device.board_id)] {
             ensure!(
-                wire::number(wire::get(&self.value, &[name])?)? == u64::from(actual),
+                wire::number_at(&self.value, &[name])? == u64::from(actual),
                 "signing identity {name} disagrees with connected device"
             );
         }
-        let domain = u32::try_from(wire::number(wire::get(
-            &self.value,
-            &["ApSecurityDomain"],
-        )?)?)?;
+        let domain = u32::try_from(wire::number_at(&self.value, &["ApSecurityDomain"])?)?;
         ensure!(
             device.security_domain.is_none_or(|actual| actual == domain),
             "signing identity ApSecurityDomain disagrees with connected device"
@@ -103,19 +113,22 @@ impl Identity {
     }
 
     pub fn manifest(&self) -> Result<&plist::Dictionary> {
-        wire::dictionary(wire::get(&self.value, &["Manifest"])?)
+        wire::dictionary_at(&self.value, &["Manifest"])
     }
+
     pub fn info(&self, key: &str) -> Result<&Value> {
         wire::get(&self.value, &["Info", key])
     }
+
     pub fn path(&self, name: &str) -> Result<&str> {
         component_path(wire::get(&self.value, &["Manifest", name])?)?
             .with_context(|| format!("missing component path {name}"))
     }
+
     pub fn component_by_type(&self, tag: &[u8; 4]) -> Result<Option<&str>> {
         let mut selected = None;
-        for name in self.manifest()?.keys() {
-            if self.payload_type(name)? == Some(*tag) {
+        for (name, entry) in self.manifest()? {
+            if self.entry_type(name, entry)? == Some(*tag) {
                 ensure!(selected.is_none(), "ambiguous Img4PayloadType {tag:?}");
                 selected = Some(name.as_str());
             }
@@ -125,14 +138,11 @@ impl Identity {
 
     /// An explicit manifest override takes precedence over the file's IM4P tag.
     pub fn payload_type(&self, name: &str) -> Result<Option<[u8; 4]>> {
-        let entry = wire::get(&self.value, &["Manifest", name])?;
-        if let Some(tag) = crate::img4::component_tag(name, Some(entry))? {
-            return Ok(Some(tag));
-        }
-        Ok(component_path(entry)?
-            .and_then(|path| self.file_types.get(path))
-            .copied()
-            .flatten())
+        self.entry_type(name, wire::get(&self.value, &["Manifest", name])?)
+    }
+
+    pub(crate) fn entry_type(&self, name: &str, entry: &Value) -> Result<Option<[u8; 4]>> {
+        component_type(name, entry, &self.file_types)
     }
 
     /// A raw image can have a ticket measurement without being an IM4P payload.
@@ -150,6 +160,7 @@ impl Identity {
             )
         })
     }
+
     pub fn is_macos(&self) -> Result<bool> {
         recovery_variant(&self.value)?;
         Ok(wire::optional(&self.value, &["Info", "MacOSVariant"])?.is_some())
@@ -162,6 +173,7 @@ impl Identity {
             value => bail!("invalid restore behavior {value:?}"),
         }
     }
+
     pub fn validate_behavior(&self, behavior: Behavior) -> Result<()> {
         ensure!(
             self.behavior()? == behavior,
@@ -169,6 +181,7 @@ impl Identity {
         );
         Ok(())
     }
+
     pub fn summary(&self) -> Result<IdentitySummary> {
         IdentitySummary::from_value(self.index, &self.value)
     }
@@ -177,30 +190,24 @@ impl Identity {
 impl IdentitySummary {
     fn from_value(index: usize, value: &Value) -> Result<Self> {
         recovery_variant(value)?;
-        let info = |key| wire::get(value, &["Info", key]);
+        let info = |key| {
+            wire::get(value, &["Info", key])?
+                .as_string()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .with_context(|| format!("invalid {key}"))
+        };
         Ok(Self {
             index,
-            chip_id: wire::number(wire::get(value, &["ApChipID"])?)?,
-            board_id: wire::number(wire::get(value, &["ApBoardID"])?)?,
-            device_class: info("DeviceClass")?
-                .as_string()
-                .filter(|value| !value.is_empty())
-                .context("invalid DeviceClass")?
-                .into(),
-            variant: info("Variant")?
-                .as_string()
-                .filter(|value| !value.is_empty())
-                .context("invalid Variant")?
-                .into(),
-            restore_behavior: info("RestoreBehavior")?
-                .as_string()
-                .filter(|value| !value.is_empty())
-                .context("invalid RestoreBehavior")?
-                .into(),
+            chip_id: wire::number_at(value, &["ApChipID"])?,
+            board_id: wire::number_at(value, &["ApBoardID"])?,
+            device_class: info("DeviceClass")?,
+            variant: info("Variant")?,
+            restore_behavior: info("RestoreBehavior")?,
             macos_variant: wire::optional(value, &["Info", "MacOSVariant"])?
                 .and_then(Value::as_string)
                 .map(str::to_owned),
-            components: wire::dictionary(wire::get(value, &["Manifest"])?)?.len(),
+            components: wire::dictionary_at(value, &["Manifest"])?.len(),
         })
     }
 }
@@ -235,15 +242,14 @@ impl Ipsw {
         index: Option<usize>,
         behavior: Behavior,
     ) -> Result<Identity> {
-        self.matching_identity(device, index, None, behavior)?
-            .with_context(|| {
-                format!(
-                    "IPSW has no matching {} identity for CPID {:04x}, BDID {:02x}",
-                    behavior.name(),
-                    device.chip_id,
-                    device.board_id
-                )
-            })
+        self.matching_identity(device, index, None, behavior)?.with_context(|| {
+            format!(
+                "IPSW has no matching {} identity for CPID {:04x}, BDID {:02x}",
+                behavior.name(),
+                device.chip_id,
+                device.board_id
+            )
+        })
     }
 
     /// Absence is valid for bridgeOS; ambiguity and malformed identities are errors.
@@ -313,10 +319,7 @@ impl Ipsw {
             _ => bail!(
                 "ambiguous {} build identities {:?}{}",
                 variant.unwrap_or(behavior.name()),
-                matches
-                    .iter()
-                    .map(|(index, _, _)| *index)
-                    .collect::<Vec<_>>(),
+                matches.iter().map(|(index, _, _)| *index).collect::<Vec<_>>(),
                 if variant.is_some() {
                     ""
                 } else {

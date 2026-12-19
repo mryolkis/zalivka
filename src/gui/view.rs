@@ -5,9 +5,24 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use std::time::Instant;
 use zalivka::localization::{format as trf, text as tr};
 
+impl Notice {
+    fn detail_text(&self) -> String {
+        let mut detail = tr(&self.detail);
+        if let Some(error) = &self.journal_error {
+            if !detail.is_empty() {
+                detail.push(' ');
+            }
+            detail.push_str(&trf(
+                "Disk journal incomplete: {error}. Recent history is available in this window.",
+                &[error],
+            ));
+        }
+        detail
+    }
+}
+
 impl App {
     pub(super) fn header(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         egui::Panel::top("header")
             .frame(
                 egui::Frame::new()
@@ -18,7 +33,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let logo = self.logo.get_or_insert_with(|| {
                         let icon = super::logo_icon();
-                        ctx.load_texture(
+                        ui.ctx().load_texture(
                             "zalivka-logo",
                             egui::ColorImage::from_rgba_unmultiplied(
                                 [icon.width as usize, icon.height as usize],
@@ -37,23 +52,18 @@ impl App {
                         if ui.button(tr("Settings")).clicked() {
                             self.settings_open = true;
                         }
-                        if ui
-                            .selectable_label(
-                                self.journal_open,
-                                RichText::new(tr("Journal")).color(if self.journal_open {
-                                    Color32::WHITE
-                                } else {
-                                    ui.visuals().text_color()
-                                }),
-                            )
-                            .clicked()
-                        {
-                            self.journal_open = !self.journal_open;
-                        }
+                        let color = if self.journal_open {
+                            Color32::WHITE
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let label = RichText::new(tr("Journal")).color(color);
+                        ui.toggle_value(&mut self.journal_open, label);
                     });
                 });
             });
     }
+
     pub(super) fn journal(&mut self, ui: &mut egui::Ui) {
         if !self.journal_open {
             return;
@@ -121,118 +131,116 @@ impl App {
             .frame(egui::Frame::new().fill(ui.visuals().window_fill))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                    ui.spacing_mut().interact_size.y = toolbar_row_height;
+                let section = egui::Frame::new().inner_margin(margin);
+                section.show(ui, |ui| {
                     ui.spacing_mut().button_padding = button_padding;
                     ui.spacing_mut().item_spacing.y = toolbar_spacing;
-                    for row in 0..toolbar_rows {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), toolbar_row_height),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_min_height(toolbar_row_height);
-                                if row == 0 {
-                                    ui.strong(tr("Journal"));
-                                    ui.checkbox(&mut self.log_details, tr("Technical details"));
-                                }
-                                if !wrapped || row == 1 {
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(ui.available_width(), toolbar_row_height),
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button(tr("Hide")).clicked() {
-                                                self.journal_open = false;
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    !self.logs.is_empty(),
-                                                    egui::Button::new(tr("Copy")),
-                                                )
-                                                .clicked()
-                                            {
-                                                ctx.copy_text(self.journal_text(self.log_details));
-                                            }
-                                            if ui.button(tr("Open logs folder")).clicked()
-                                                && let Err(error) = zalivka::storage::log_directory(
-                                                )
-                                                .and_then(|directory| {
-                                                    zalivka::platform::open_directory(&directory)
-                                                })
-                                            {
-                                                self.error(
-                                                    "Could not open the logs folder",
-                                                    format!("{error:#}"),
-                                                );
-                                            }
-                                        },
-                                    );
-                                }
-                            },
-                        );
-                    }
+                    self.journal_toolbar(ui, toolbar_rows, toolbar_row_height);
                 });
                 ui.add(egui::Separator::default().spacing(separator_spacing));
-                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                section.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = row_spacing;
-                    let records: Vec<_> = self
-                        .logs
-                        .iter()
-                        .filter(|record| self.log_details || record.level >= Level::Info)
-                        .collect();
-                    let scroll = egui::ScrollArea::both()
-                        .id_salt("journal_rows")
-                        .auto_shrink([false, false])
-                        .min_scrolled_height(minimum_scroll_height)
-                        .stick_to_bottom(true);
-                    let output = if records.is_empty() {
-                        scroll.show(ui, |ui| {
-                            ui.label(
-                                RichText::new(tr("Operation progress will appear here."))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        })
-                    } else {
-                        scroll.show_rows(ui, row_height, records.len(), |ui, rows| {
-                            for row in rows {
-                                let record = records[row];
-                                let color = match record.level {
-                                    Level::Error => ui.visuals().error_fg_color,
-                                    Level::Warning => ui.visuals().warn_fg_color,
-                                    Level::Info => ui.visuals().text_color(),
-                                    Level::Trace | Level::Debug => ui.visuals().weak_text_color(),
-                                };
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(ui.available_width(), row_height),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_height(row_height);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(record.to_string())
-                                                    .font(log_font.clone())
-                                                    .color(color),
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                        );
-                                    },
-                                );
-                            }
-                        })
-                    };
-                    // egui updates the sticky scroll offset after painting.
-                    // Resolve a changed viewport in this frame, before it is shown.
-                    let viewport_id = output.id.with("viewport_size");
-                    let viewport = output.inner_rect.size();
-                    let previous = ctx.data_mut(|data| {
-                        let previous = data.get_temp::<Vec2>(viewport_id);
-                        data.insert_temp(viewport_id, viewport);
-                        previous
-                    });
-                    if previous != Some(viewport) {
-                        ctx.request_discard("journal viewport resized");
-                    }
+                    self.journal_rows(ui, log_font, row_height, minimum_scroll_height);
                 });
             });
+    }
+
+    fn journal_toolbar(&mut self, ui: &mut egui::Ui, toolbar_rows: usize, toolbar_row_height: f32) {
+        ui.spacing_mut().interact_size.y = toolbar_row_height;
+        for row in 0..toolbar_rows {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), toolbar_row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_height(toolbar_row_height);
+                    if row == 0 {
+                        ui.strong(tr("Journal"));
+                        ui.checkbox(&mut self.log_details, tr("Technical details"));
+                    }
+                    if row + 1 == toolbar_rows {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), toolbar_row_height),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| self.journal_actions(ui),
+                        );
+                    }
+                },
+            );
+        }
+    }
+
+    fn journal_actions(&mut self, ui: &mut egui::Ui) {
+        if ui.button(tr("Hide")).clicked() {
+            self.journal_open = false;
+        }
+        if ui
+            .add_enabled(!self.logs.is_empty(), egui::Button::new(tr("Copy")))
+            .clicked()
+        {
+            ui.ctx().copy_text(self.journal_text(self.log_details));
+        }
+        if ui.button(tr("Open logs folder")).clicked()
+            && let Err(error) = zalivka::storage::log_directory()
+                .and_then(|directory| zalivka::platform::open_directory(&directory))
+        {
+            self.error("Could not open the logs folder", format!("{error:#}"));
+        }
+    }
+
+    fn journal_rows(
+        &self,
+        ui: &mut egui::Ui,
+        log_font: egui::FontId,
+        row_height: f32,
+        minimum_scroll_height: f32,
+    ) {
+        let records: Vec<_> = self.journal_records(self.log_details).collect();
+        let scroll = egui::ScrollArea::both()
+            .id_salt("journal_rows")
+            .auto_shrink([false, false])
+            .min_scrolled_height(minimum_scroll_height)
+            .stick_to_bottom(true);
+        let output = if records.is_empty() {
+            scroll.show(ui, |ui| {
+                ui.weak(tr("Operation progress will appear here."));
+            })
+        } else {
+            scroll.show_rows(ui, row_height, records.len(), |ui, rows| {
+                for row in rows {
+                    let record = records[row];
+                    let color = match record.level {
+                        Level::Error => ui.visuals().error_fg_color,
+                        Level::Warning => ui.visuals().warn_fg_color,
+                        Level::Info => ui.visuals().text_color(),
+                        Level::Trace | Level::Debug => ui.visuals().weak_text_color(),
+                    };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), row_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_height(row_height);
+                            let text = RichText::new(record.to_string())
+                                .font(log_font.clone())
+                                .color(color);
+                            ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+                        },
+                    );
+                }
+            })
+        };
+        // egui updates the sticky scroll offset after painting.
+        // Resolve a changed viewport in this frame, before it is shown.
+        let ctx = ui.ctx();
+        let viewport_id = output.id.with("viewport_size");
+        let viewport = output.inner_rect.size();
+        let previous = ctx.data_mut(|data| {
+            let previous = data.get_temp::<Vec2>(viewport_id);
+            data.insert_temp(viewport_id, viewport);
+            previous
+        });
+        if previous != Some(viewport) {
+            ctx.request_discard("journal viewport resized");
+        }
     }
 
     fn notification(&mut self, ctx: &egui::Context, bounds: egui::Rect) {
@@ -252,56 +260,34 @@ impl App {
             .anchor(egui::Align2::RIGHT_TOP, Vec2::ZERO)
             .constrain_to(bounds)
             .show(ctx, |ui| {
-                let color = match notice.tone {
-                    Tone::Neutral => ui.visuals().hyperlink_color,
-                    tone => tone.color(ui.visuals()),
+                let (icon, color) = match notice.tone {
+                    Tone::Neutral => ("i", ui.visuals().hyperlink_color),
+                    Tone::Success => ("✓", notice.tone.color(ui.visuals())),
+                    Tone::Error => ("!", ui.visuals().error_fg_color),
                 };
                 let frame = egui::Frame::popup(ui.style())
                     .corner_radius(12)
                     .inner_margin(14)
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        tint(color, ui.visuals().window_fill),
-                    ));
+                    .stroke(egui::Stroke::new(1.0_f32, tint(color, ui.visuals().window_fill)));
                 let width = bounds.width().min(420.0) - frame.total_margin().sum().x;
                 frame.show(ui, |ui| {
                     ui.set_width(width);
                     ui.horizontal_top(|ui| {
-                        pill(
-                            ui,
-                            match notice.tone {
-                                Tone::Neutral => "i",
-                                Tone::Success => "✓",
-                                Tone::Error => "!",
-                            },
-                            color,
-                        );
+                        pill(ui, icon, color);
                         let text_width = ui.available_width() - 24.0 - ui.spacing().item_spacing.x;
                         ui.vertical(|ui| {
                             ui.set_width(text_width);
                             ui.add(
                                 egui::Label::new(RichText::new(tr(&notice.title)).strong()).wrap(),
                             );
-                            if !notice.detail.is_empty() || notice.journal_error.is_some() {
+                            let detail = notice.detail_text();
+                            if !detail.is_empty() {
                                 egui::ScrollArea::vertical()
                                     .id_salt("notification_detail")
                                     .max_height((bounds.height() - 110.0).clamp(24.0, 140.0))
                                     .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new({
-                                                    let mut detail = tr(&notice.detail);
-                                                    if let Some(error) = &notice.journal_error {
-                                                        if !detail.is_empty() { detail.push(' '); }
-                                                        detail.push_str(&trf("Disk journal incomplete: {error}. Recent history is available in this window.", &[error]));
-                                                    }
-                                                    detail
-                                                })
-                                                    .size(13.0)
-                                                    .color(ui.visuals().weak_text_color()),
-                                            )
-                                            .wrap(),
-                                        );
+                                        let text = RichText::new(detail).size(13.0).weak();
+                                        ui.add(egui::Label::new(text).wrap());
                                     });
                             }
                             if notice.tone == Tone::Error
@@ -325,19 +311,40 @@ impl App {
             self.notice = None;
         }
     }
-}
 
-impl App {
+    fn setup_cards(&mut self, ui: &mut egui::Ui, dock_actions: bool) {
+        self.windows_card(ui);
+        if ui.available_width() >= 780.0 {
+            ui.columns(2, |columns| {
+                let mut device = self.prepare_device_card(&mut columns[0]);
+                let mut firmware = self.prepare_firmware_card(&mut columns[1]);
+                let height = device.content_ui.min_size().y.max(firmware.content_ui.min_size().y);
+                for frame in [&mut device, &mut firmware] {
+                    let mut bounds = frame.content_ui.min_rect();
+                    bounds.set_height(height);
+                    frame.content_ui.expand_to_include_rect(bounds);
+                }
+                device.end(&mut columns[0]);
+                firmware.end(&mut columns[1]);
+            });
+        } else {
+            self.prepare_device_card(ui).end(ui);
+            ui.add_space(12.0);
+            self.prepare_firmware_card(ui).end(ui);
+        }
+        if !dock_actions {
+            ui.add_space(12.0);
+            self.actions(ui, false);
+        }
+    }
+
     pub(super) fn view(&mut self, ui: &mut egui::Ui) {
         let _language = self.localization.enter();
         let ctx = ui.ctx().clone();
         self.header(ui);
+        let panel = egui::Frame::new().fill(ui.visuals().panel_fill);
         egui::Panel::bottom("footer")
-            .frame(
-                egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
-                    .inner_margin(egui::Margin::symmetric(26, 9)),
-            )
+            .frame(panel.inner_margin(egui::Margin::symmetric(26, 9)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     caption(
@@ -371,12 +378,8 @@ impl App {
         if dock_actions {
             let compact = ctx.content_rect().height() < 700.0;
             egui::Panel::bottom("actions")
-                .frame(
-                    egui::Frame::new()
-                        .fill(ui.visuals().panel_fill)
-                        .inner_margin(egui::Margin::symmetric(22, 8)),
-                )
-                .show(ui, |ui| self.action_controls(ui, compact));
+                .frame(panel.inner_margin(egui::Margin::symmetric(22, 8)))
+                .show(ui, |ui| self.actions(ui, compact));
         }
         let mut notification_bounds = ctx.content_rect().shrink(14.0);
         notification_bounds.min.y = ui.available_rect_before_wrap().top() + 14.0;
@@ -388,11 +391,7 @@ impl App {
                 .clamp(0.0, 22.0) as i8,
         );
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
-                    .inner_margin(content_margin),
-            )
+            .frame(panel.inner_margin(content_margin))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("main_content")
@@ -404,35 +403,7 @@ impl App {
                             self.active_job(ui);
                         } else {
                             ui.add_enabled_ui(!self.picking, |ui| {
-                                self.windows_card(ui, &ctx);
-                                if ui.available_width() >= 780.0 {
-                                    ui.columns(2, |columns| {
-                                        let mut device =
-                                            self.prepare_device_card(&mut columns[0], &ctx);
-                                        let mut firmware =
-                                            self.prepare_firmware_card(&mut columns[1], &ctx);
-                                        let height = device
-                                            .content_ui
-                                            .min_size()
-                                            .y
-                                            .max(firmware.content_ui.min_size().y);
-                                        for frame in [&mut device, &mut firmware] {
-                                            let mut bounds = frame.content_ui.min_rect();
-                                            bounds.set_height(height);
-                                            frame.content_ui.expand_to_include_rect(bounds);
-                                        }
-                                        device.end(&mut columns[0]);
-                                        firmware.end(&mut columns[1]);
-                                    });
-                                } else {
-                                    self.prepare_device_card(ui, &ctx).end(ui);
-                                    ui.add_space(12.0);
-                                    self.prepare_firmware_card(ui, &ctx).end(ui);
-                                }
-                                if !dock_actions {
-                                    ui.add_space(12.0);
-                                    self.actions(ui);
-                                }
+                                self.setup_cards(ui, dock_actions);
                             });
                         }
                     });
@@ -464,7 +435,7 @@ impl eframe::App for App {
             scan_interval
         });
         if ctx.input(|i| i.viewport().close_requested())
-            && let Some(job) = &mut self.job
+            && let Some(job) = &self.job
         {
             if !job.can_stop() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -485,15 +456,12 @@ impl eframe::App for App {
                 i.raw
                     .dropped_files
                     .iter()
-                    .map(|f| f.path().to_path_buf())
-                    .find(|p| {
-                        p.extension()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("ipsw"))
-                    })
+                    .map(|file| file.path())
+                    .find(|path| super::setup::is_ipsw(path))
+                    .map(|path| path.to_owned())
             });
             if let Some(path) = dropped {
-                self.setup.ipsw = path.display().to_string();
-                self.setup.automatic = false;
+                self.setup.set_path(super::Picker::Firmware, &path);
             }
         }
     }

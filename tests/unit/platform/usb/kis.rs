@@ -11,14 +11,8 @@ fn kis_packets_use_portals_arguments_and_word_counts() {
         [0, 0, 0xa0, 0x10, 0, 0, 1, 3, 0, 0, 0, 0]
     );
     let request = packet(0x10, 0x0d, &[0x4000, 0, 3], b"abc", 0).unwrap();
-    assert_eq!(
-        &request[..12],
-        &[0, 0, 0xa0, 0x10, 3, 0x0d, 0, 0, 15, 0, 0, 0]
-    );
-    assert_eq!(
-        &request[12..],
-        &[0, 0x40, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, b'a', b'b', b'c']
-    );
+    assert_eq!(&request[..12], &[0, 0, 0xa0, 0x10, 3, 0x0d, 0, 0, 15, 0, 0, 0]);
+    assert_eq!(&request[12..], &[0, 0x40, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, b'a', b'b', b'c']);
     assert!(packet(0x10, 1024, &[], &[], 0).is_err());
     assert!(packet(0x10, 0, &[], &[], 16384).is_err());
 }

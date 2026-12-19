@@ -2,6 +2,7 @@
 use super::*;
 use crate::progress::{Context as Progress, Event};
 use crate::restore::attestation::Attestation;
+use std::fs::File;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -94,7 +95,7 @@ impl PacketTransport for Device {
             if port == RESTORED_PORT {
                 self.main_local = local;
             }
-            self.input.push_back(tcp_on(port, local, 0, 0x12, &[]));
+            self.input.push_back(syn_ack(port, local));
         }
         let data = &header[20..];
         if port == 1082 && data == b"BeginCtrl\0" {
@@ -103,8 +104,7 @@ impl PacketTransport for Device {
             }
             let mut response = Vec::new();
             wire::send_binary_le(&mut response, &wire::dict([("ConnPort", 45678u64.into())]))?;
-            self.input
-                .push_back(tcp_on(port, local, 1, 0x10, &response));
+            self.input.push_back(tcp_on(port, local, 1, 0x10, &response));
             if self.attempt.resumed {
                 self.messages()?;
             }
@@ -154,9 +154,7 @@ impl PacketTransport for Device {
                     End::FailAck => return self.disconnect(),
                     End::FailClose => self.close_failed = true,
                     End::RemoveAfterAck => self.removed = true,
-                    _ => self
-                        .input
-                        .push_back(tcp_on(port, local, self.main_seq, 0x11, &[])),
+                    _ => self.input.push_back(tcp_on(port, local, self.main_seq, 0x11, &[])),
                 }
             } else if self.attempt.end == End::RemoveOnReply {
                 // A data reply proves earlier checkpoints were processed before
@@ -188,30 +186,17 @@ struct Run {
 
 fn run(attempts: Vec<Attempt>, attestation_mode: u64, log: Option<File>) -> Run {
     let mut identity = j313_identity();
-    identity.value.as_dictionary_mut().unwrap()["Info"]
-        .as_dictionary_mut()
-        .unwrap()
+    crate::test_support::info_mut(&mut identity.value)
         .insert("RestoreAttestationMode".into(), attestation_mode.into());
-    let device = DeviceInfo::parse(
-        "CPID:8103 BDID:26 ECID:000123456789abcd SDOM:01 CPFM:03",
-        Mode::Dfu,
-    )
-    .unwrap();
-    let ticket = wire::dict([(
-        "ApImg4Ticket",
-        Value::Data(b"synthetic restore ticket".to_vec()),
-    )]);
+    let device =
+        DeviceInfo::parse("CPID:8103 BDID:26 ECID:000123456789abcd SDOM:01 CPFM:03", Mode::Dfu)
+            .unwrap();
+    let ticket = wire::dict([("ApImg4Ticket", Value::Data(b"synthetic restore ticket".to_vec()))]);
     let attestation = Attestation::new(&identity, &device, &ticket).unwrap();
     let archive = crate::test_support::ipsw(
         &wire::dict([
-            (
-                "BuildIdentities",
-                Value::Array(vec![identity.value.clone()]),
-            ),
-            (
-                "SupportedProductTypes",
-                Value::Array(vec!["MacBookAir10,1".into()]),
-            ),
+            ("BuildIdentities", Value::Array(vec![identity.value.clone()])),
+            ("SupportedProductTypes", Value::Array(vec!["MacBookAir10,1".into()])),
         ]),
         &[],
         zip::CompressionMethod::Stored,
@@ -265,11 +250,7 @@ fn run(attempts: Vec<Attempt>, attestation_mode: u64, log: Option<File>) -> Run 
     for packets in &output {
         assert_eq!(Arc::strong_count(packets), 1);
     }
-    Run {
-        result,
-        output,
-        events,
-    }
+    Run { result, output, events }
 }
 
 fn status(code: i64) -> Value {
@@ -327,10 +308,7 @@ fn service_lifecycle_serves_requests_joins_workers_and_records_every_message() {
     let messages = vec![
         wire::dict([
             ("MsgType", "RestoreProtocol".into()),
-            (
-                "Arguments",
-                wire::dict([("RestoreProtocol", "MuxSocket".into())]),
-            ),
+            ("Arguments", wire::dict([("RestoreProtocol", "MuxSocket".into())])),
         ]),
         wire::dict([
             ("MsgType", "ProgressMsg".into()),
@@ -349,10 +327,7 @@ fn service_lifecycle_serves_requests_joins_workers_and_records_every_message() {
     );
     run.result.as_ref().unwrap();
     let sent = replies(&run, 0, RESTORED_PORT);
-    assert_eq!(
-        wire::string(&sent[0], &["Request"]).unwrap(),
-        "StartRestore"
-    );
+    assert_eq!(wire::string(&sent[0], &["Request"]).unwrap(), "StartRestore");
     assert_eq!(
         wire::number(wire::get(&sent[0], &["RestoreProtocolVersion"]).unwrap()).unwrap(),
         17
@@ -365,10 +340,7 @@ fn service_lifecycle_serves_requests_joins_workers_and_records_every_message() {
         wire::get(&sent[1], &["RootTicketData"]).unwrap().as_data(),
         Some(b"synthetic restore ticket".as_slice())
     );
-    assert_eq!(
-        wire::string(&sent[2], &["MsgType"]).unwrap(),
-        "ReceivedFinalStatusMsg"
-    );
+    assert_eq!(wire::string(&sent[2], &["MsgType"]).unwrap(), "ReceivedFinalStatusMsg");
     assert_eq!(replies(&run, 0, 23456), vec![sent[1].clone()]);
     let recorded: Vec<Value> = std::fs::read_to_string(transcript.path())
         .unwrap()
@@ -397,16 +369,10 @@ fn diagnostic_timeout_reconnects_before_start_and_never_repeats_queries() {
     run.result.as_ref().unwrap();
     let first = all_replies(&run, 0, RESTORED_PORT);
     assert_eq!(first.len(), 1);
-    assert_eq!(
-        wire::string(&first[0], &["QueryKey"]).unwrap(),
-        "SavedDebugInfo"
-    );
+    assert_eq!(wire::string(&first[0], &["QueryKey"]).unwrap(), "SavedDebugInfo");
     assert!(bytes_on(&run.output[0], 1082).is_empty());
     let second = all_replies(&run, 1, RESTORED_PORT);
-    assert_eq!(
-        wire::string(&second[0], &["Request"]).unwrap(),
-        "StartRestore"
-    );
+    assert_eq!(wire::string(&second[0], &["Request"]).unwrap(), "StartRestore");
     assert_eq!(
         second
             .iter()
@@ -434,10 +400,7 @@ fn saved_logs_are_queried_before_start_and_crash_reports_keep_their_content() {
     for (message, key) in sent.iter().take(2).zip(["SavedDebugInfo", "Logs"]) {
         assert_eq!(wire::string(message, &["QueryKey"]).unwrap(), key);
     }
-    assert_eq!(
-        wire::string(&sent[2], &["Request"]).unwrap(),
-        "StartRestore"
-    );
+    assert_eq!(wire::string(&sent[2], &["Request"]).unwrap(), "StartRestore");
     assert!(!has_success(&run));
     let events = run.events.lock().unwrap();
     assert!(events.iter().any(|e| matches!(e, Event::Log(r) if r.message.contains("RestoredCrash.Backtrace") && r.message.contains("short previewpanic backtrace"))));
@@ -465,10 +428,7 @@ fn physical_reconnection_keeps_provisioning_warnings_and_does_not_restart_restor
     assert_eq!(replies(&run, 0, RESTORED_PORT).len(), 2); // StartRestore, data reply
     let sent = replies(&run, 1, RESTORED_PORT);
     assert_eq!(sent.len(), 1);
-    assert_eq!(
-        wire::string(&sent[0], &["MsgType"]).unwrap(),
-        "ReceivedFinalStatusMsg"
-    );
+    assert_eq!(wire::string(&sent[0], &["MsgType"]).unwrap(), "ReceivedFinalStatusMsg");
     assert_eq!(
         run.events
             .lock()
@@ -507,20 +467,10 @@ fn protocol_changes_and_four_physical_failures_end_reconnection() {
     let mut changed = Attempt::new(vec![], End::FailFdr);
     changed.version = 18;
     let run = run(vec![Attempt::new(vec![], End::FailFdr), changed], 0, None);
-    assert!(
-        run.result
-            .as_ref()
-            .unwrap_err()
-            .to_string()
-            .contains("protocol changed")
-    );
+    assert!(run.result.as_ref().unwrap_err().to_string().contains("protocol changed"));
     assert_eq!(run.output.len(), 2);
     assert!(bytes_on(&run.output[1], 1082).is_empty());
-    let run = self::run(
-        (0..5).map(|_| Attempt::new(vec![], End::FailFdr)).collect(),
-        0,
-        None,
-    );
+    let run = self::run((0..5).map(|_| Attempt::new(vec![], End::FailFdr)).collect(), 0, None);
     assert!(run.result.is_err());
     assert_eq!(run.output.len(), 4);
 }
@@ -539,17 +489,10 @@ fn final_status_failures_acknowledge_once_and_never_reconnect_or_report_success(
         assert_eq!(run.output.len(), 1);
         let sent = replies(&run, 0, RESTORED_PORT);
         assert_eq!(sent.len(), 2);
-        assert_eq!(
-            wire::string(&sent[1], &["MsgType"]).unwrap(),
-            "ReceivedFinalStatusMsg"
-        );
+        assert_eq!(wire::string(&sent[1], &["MsgType"]).unwrap(), "ReceivedFinalStatusMsg");
         assert!(!has_success(&run));
     }
-    let run = run(
-        vec![Attempt::new(vec![status(0)], End::RemoveAfterAck)],
-        0,
-        None,
-    );
+    let run = run(vec![Attempt::new(vec![status(0)], End::RemoveAfterAck)], 0, None);
     run.result.as_ref().unwrap();
     assert!(has_success(&run));
 }
@@ -557,16 +500,13 @@ fn final_status_failures_acknowledge_once_and_never_reconnect_or_report_success(
 #[test]
 fn worker_error_wakes_blocked_main_read_with_original_cause_and_joins_workers() {
     let mut message = request(true, "SourceBootObjectV5");
-    message.as_dictionary_mut().unwrap().insert(
-        "Arguments".into(),
-        wire::dict([("ImageName", "MissingComponent".into())]),
-    );
+    message
+        .as_dictionary_mut()
+        .unwrap()
+        .insert("Arguments".into(), wire::dict([("ImageName", "MissingComponent".into())]));
     let run = run(vec![Attempt::new(vec![message], End::Close)], 0, None);
     let error = format!("{:#}", run.result.as_ref().unwrap_err());
-    assert!(
-        error.contains("asynchronous SourceBootObjectV5 on DataPort 23456 failed"),
-        "{error}"
-    );
+    assert!(error.contains("asynchronous SourceBootObjectV5 on DataPort 23456 failed"), "{error}");
     assert!(error.contains("MissingComponent"), "{error}");
     assert_eq!(run.output.len(), 1);
     assert!(!has_success(&run));

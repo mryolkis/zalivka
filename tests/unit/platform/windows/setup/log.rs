@@ -24,16 +24,10 @@ fn pipe_does_not_wait_for_a_helper_that_never_connects() {
 fn pipe_keeps_utf8_levels_and_order_even_after_helper_exit() {
     let mut pipe = LogPipe::new().unwrap();
     let mut writer = writer(&pipe);
-    let expected: Vec<_> = [
-        Level::Trace,
-        Level::Debug,
-        Level::Info,
-        Level::Warning,
-        Level::Error,
-    ]
-    .into_iter()
-    .map(|level| Record::new(level, "drivers", "Ошибка: нужны права администратора"))
-    .collect();
+    let expected: Vec<_> = [Level::Trace, Level::Debug, Level::Info, Level::Warning, Level::Error]
+        .into_iter()
+        .map(|level| Record::new(level, "drivers", "Ошибка: нужны права администратора"))
+        .collect();
     for record in &expected {
         record.write_json(&mut writer).unwrap();
     }
@@ -54,8 +48,7 @@ fn fragmented_records_are_forwarded_only_after_the_complete_utf8_line() {
     expected.write_json(&mut bytes).unwrap();
     let split = bytes.iter().position(|b| *b >= 0x80).unwrap() + 1;
     writer.write_all(&bytes[..split]).unwrap();
-    pipe.drain(|_| panic!("partial UTF-8 must not be published"))
-        .unwrap();
+    pipe.drain(|_| panic!("partial UTF-8 must not be published")).unwrap();
     assert!(pipe.incomplete());
     writer.write_all(&bytes[split..]).unwrap();
     let mut actual = Vec::new();
@@ -74,10 +67,7 @@ fn pipe_rejects_worker_state_and_invalid_log_data() {
         let mut pipe = LogPipe::new().unwrap();
         let mut writer = writer(&pipe);
         writer.write_all(bytes).unwrap();
-        assert!(
-            pipe.drain(|_| panic!("invalid record was published"))
-                .is_err()
-        );
+        assert!(pipe.drain(|_| panic!("invalid record was published")).is_err());
     }
 }
 
@@ -103,10 +93,7 @@ fn subprocess_records_and_token_diagnostics_reach_the_original_process() {
     };
     let mut pipe = LogPipe::new().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "platform::windows::setup::log::tests::log_writer_subprocess",
-        ])
+        .args(["--exact", "platform::windows::setup::log::tests::log_writer_subprocess"])
         .env("ZALIVKA_TEST_LOG_PIPE", pipe.id.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -137,9 +124,6 @@ fn subprocess_records_and_token_diagnostics_reach_the_original_process() {
             .any(|record| record.level == Level::Trace && record.message == "TRACE via UAC")
     );
     for text in ["TokenIsElevated=", "S-1-16-", "Process account:"] {
-        assert!(
-            records.iter().any(|record| record.message.contains(text)),
-            "{records:?}"
-        );
+        assert!(records.iter().any(|record| record.message.contains(text)), "{records:?}");
     }
 }

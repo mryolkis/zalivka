@@ -7,10 +7,7 @@ fn plist_summaries_keep_identifiers_and_sizes_without_expanding_payloads() {
         ("DataType", "FirmwareUpdaterData".into()),
         ("Payload", plist::Value::Data(vec![0xa5; 1024 * 1024])),
         ("Items", plist::Value::Array(vec![true.into(); 64])),
-        (
-            "Nested",
-            crate::wire::dict([("Secret", "not part of the summary".into())]),
-        ),
+        ("Nested", crate::wire::dict([("Secret", "not part of the summary".into())])),
         ("Text", "Ж🚀".repeat(200).into()),
     ]);
     let summary = plist_summary(&message);
@@ -37,13 +34,7 @@ fn plist_field_limit_preserves_late_protocol_identifiers_and_error_details() {
         ("Error".into(), "ticket rejected".into()),
     ]);
     let summary = plist_summary(&fields.into());
-    for expected in [
-        "StatusMsg",
-        "FirmwareUpdaterData",
-        "42",
-        "ticket rejected",
-        "+28 fields",
-    ] {
+    for expected in ["StatusMsg", "FirmwareUpdaterData", "42", "ticket rejected", "+28 fields"] {
         assert!(summary.contains(expected), "{summary}");
     }
     assert!(summary.len() < 512);
@@ -68,11 +59,7 @@ fn diagnostic_overload_is_bounded_reported_and_does_not_discard_important_record
     })
     .unwrap();
     queue
-        .record(Record::new(
-            Level::Debug,
-            "block",
-            "x".repeat(MAX_QUEUED_BYTES - 128 - 5),
-        ))
+        .record(Record::new(Level::Debug, "block", "x".repeat(MAX_QUEUED_BYTES - 128 - 5)))
         .unwrap();
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(queue.budget.bytes.load(Ordering::Acquire), MAX_QUEUED_BYTES);
@@ -95,21 +82,12 @@ fn diagnostic_overload_is_bounded_reported_and_does_not_discard_important_record
 
 #[test]
 fn records_keep_their_level_and_source_through_the_elevated_pipe() {
-    for level in [
-        Level::Trace,
-        Level::Debug,
-        Level::Info,
-        Level::Warning,
-        Level::Error,
-    ] {
+    for level in [Level::Trace, Level::Debug, Level::Info, Level::Warning, Level::Error] {
         let mut record = Record::new(level, "restore", "Подготовка macOS");
         record.elapsed_ms = 3_723_004;
         let mut pipe = Vec::new();
         record.write_json(&mut pipe).unwrap();
-        assert_eq!(
-            Record::parse_json(std::str::from_utf8(&pipe).unwrap()).unwrap(),
-            record
-        );
+        assert_eq!(Record::parse_json(std::str::from_utf8(&pipe).unwrap()).unwrap(), record);
         let text = record.to_string();
         assert!(text.starts_with("01:02:03.004 "));
         assert!(text.contains(level.label()));
@@ -120,11 +98,7 @@ fn records_keep_their_level_and_source_through_the_elevated_pipe() {
 
 #[test]
 fn external_diagnostics_cannot_break_rows_or_inject_terminal_controls() {
-    let record = Record::new(
-        Level::Error,
-        "usb",
-        "one\r\ntwo\tthree\u{00b7}four\u{1b}[31m",
-    );
+    let record = Record::new(Level::Error, "usb", "one\r\ntwo\tthree\u{00b7}four\u{1b}[31m");
     assert_eq!(record.message, "one  / two three,four\\u{1b}[31m");
     let mut output = Vec::new();
     record.write_to(&mut output).unwrap();
@@ -238,11 +212,7 @@ fn queued_records_do_not_wait_for_the_sink_and_keep_owned_data_and_timestamps() 
     let records = records.lock().unwrap();
     assert_eq!(records.first().unwrap().message, "Pause sink");
     assert_eq!(records.last().unwrap().message, "Final record");
-    assert!(
-        records
-            .iter()
-            .all(|record| record.elapsed_ms <= produced_at)
-    );
+    assert!(records.iter().all(|record| record.elapsed_ms <= produced_at));
     assert!(
         records
             .iter()
@@ -270,9 +240,7 @@ fn background_journal_flushes_while_the_producer_is_idle() {
         }
     })
     .unwrap();
-    queue
-        .record(Record::new(Level::Info, "test", "Buffered record"))
-        .unwrap();
+    queue.record(Record::new(Level::Info, "test", "Buffered record")).unwrap();
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     queue.flush().unwrap();
 }
@@ -301,7 +269,7 @@ fn trace_subprocess() {
 
         use crate::{
             mux::{PacketTransport, Session},
-            test_mux::{tcp, version_packet},
+            test_mux::{syn_ack, tcp, version_packet},
         };
         use std::{
             collections::VecDeque,
@@ -326,7 +294,7 @@ fn trace_subprocess() {
         .unwrap();
         let session = Session::new(Usb(VecDeque::from([
             version_packet(),
-            tcp(1082, 1, 0, 1, 0x12, &[]),
+            syn_ack(1082, 1),
             tcp(1082, 1, 1, 1, 0x10, &frame),
         ])))
         .unwrap();
@@ -343,7 +311,7 @@ fn trace_subprocess() {
         request.extend(&payload);
         let session = Session::new(Usb(VecDeque::from([
             version_packet(),
-            tcp(45678, 1, 0, 1, 0x12, &[]),
+            syn_ack(45678, 1),
             tcp(45678, 1, 1, 1, 0x10, &request),
         ])))
         .unwrap();
@@ -417,10 +385,8 @@ fn native_operations_trace_fdr_events_without_payload_dumps() {
             );
             let stderr = String::from_utf8(output.stderr).unwrap();
             let stdout = String::from_utf8(output.stdout).unwrap();
-            let records: Vec<_> = stdout
-                .lines()
-                .filter_map(|line| Record::parse_json(line).ok())
-                .collect();
+            let records: Vec<_> =
+                stdout.lines().filter_map(|line| Record::parse_json(line).ok()).collect();
             if !native {
                 assert_eq!(stderr.contains("TRACE"), level == "trace");
                 assert_eq!(stderr.contains("DEBUG"), level != "info");
@@ -442,11 +408,7 @@ fn native_operations_trace_fdr_events_without_payload_dumps() {
                 ("fdr:socks", "Methods: 1"),
                 ("fdr:socks", "Authentication: none"),
             ] {
-                assert!(
-                    records
-                        .iter()
-                        .any(|r| r.source == source && r.message == message)
-                );
+                assert!(records.iter().any(|r| r.source == source && r.message == message));
             }
             assert!(!records.iter().any(|r| {
                 (r.source == "usbmux:io" || r.source.starts_with("fdr:"))

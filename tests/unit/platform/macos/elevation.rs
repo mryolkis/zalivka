@@ -57,14 +57,8 @@ fn temporary_helper_preserves_contents_and_is_removed_after_use_or_copy_failure(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(copied).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
+            assert_eq!(std::fs::metadata(copied).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
         }
     }
     assert!(!path.exists());
@@ -122,23 +116,17 @@ fn authorization_process_must_succeed_and_return_a_complete_helper_report() {
     let mut data = Vec::new();
     report(|| Ok(()), &mut data).unwrap();
     receive_output(process_output(true, &data, b"")).unwrap();
-    let error = receive_output(process_output(
-        false,
-        &data,
-        b"native authorization failed: -60008",
-    ))
-    .unwrap_err()
-    .to_string();
+    let error =
+        receive_output(process_output(false, &data, b"native authorization failed: -60008"))
+            .unwrap_err()
+            .to_string();
     assert!(error.contains("macOS DFU authorization helper failed"));
     assert!(error.contains("native authorization failed: -60008"));
     assert!(receive_output(process_output(true, b"", b"")).is_err());
 
     data.clear();
     report(|| anyhow::bail!("USB-C controller unavailable"), &mut data).unwrap();
-    let error = format!(
-        "{:#}",
-        receive_output(process_output(true, &data, b"")).unwrap_err()
-    );
+    let error = format!("{:#}", receive_output(process_output(true, &data, b"")).unwrap_err());
     assert!(error.contains("USB-C controller unavailable"));
 }
 
@@ -187,10 +175,7 @@ fn missing_truncated_or_invalid_helper_results_never_count_as_success() {
         r#"{"logs":[],"result":{"Ok":null}} trailing"#,
     ] {
         let error = receive(data.as_bytes()).unwrap_err().to_string();
-        assert!(
-            error.contains("without a complete result"),
-            "{data}: {error}"
-        );
+        assert!(error.contains("without a complete result"), "{data}: {error}");
     }
 }
 

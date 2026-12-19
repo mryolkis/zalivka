@@ -11,10 +11,7 @@ pub(super) fn encode_header(
     payload_len: usize,
 ) -> Result<()> {
     let header_size = if version >= 2 { 16 } else { 8 };
-    ensure!(
-        payload_len <= MTU - header_size,
-        "USB mux packet exceeds MTU"
-    );
+    ensure!(payload_len <= MTU - header_size, "USB mux packet exceeds MTU");
     bytes.clear();
     bytes.reserve(header_size + payload_len);
     bytes.extend_from_slice(&protocol.to_be_bytes());
@@ -40,10 +37,7 @@ pub fn decode_packet(bytes: &[u8], version: u32) -> Result<Packet<'_>> {
     ensure!(n == bytes.len() && n <= 65536, "invalid mux length {n}");
     let rx = if version >= 2 {
         let magic = u32::from_be_bytes(bytes[8..12].try_into()?);
-        ensure!(
-            matches!(magic, HOST_MAGIC | DEVICE_MAGIC),
-            "invalid mux magic {magic:#010x}"
-        );
+        ensure!(matches!(magic, HOST_MAGIC | DEVICE_MAGIC), "invalid mux magic {magic:#010x}");
         u16::from_be_bytes(bytes[14..16].try_into()?)
     } else {
         0
@@ -70,10 +64,7 @@ impl<'a> TcpPacket<'a> {
     pub(super) fn parse(bytes: &'a [u8]) -> Result<Self> {
         ensure!(bytes.len() >= 20, "truncated mux TCP header");
         let header_len = usize::from(bytes[12] >> 4) * 4;
-        ensure!(
-            header_len >= 20 && header_len <= bytes.len(),
-            "invalid mux TCP header size"
-        );
+        ensure!(header_len >= 20 && header_len <= bytes.len(), "invalid mux TCP header size");
         Ok(Self {
             source: u16::from_be_bytes(bytes[..2].try_into()?),
             destination: u16::from_be_bytes(bytes[2..4].try_into()?),

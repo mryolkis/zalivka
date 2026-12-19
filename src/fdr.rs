@@ -3,7 +3,10 @@ mod protocol;
 use crate::mux::{MuxStream, Session};
 use anyhow::{Context, Result, bail, ensure};
 pub use protocol::validate_proxy_target;
-use protocol::{connection_handshake, control_handshake, ping, proxy_handshake, read_exact_idle};
+use protocol::{
+    HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, control_handshake, open_connection, ping, proxy_handshake,
+    read_exact_idle,
+};
 use std::{
     io::{Read, Write},
     sync::{
@@ -96,27 +99,18 @@ fn control_loop(
     children: &mut Vec<JoinHandle<()>>,
 ) -> Result<()> {
     let mut sync_id = 0u64;
-    while !stop.load(Ordering::Relaxed) {
-        let mut cmd = [0; 2];
-        if !read_exact_idle(control, &mut cmd, stop)? {
-            break;
-        }
-        crate::log!(
-            Trace,
-            "fdr:control",
-            "Command={:#06x}",
-            u16::from_le_bytes(cmd)
-        );
-        match u16::from_le_bytes(cmd) {
+    let mut cmd = [0; 2];
+    while read_exact_idle(control, &mut cmd, stop)? {
+        let command = u16::from_le_bytes(cmd);
+        crate::log!(Trace, "fdr:control", "Command={command:#06x}");
+        match command {
             1 => {
                 if !read_exact_idle(control, &mut cmd, stop)? {
                     ensure!(stop.load(Ordering::Relaxed), "FDR sync command truncated");
                     break;
                 }
                 for child in children.extract_if(.., |child| child.is_finished()) {
-                    child
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("FDR worker panicked"))?;
+                    child.join().map_err(|_| anyhow::anyhow!("FDR worker panicked"))?;
                 }
                 ensure!(children.len() < 64, "too many active FDR connections");
                 sync_id += 1;
@@ -124,15 +118,7 @@ fn control_loop(
                 // Match the reference Sync ordering: complete HelloConn
                 // before accepting another Sync. Only proxy handling is
                 // concurrent; parallel connects could reorder requests.
-                let connection = (|| -> Result<MuxStream> {
-                    let mut connection = session.connect(port)?;
-                    connection.set_read_timeout(Duration::from_secs(20));
-                    connection.write_all(b"HelloConn\0")?;
-                    connection_handshake(&mut connection, version)
-                        .context("FDR connection handshake")?;
-                    Ok(connection)
-                })();
-                let connection = match connection {
+                let connection = match open_connection(session, port, version) {
                     Ok(connection) => connection,
                     Err(error) => {
                         if !stop.load(Ordering::Relaxed) {
@@ -143,29 +129,23 @@ fn control_loop(
                 };
                 crate::log!(Debug, "fdr:conn", "Sync {sync_id}: HelloConn complete");
                 let child_stop = Arc::clone(stop);
-                let child_id = sync_id;
-                children.push(
-                    thread::Builder::new()
-                        .name("zalivka-fdr-connection".into())
-                        .spawn(crate::progress::inherit(move || {
-                            let result =
-                                handle_connection(connection, &child_stop, crate::proxy::connect);
-                            // FDR connections have independent lifetimes. The
-                            // device can close one or request a replacement;
-                            // restored's final status decides restore success.
-                            if let Err(e) = result
-                                && !child_stop.load(Ordering::Relaxed)
-                            {
-                                crate::log!(
-                                    Warning,
-                                    "fdr:conn",
-                                    "Sync {child_id}, port {port}: {e:#}"
-                                );
-                            } else if !child_stop.load(Ordering::Relaxed) {
-                                crate::log!(Debug, "fdr:conn", "Sync {child_id}: closed");
-                            }
-                        }))?,
-                );
+                children.push(thread::Builder::new().name("zalivka-fdr-connection".into()).spawn(
+                    crate::progress::inherit(move || {
+                        let result =
+                            handle_connection(connection, &child_stop, crate::proxy::connect);
+                        // FDR connections have independent lifetimes. The
+                        // device can close one or request a replacement;
+                        // restored's final status decides restore success.
+                        if child_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Err(e) = result {
+                            crate::log!(Warning, "fdr:conn", "Sync {sync_id}, port {port}: {e:#}");
+                        } else {
+                            crate::log!(Debug, "fdr:conn", "Sync {sync_id}: closed");
+                        }
+                    }),
+                )?);
             }
             0xbbaa => ping(control)?,
             n => bail!("unsupported FDR control command {n:#x}"),
@@ -187,91 +167,83 @@ impl Drop for Fdr {
 pub(crate) fn handle_connection<S: Read + Write>(
     mut stream: MuxStream,
     stop: &AtomicBool,
-    mut connect: impl FnMut(&str, u16) -> Result<S>,
+    connect: impl FnOnce(&str, u16) -> Result<S>,
 ) -> Result<()> {
-    stream.set_read_timeout(Duration::from_secs(1));
+    stream.set_read_timeout(IDLE_TIMEOUT);
     let mut cmd = [0; 2];
     while read_exact_idle(&mut stream, &mut cmd, stop).context("reading FDR connection command")? {
-        crate::log!(
-            Trace,
-            "fdr:conn",
-            "Command={:#06x}",
-            u16::from_le_bytes(cmd)
-        );
-        match u16::from_le_bytes(cmd) {
+        let command = u16::from_le_bytes(cmd);
+        crate::log!(Trace, "fdr:conn", "Command={command:#06x}");
+        match command {
             0xbbaa => {
                 crate::log!(Trace, "fdr:conn", "Ping");
-                stream.set_read_timeout(Duration::from_secs(20));
+                stream.set_read_timeout(HANDSHAKE_TIMEOUT);
                 ping(&mut stream)?;
-                stream.set_read_timeout(Duration::from_secs(1));
+                stream.set_read_timeout(IDLE_TIMEOUT);
             }
             _ if cmd[0] == 5 && cmd[1] != 0 => {
-                stream.set_read_timeout(Duration::from_secs(20));
-                let (host, port, mut socket) =
-                    proxy_handshake(&mut stream, cmd[1], |host, port| {
-                        crate::log!(Debug, "fdr:proxy", "Connecting to {host}:{port}");
-                        let connecting = Instant::now();
-                        let socket = connect(host, port)?;
-                        crate::log!(
-                            Debug,
-                            "fdr:proxy",
-                            "{host}:{port}: connected in {:.3} s",
-                            connecting.elapsed().as_secs_f64()
-                        );
-                        Ok(socket)
-                    })?;
-                stream.set_read_timeout(Duration::from_millis(100));
-                let mut buffer = vec![0; 32768];
-                let relaying = Instant::now();
-                let mut from_mac = 0u64;
-                let mut from_upstream = 0u64;
-                let result = (|| -> Result<&str> {
-                    while !stop.load(Ordering::Relaxed) {
-                        match stream.read(&mut buffer) {
-                            Ok(0) => return Ok("EOF from Mac"),
-                            Ok(n) => {
-                                from_mac += n as u64;
-                                socket
-                                    .write_all(&buffer[..n])
-                                    .context("writing FDR payload to proxy/Apple")?;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                            Err(e) => return Err(e).context("reading FDR payload from Mac"),
-                        }
-                        match socket.read(&mut buffer) {
-                            Ok(0) => return Ok("EOF from proxy/Apple"),
-                            Ok(n) => {
-                                from_upstream += n as u64;
-                                stream
-                                    .write_all(&buffer[..n])
-                                    .context("writing FDR payload to Mac")?;
-                            }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                                ) => {}
-                            Err(e) => {
-                                return Err(e).context("reading FDR payload from proxy/Apple");
-                            }
-                        }
-                    }
-                    Ok("FDR stopped")
-                })();
-                let reason = match &result {
-                    Ok(reason) => (*reason).to_owned(),
-                    Err(error) => format!("{error:#}"),
-                };
-                crate::log!(
-                    Debug,
-                    "fdr:proxy",
-                    "{host}:{port}: {reason}; TX={from_mac} B, RX={from_upstream} B; {:.3} s",
-                    relaying.elapsed().as_secs_f64()
-                );
-                return result.map(|_| ());
+                stream.set_read_timeout(HANDSHAKE_TIMEOUT);
+                let (host, port, socket) = proxy_handshake(&mut stream, cmd[1], connect)?;
+                return relay(&mut stream, socket, stop, &host, port);
             }
             n => bail!("unsupported FDR connection command {n:#x}"),
         }
     }
     Ok(())
+}
+
+fn relay(
+    stream: &mut MuxStream,
+    mut socket: impl Read + Write,
+    stop: &AtomicBool,
+    host: &str,
+    port: u16,
+) -> Result<()> {
+    stream.set_read_timeout(Duration::from_millis(100));
+    let mut buffer = vec![0; 32768];
+    let relaying = Instant::now();
+    let mut from_mac = 0u64;
+    let mut from_upstream = 0u64;
+    let result = (|| -> Result<&str> {
+        while !stop.load(Ordering::Relaxed) {
+            match stream.read(&mut buffer) {
+                Ok(0) => return Ok("EOF from Mac"),
+                Ok(n) => {
+                    from_mac += n as u64;
+                    socket
+                        .write_all(&buffer[..n])
+                        .context("writing FDR payload to proxy/Apple")?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => return Err(e).context("reading FDR payload from Mac"),
+            }
+            match socket.read(&mut buffer) {
+                Ok(0) => return Ok("EOF from proxy/Apple"),
+                Ok(n) => {
+                    from_upstream += n as u64;
+                    stream.write_all(&buffer[..n]).context("writing FDR payload to Mac")?;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(e) => {
+                    return Err(e).context("reading FDR payload from proxy/Apple");
+                }
+            }
+        }
+        Ok("FDR stopped")
+    })();
+    let reason = match &result {
+        Ok(reason) => (*reason).to_owned(),
+        Err(error) => format!("{error:#}"),
+    };
+    crate::log!(
+        Debug,
+        "fdr:proxy",
+        "{host}:{port}: {reason}; TX={from_mac} B, RX={from_upstream} B; {:.3} s",
+        relaying.elapsed().as_secs_f64()
+    );
+    result.map(|_| ())
 }

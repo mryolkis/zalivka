@@ -15,10 +15,7 @@ fn info(stream: &mut impl Write, length: u64, checksum: bool) -> Result<()> {
         ("FEC Slice Stride", 40u64.into()),
         ("Packet Payload Size", 1450u64.into()),
         ("Packets Per FEC", 25u64.into()),
-        (
-            "Payload",
-            wire::dict([("Port", 1u64.into()), ("Size", length.into())]),
-        ),
+        ("Payload", wire::dict([("Port", 1u64.into()), ("Size", length.into())])),
     ]);
     if checksum {
         d.insert("Checksum Chunk Size".into(), (CHUNK as u64).into());
@@ -36,10 +33,7 @@ pub fn transfer(
     let _trace = crate::logging::firmware_transfer();
     let mut stream = BufReader::new(stream);
     let mut message = wire::receive_xml(&mut stream)?;
-    ensure!(
-        wire::string(&message, &["Command"])? == "Initiate",
-        "ASR did not send Initiate"
-    );
+    ensure!(wire::string(&message, &["Command"])? == "Initiate", "ASR did not send Initiate");
     let mut checksum = false;
     let mut requests = 0u64;
     loop {
@@ -51,8 +45,8 @@ pub fn transfer(
             "OOBData" => {
                 requests += 1;
                 ensure!(requests <= 100000, "too many ASR validation requests");
-                let offset = wire::number(wire::get(&message, &["OOB Offset"])?)?;
-                let count = wire::number(wire::get(&message, &["OOB Length"])?)?;
+                let offset = wire::number_at(&message, &["OOB Offset"])?;
+                let count = wire::number_at(&message, &["OOB Length"])?;
                 ensure!(
                     count <= 64 * 1024 * 1024
                         && offset.checked_add(count).is_some_and(|end| end <= length),
@@ -83,9 +77,7 @@ pub fn transfer(
                 break;
             }
 
-            image
-                .read_exact(&mut block[..n])
-                .context("reading filesystem image")?;
+            image.read_exact(&mut block[..n]).context("reading filesystem image")?;
             if checksum {
                 let digest = Sha1::digest(&block[..n]);
                 block[n..n + 20].copy_from_slice(&digest);

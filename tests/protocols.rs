@@ -11,7 +11,7 @@ use zalivka::{
     asr, catalog,
     device::{self, DeviceInfo, Mode},
     dfu, img4,
-    ipsw::{Identity, Ipsw},
+    ipsw::{self, Identity, Ipsw},
     mux::{self, PacketTransport, Session},
     net, restore, tss,
     usb::RecoveryTransport,
@@ -22,7 +22,11 @@ use zalivka::{
 mod test_mux;
 #[path = "support/mod.rs"]
 mod test_support;
-use test_mux::{tcp, version_packet};
+use test_mux::{syn_ack, tcp, version_packet};
+use test_support::{
+    Duplex, PacketLog, Scripted as MockMux, boolean, data_field, dictionary_field_mut, info_mut,
+    manifest_mut, number_field, scripted as mock_mux,
+};
 
 #[path = "protocols/asr.rs"]
 mod asr_tests;
@@ -51,16 +55,6 @@ mod usb_tests;
 #[path = "protocols/wire.rs"]
 mod wire_tests;
 
-fn manifest_mut(id: &mut Identity) -> &mut plist::Dictionary {
-    id.value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Manifest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-}
-
 fn device_info() -> DeviceInfo {
     let mut d = DeviceInfo::parse("CPID:8103 CPRV:11 CPFM:03 SCEP:01 BDID:0A ECID:000123456789ABCD IBFL:3C SDOM:01 SRTG:[iBoot-1234]", Mode::Dfu).unwrap();
     d.set_nonces("NONC:0011223344556677 SNON:8899aabb").unwrap();
@@ -74,20 +68,24 @@ fn im4p(kind: &[u8]) -> Vec<u8> {
     fields.extend(img4::element(4, b"firmware payload"));
     img4::element(0x30, &fields)
 }
+
 fn ticket() -> Vec<u8> {
     img4::element(0x30, &img4::element(0x16, b"IM4M"))
 }
+
+const FIXTURE_COMPONENTS: [&str; 6] = [
+    "iBSS",
+    "iBEC",
+    "RestoreRamDisk",
+    "RestoreDeviceTree",
+    "RestoreKernelCache",
+    "OS",
+];
+
 fn identity() -> Identity {
     let mut manifest = plist::Dictionary::new();
-    for name in [
-        "iBSS",
-        "iBEC",
-        "RestoreRamDisk",
-        "RestoreDeviceTree",
-        "RestoreKernelCache",
-        "OS",
-    ] {
-        let bytes = im4p(b"test");
+    let bytes = im4p(b"test");
+    for name in FIXTURE_COMPONENTS {
         manifest.insert(
             name.into(),
             wire::dict([
@@ -146,45 +144,30 @@ fn identity() -> Identity {
     )
 }
 
-struct Duplex {
-    input: Cursor<Vec<u8>>,
-    output: Vec<u8>,
-    fragment: usize,
-}
-impl Duplex {
-    fn new(input: Vec<u8>, fragment: usize) -> Self {
-        Self {
-            input: Cursor::new(input),
-            output: vec![],
-            fragment,
-        }
-    }
-}
-impl Read for Duplex {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        let n = b.len().min(self.fragment);
-        self.input.read(&mut b[..n])
-    }
-}
-impl Write for Duplex {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.output.extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+fn mock_restored(extra: impl IntoIterator<Item = Vec<u8>>) -> (Session, mux::MuxStream, PacketLog) {
+    let mut packets = vec![version_packet(), syn_ack(62078, 1)];
+    packets.extend(extra);
+    let (usb, output) = mock_mux(packets);
+    let session = Session::new(usb).unwrap();
+    let main = session.connect(62078).unwrap();
+    (session, main, output)
 }
 
-use test_support::{Scripted as MockMux, scripted as mock_mux};
-
-fn mux_output(output: &Arc<Mutex<Vec<Vec<u8>>>>, port: u16) -> Cursor<Vec<u8>> {
+fn mux_output(output: &PacketLog, port: u16) -> Cursor<Vec<u8>> {
     Cursor::new(test_support::payloads(output, port))
 }
+
 struct LiveMux {
     input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<Vec<u8>>,
 }
+
+fn live_mux() -> (LiveMux, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+    let (input, incoming) = mpsc::channel();
+    let (output, outgoing) = mpsc::channel();
+    (LiveMux { input: incoming, output }, input, outgoing)
+}
+
 impl PacketTransport for LiveMux {
     fn write_packet(&mut self, bytes: &[u8]) -> Result<()> {
         self.output.send(bytes.to_vec())?;
@@ -223,30 +206,18 @@ fn fixture_compression(
     }
     let manifest = wire::dict([
         ("BuildIdentities", Value::Array(ids)),
-        (
-            "SupportedProductTypes",
-            Value::Array(vec!["MacBookAir10,1".into()]),
-        ),
+        ("SupportedProductTypes", Value::Array(vec!["MacBookAir10,1".into()])),
         ("ProductVersion", "11.0".into()),
         ("ProductBuildVersion", "20A2411".into()),
     ]);
-    let paths: Vec<_> = [
-        "iBSS",
-        "iBEC",
-        "RestoreRamDisk",
-        "RestoreDeviceTree",
-        "RestoreKernelCache",
-        "OS",
-    ]
-    .into_iter()
-    .filter(|name| !missing || *name != "iBEC")
-    .map(|name| format!("Firmware/{name}"))
-    .collect();
-    let payload = im4p(b"test");
-    let mut entries: Vec<_> = paths
-        .iter()
-        .map(|path| (path.as_str(), payload.as_slice()))
+    let paths: Vec<_> = FIXTURE_COMPONENTS
+        .into_iter()
+        .filter(|name| !missing || *name != "iBEC")
+        .map(|name| format!("Firmware/{name}"))
         .collect();
+    let payload = im4p(b"test");
+    let mut entries: Vec<_> =
+        paths.iter().map(|path| (path.as_str(), payload.as_slice())).collect();
     entries.extend_from_slice(files);
     test_support::ipsw(&manifest, &entries, compression)
 }
@@ -254,28 +225,16 @@ fn fixture_compression(
 fn recovery_identity() -> Identity {
     let mut id = identity();
     id.index = 1;
-    id.value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("Variant".into(), "macOS Customer".into());
-    id.value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("MacOSVariant");
+    let info = info_mut(&mut id.value);
+    info.insert("Variant".into(), "macOS Customer".into());
+    info.remove("MacOSVariant");
     let manifest = manifest_mut(&mut id);
     manifest.insert("KernelCache".into(), manifest["RestoreKernelCache"].clone());
     id
 }
 
 fn component_entry(path: &str, bytes: &[u8]) -> Value {
+    let tag = img4::payload_type(bytes).unwrap_or(*b"test");
     wire::dict([
         ("Trusted", true.into()),
         ("Digest", Value::Data(Sha384::digest(bytes).to_vec())),
@@ -283,15 +242,7 @@ fn component_entry(path: &str, bytes: &[u8]) -> Value {
             "Info",
             wire::dict([
                 ("Path", path.into()),
-                (
-                    "Img4PayloadType",
-                    img4::type_offset(bytes)
-                        .map(|offset| {
-                            String::from_utf8(bytes[offset..offset + 4].to_vec()).unwrap()
-                        })
-                        .unwrap_or("test".into())
-                        .into(),
-                ),
+                ("Img4PayloadType", std::str::from_utf8(&tag).unwrap().into()),
                 ("Personalize", true.into()),
             ]),
         ),
@@ -319,12 +270,5 @@ fn context_mut(state: &mut restore::RestoreSession) -> &mut restore::RestoreCont
 }
 
 fn declare_type(id: &mut Identity, name: &str, tag: &str) {
-    manifest_mut(id)[name]
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("Img4PayloadType".into(), tag.into());
+    info_mut(&mut manifest_mut(id)[name]).insert("Img4PayloadType".into(), tag.into());
 }

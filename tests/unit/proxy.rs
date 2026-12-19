@@ -1,5 +1,6 @@
 use super::*;
 use crate::platform::proxy::{environment_proxy, from_windows_list, routes_from_strings};
+use crate::test_net::{accept, read_header};
 use std::io::{self, Read, Write};
 
 #[test]
@@ -13,10 +14,7 @@ fn tunnel_destination_selects_the_same_environment_and_windows_proxy() {
         let uri = target_uri("example.apple.com", port).unwrap();
         assert_eq!(uri.host(), Some("example.apple.com"));
         assert_eq!(uri.port_u16(), Some(port));
-        assert_eq!(
-            environment_proxy(&uri, read).unwrap().unwrap().host(),
-            expected
-        );
+        assert_eq!(environment_proxy(&uri, read).unwrap().flatten().unwrap().host(), expected);
         assert_eq!(
             from_windows_list(&uri, "http=web:8080;https=secure:3128", "")
                 .unwrap()
@@ -30,16 +28,11 @@ fn tunnel_destination_selects_the_same_environment_and_windows_proxy() {
 #[test]
 fn fdr_direct_connection_retains_short_read_timeout() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let uri = format!("https://{}/", listener.local_addr().unwrap())
-        .parse()
-        .unwrap();
-    let mut tunnel = connect_via(&uri, None).unwrap();
-    let (mut stream, _) = listener.accept().unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut tunnel = connect_via("127.0.0.1", port, vec![None]).unwrap();
+    let mut stream = accept(&listener);
     let mut byte = [0];
-    assert_eq!(
-        tunnel.read(&mut byte).unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
+    assert_eq!(tunnel.read(&mut byte).unwrap_err().kind(), io::ErrorKind::TimedOut);
     stream.write_all(b"x").unwrap();
     tunnel.read_exact(&mut byte).unwrap();
     assert_eq!(byte, *b"x");
@@ -111,40 +104,27 @@ fn pac_failover_only_retries_connection_failures_and_never_invents_direct() {
 
 #[test]
 fn fdr_uses_the_next_pac_proxy_without_resolving_or_inspecting_the_target() {
-    use std::{net::TcpListener, thread, time::Duration};
+    use std::{net::TcpListener, thread};
     let offline = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = offline.local_addr().unwrap();
     drop(offline);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let available = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut header = Vec::new();
-        while !header.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            header.push(byte[0]);
-            assert!(header.len() < 4096);
-        }
-        assert!(header.starts_with(b"CONNECT fdr.does-not-resolve.invalid:443 "));
-        stream
-            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .unwrap();
+        let mut stream = accept(&listener);
+        let header = read_header(&mut stream);
+        assert!(header.len() < 4096);
+        assert!(header.starts_with("CONNECT fdr.does-not-resolve.invalid:443 "));
+        stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
         let mut bytes = [0; 4];
         stream.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"PING");
         stream.write_all(b"PONG").unwrap();
     });
-    let routes = routes_from_strings(vec![
-        format!("http://{address}"),
-        format!("http://{available}"),
-    ])
-    .unwrap();
-    let uri = target_uri("fdr.does-not-resolve.invalid", 443).unwrap();
-    let mut stream = try_routes(routes, |proxy| connect_via(&uri, proxy)).unwrap();
+    let routes =
+        routes_from_strings(vec![format!("http://{address}"), format!("http://{available}")])
+            .unwrap();
+    let mut stream = connect_via("fdr.does-not-resolve.invalid", 443, routes).unwrap();
     stream.write_all(b"PING").unwrap();
     let mut bytes = [0; 4];
     stream.read_exact(&mut bytes).unwrap();

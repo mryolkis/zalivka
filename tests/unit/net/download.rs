@@ -1,10 +1,33 @@
 use super::*;
+use std::path::PathBuf;
+
+fn download_paths() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("restore.ipsw");
+    let part = dir.path().join("restore.ipsw.part");
+    (dir, destination, part)
+}
+
+// Keep the declared length independent of the body to simulate disconnects.
+fn full(length: u64, body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+}
+
+fn partial(range: &str, length: u64, body: &str) -> String {
+    format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: {range}\r\nConnection: close\r\n\r\n{body}"
+    )
+}
+
+const RANGE_REJECTED: &str =
+    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+const UNAVAILABLE: &str =
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #[test]
 fn verified_partial_is_published_without_replacing_another_file() {
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("restore.ipsw");
-    let partial = directory.path().join("restore.ipsw.part");
+    let (_dir, destination, partial) = download_paths();
     std::fs::write(&partial, b"firmware").unwrap();
     download_from(&destination, &Sha256::digest(b"firmware"), 0, |_| {
         panic!("verified partial needs no network")
@@ -40,19 +63,17 @@ fn interrupted_body_read_retries_without_an_http_retry_or_losing_bytes() {
             self.input.read(out)
         }
     }
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("restore.ipsw");
+    let (_dir, destination, _) = download_paths();
     let mut calls = 0;
     download_from(&destination, &Sha256::digest(b"abc"), 0, |offset| {
         calls += 1;
         assert_eq!(offset, 0);
-        Ok(Response::builder()
-            .status(200)
-            .header("Content-Length", "3")
-            .body(ureq::Body::builder().reader(InterruptedOnce {
+        Ok(Response::builder().status(200).header("Content-Length", "3").body(
+            ureq::Body::builder().reader(InterruptedOnce {
                 interrupted: false,
                 input: std::io::Cursor::new(b"abc".to_vec()),
-            }))?)
+            }),
+        )?)
     })
     .unwrap();
     assert_eq!(calls, 1);
@@ -74,30 +95,25 @@ fn firmware_server(responses: Vec<String>) -> (String, thread::JoinHandle<Vec<St
     (format!("http://{address}/firmware"), server)
 }
 
-fn test_download(url: &str, destination: &Path, expected: &[u8]) -> Result<()> {
+fn test_download(url: &str, destination: &Path, expected: &[u8], retries: u8) -> Result<()> {
     let agent = agent_with_body_timeout(None);
     // Production uses fetch(), which enforces Apple's HTTPS host allowlist.
     // These fixtures use the same downloader and request with a local server.
-    download_from(destination, expected, 0, |offset| {
+    download_from(destination, expected, retries, |offset| {
         send_http(&agent, &firmware_request(url, offset)?)
     })
 }
 
 #[test]
 fn automatic_retry_survives_http_and_body_failures_in_one_invocation() {
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("retry.ipsw");
+    let (_dir, destination, _) = download_paths();
     let expected = Sha256::digest(b"firmware payload");
     let (url, server) = firmware_server(vec![
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-        "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfirmware".into(),
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 8-15/16\r\nConnection: close\r\n\r\n payload".into(),
+        UNAVAILABLE.into(),
+        full(16, "firmware"),
+        partial("bytes 8-15/16", 8, " payload"),
     ]);
-    let agent = agent_with_body_timeout(None);
-    download_from(&destination, &expected, 5, |offset| {
-        send_http(&agent, &firmware_request(&url, offset)?)
-    })
-    .unwrap();
+    test_download(&url, &destination, &expected, 5).unwrap();
     assert_eq!(std::fs::read(destination).unwrap(), b"firmware payload");
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 3);
@@ -108,30 +124,18 @@ fn automatic_retry_survives_http_and_body_failures_in_one_invocation() {
 
 #[test]
 fn retry_budget_is_shared_by_http_errors_and_interrupted_bodies() {
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("retry.ipsw");
-    let part = directory.path().join("retry.ipsw.part");
+    let (_dir, destination, part) = download_paths();
     std::fs::write(&part, b"firmware").unwrap();
-    let (url, server) = firmware_server(vec![
-        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 8-15/16\r\nConnection: close\r\n\r\n".into(),
-    ]);
+    let (url, server) = firmware_server(vec![UNAVAILABLE.into(), partial("bytes 8-15/16", 8, "")]);
     let agent = agent_with_body_timeout(None);
-    let result = download_from(
-        &destination,
-        &Sha256::digest(b"firmware payload"),
-        1,
-        |offset| {
-            let mut response = send_http(&agent, &firmware_request(&url, offset)?)?;
-            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-                // A transient status takes precedence over unusable body metadata.
-                response
-                    .headers_mut()
-                    .insert("content-length", "invalid".parse()?);
-            }
-            Ok(response)
-        },
-    );
+    let result = download_from(&destination, &Sha256::digest(b"firmware payload"), 1, |offset| {
+        let mut response = send_http(&agent, &firmware_request(&url, offset)?)?;
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            // A transient status takes precedence over unusable body metadata.
+            response.headers_mut().insert("content-length", "invalid".parse()?);
+        }
+        Ok(response)
+    });
     assert!(result.is_err());
     assert!(!destination.exists());
     assert_eq!(std::fs::read(part).unwrap(), b"firmware");
@@ -146,27 +150,19 @@ fn firmware_download_resumes_after_disconnect_and_verifies_the_entire_file() {
         sha1::Sha1::digest(b"firmware payload").to_vec(),
         Sha256::digest(b"firmware payload").to_vec(),
     ] {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("restore.ipsw");
-        let part = directory.path().join("restore.ipsw.part");
-        let (url, server) = firmware_server(vec![
-            "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfirmware".into(),
-            "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 8-15/16\r\nConnection: close\r\n\r\n payload".into(),
-        ]);
-        assert!(test_download(&url, &destination, &expected).is_err());
+        let (_dir, destination, part) = download_paths();
+        let (url, server) =
+            firmware_server(vec![full(16, "firmware"), partial("bytes 8-15/16", 8, " payload")]);
+        assert!(test_download(&url, &destination, &expected, 0).is_err());
         assert!(!destination.exists());
         assert_eq!(std::fs::read(&part).unwrap(), b"firmware");
-        test_download(&url, &destination, &expected).unwrap();
+        test_download(&url, &destination, &expected, 0).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"firmware payload");
         assert!(!part.exists());
         let requests = server.join().unwrap();
         assert!(!requests[0].contains("range:"));
         assert!(requests[1].contains("range: bytes=8-\r\n"));
-        assert!(
-            requests
-                .iter()
-                .all(|r| r.contains("accept-encoding: identity\r\n"))
-        );
+        assert!(requests.iter().all(|r| r.contains("accept-encoding: identity\r\n")));
         // Publication never replaces an existing user file.
         assert!(
             download_from(&destination, &expected, 0, |_| panic!("unexpected request")).is_err()
@@ -177,22 +173,19 @@ fn firmware_download_resumes_after_disconnect_and_verifies_the_entire_file() {
 #[test]
 fn firmware_resume_restarts_when_range_is_ignored_or_unsatisfiable() {
     for rejected in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("restore.ipsw");
-        std::fs::write(directory.path().join("restore.ipsw.part"), b"stale prefix").unwrap();
+        let (_dir, destination, part) = download_paths();
+        std::fs::write(part, b"stale prefix").unwrap();
         let mut responses = vec![];
         if rejected {
-            responses.push("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+            responses.push(RANGE_REJECTED.into());
         } else {
             // Observed on an Apple distribution server: 200, original
             // Content-Length, but only the requested suffix in the body.
-            responses
-                .push("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nsh".into());
+            responses.push(full(5, "sh"));
         }
-        responses
-            .push("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh".into());
+        responses.push(full(5, "fresh"));
         let (url, server) = firmware_server(responses);
-        test_download(&url, &destination, &Sha256::digest(b"fresh")).unwrap();
+        test_download(&url, &destination, &Sha256::digest(b"fresh"), 0).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"fresh");
         let requests = server.join().unwrap();
         assert!(requests[0].contains("range: bytes=12-\r\n"));
@@ -202,20 +195,14 @@ fn firmware_resume_restarts_when_range_is_ignored_or_unsatisfiable() {
 
 #[test]
 fn malformed_full_response_preserves_the_partial_download() {
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("restore.ipsw");
-    let part = directory.path().join("restore.ipsw.part");
+    let (_dir, destination, part) = download_paths();
     std::fs::write(&part, b"stale prefix").unwrap();
-    let (url, server) = firmware_server(vec![
-        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh".into(),
-    ]);
+    let (url, server) = firmware_server(vec![full(5, "fresh")]);
     let agent = agent();
     let result = download_from(&destination, &Sha256::digest(b"fresh"), 0, |offset| {
         assert_eq!(offset, 12);
         let mut response = send_http(&agent, &firmware_request(&url, offset)?)?;
-        response
-            .headers_mut()
-            .insert("content-length", "invalid".parse()?);
+        response.headers_mut().insert("content-length", "invalid".parse()?);
         Ok(response)
     });
     assert!(result.is_err());
@@ -226,14 +213,11 @@ fn malformed_full_response_preserves_the_partial_download() {
 
 #[test]
 fn firmware_resume_handles_server_limited_ranges_without_skipping_bytes() {
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("restore.ipsw");
-    std::fs::write(directory.path().join("restore.ipsw.part"), b"a").unwrap();
-    let (url, server) = firmware_server(vec![
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/5\r\nConnection: close\r\n\r\nbc".into(),
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 3-4/5\r\nConnection: close\r\n\r\nde".into(),
-    ]);
-    test_download(&url, &destination, &Sha256::digest(b"abcde")).unwrap();
+    let (_dir, destination, part) = download_paths();
+    std::fs::write(part, b"a").unwrap();
+    let (url, server) =
+        firmware_server(vec![partial("bytes 1-2/5", 2, "bc"), partial("bytes 3-4/5", 2, "de")]);
+    test_download(&url, &destination, &Sha256::digest(b"abcde"), 0).unwrap();
     assert_eq!(std::fs::read(&destination).unwrap(), b"abcde");
     let requests = server.join().unwrap();
     assert!(requests[0].contains("range: bytes=1-\r\n"));
@@ -251,28 +235,13 @@ fn firmware_resume_rejects_bad_ranges_and_resets_checksum_mismatches() {
         "bytes 1-18446744073709551615/3",
         "bytes 1-1/3",
     ] {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("restore.ipsw");
-        let part = directory.path().join("restore.ipsw.part");
-        std::fs::write(&part, b"a").unwrap();
-        let (url, server) = firmware_server(vec![format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: {range}\r\nConnection: close\r\n\r\nbc"
-        )]);
-        assert!(
-            test_download(&url, &destination, &Sha256::digest(b"abc")).is_err(),
-            "{range}"
-        );
-        assert!(!destination.exists());
-        assert_eq!(std::fs::read(&part).unwrap(), b"a");
-        server.join().unwrap();
+        assert_rejected_range(range);
     }
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("restore.ipsw");
-    let part = directory.path().join("restore.ipsw.part");
+    let (_dir, destination, part) = download_paths();
     std::fs::write(&part, b"x").unwrap();
-    let (url, server) = firmware_server(vec!["HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/3\r\nConnection: close\r\n\r\nbc".into()]);
+    let (url, server) = firmware_server(vec![partial("bytes 1-2/3", 2, "bc")]);
     assert!(
-        test_download(&url, &destination, &Sha256::digest(b"abc"))
+        test_download(&url, &destination, &Sha256::digest(b"abc"), 0)
             .unwrap_err()
             .to_string()
             .contains("checksum mismatch")
@@ -284,15 +253,9 @@ fn firmware_resume_rejects_bad_ranges_and_resets_checksum_mismatches() {
 
 #[test]
 fn firmware_partial_is_locked_and_a_complete_partial_is_published_without_network() {
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("restore.ipsw");
-    let part = directory.path().join("restore.ipsw.part");
+    let (_dir, destination, part) = download_paths();
     std::fs::write(&part, b"abc").unwrap();
-    let lock = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(&part)
-        .unwrap();
+    let lock = std::fs::File::options().read(true).write(true).open(&part).unwrap();
     lock.try_lock().unwrap();
     let hash = Sha256::digest(b"abc");
     assert!(
@@ -339,20 +302,15 @@ fn firmware_body_streaming_is_not_limited_by_the_metadata_body_deadline() {
 #[test]
 fn encoded_responses_and_changing_range_totals_preserve_the_verified_prefix() {
     for encoding in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("restore.ipsw");
-        let part = directory.path().join("restore.ipsw.part");
+        let (_dir, destination, part) = download_paths();
         std::fs::write(&part, b"a").unwrap();
         let responses = if encoding {
             vec!["HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/3\r\nConnection: close\r\n\r\nbc".into()]
         } else {
-            vec![
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 1-1/4\r\nConnection: close\r\n\r\nb".into(),
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/5\r\nConnection: close\r\n\r\ncde".into(),
-            ]
+            vec![partial("bytes 1-1/4", 1, "b"), partial("bytes 2-4/5", 3, "cde")]
         };
         let (url, server) = firmware_server(responses);
-        let error = test_download(&url, &destination, &Sha256::digest(b"abcde")).unwrap_err();
+        let error = test_download(&url, &destination, &Sha256::digest(b"abcde"), 0).unwrap_err();
         assert!(
             error.to_string().contains(if encoding {
                 "Content-Encoding"
@@ -361,29 +319,22 @@ fn encoded_responses_and_changing_range_totals_preserve_the_verified_prefix() {
             }),
             "{error:#}"
         );
-        assert_eq!(
-            std::fs::read(&part).unwrap(),
-            if encoding { b"a".as_slice() } else { b"ab" }
-        );
+        assert_eq!(std::fs::read(&part).unwrap(), if encoding { b"a".as_slice() } else { b"ab" });
         assert!(!destination.exists());
         server.join().unwrap();
     }
 }
 #[test]
 fn repeated_resume_rejections_stop_instead_of_restarting_forever() {
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("restore.ipsw");
-    std::fs::write(directory.path().join("restore.ipsw.part"), b"a").unwrap();
+    let (_dir, destination, part) = download_paths();
+    std::fs::write(part, b"a").unwrap();
     let (url, server) = firmware_server(vec![
-        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-        "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/2\r\nConnection: close\r\n\r\na".into(),
-        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        RANGE_REJECTED.into(),
+        partial("bytes 0-0/2", 1, "a"),
+        RANGE_REJECTED.into(),
     ]);
-    let error = test_download(&url, &destination, &Sha256::digest(b"ab")).unwrap_err();
-    assert!(
-        error.to_string().contains("repeatedly rejected resume"),
-        "{error:#}"
-    );
+    let error = test_download(&url, &destination, &Sha256::digest(b"ab"), 0).unwrap_err();
+    assert!(error.to_string().contains("repeatedly rejected resume"), "{error:#}");
     assert!(!destination.exists());
     assert_eq!(server.join().unwrap().len(), 3);
 }
@@ -391,13 +342,9 @@ fn repeated_resume_rejections_stop_instead_of_restarting_forever() {
 #[test]
 fn contradictory_full_response_metadata_preserves_partial_bytes() {
     for (header, value) in [("content-range", "bytes 1-2/3"), ("content-length", "+2")] {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("restore.ipsw");
-        let part = directory.path().join("restore.ipsw.part");
+        let (_dir, destination, part) = download_paths();
         std::fs::write(&part, b"a").unwrap();
-        let (url, server) = firmware_server(vec![
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nbc".into(),
-        ]);
+        let (url, server) = firmware_server(vec![full(2, "bc")]);
         let result = download_from(&destination, &Sha256::digest(b"abc"), 0, |offset| {
             let mut response = send_http(&agent(), &firmware_request(&url, offset)?)?;
             response.headers_mut().insert(header, value.parse()?);
@@ -409,19 +356,20 @@ fn contradictory_full_response_metadata_preserves_partial_bytes() {
     }
 }
 
+fn assert_rejected_range(range: &str) {
+    let (_dir, destination, part) = download_paths();
+    std::fs::write(&part, b"a").unwrap();
+    let (url, server) = firmware_server(vec![partial(range, 2, "bc")]);
+    assert!(test_download(&url, &destination, &Sha256::digest(b"abc"), 0).is_err(), "{range}");
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(&part).unwrap(), b"a");
+    server.join().unwrap();
+}
+
 #[test]
 fn range_numbers_cannot_contain_signs() {
     for range in ["bytes +1-2/3", "bytes 1-+2/3", "bytes 1-2/+3"] {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("restore.ipsw");
-        let part = directory.path().join("restore.ipsw.part");
-        std::fs::write(&part, b"a").unwrap();
-        let (url, server) = firmware_server(vec![format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: {range}\r\nConnection: close\r\n\r\nbc"
-        )]);
-        assert!(test_download(&url, &destination, &Sha256::digest(b"abc")).is_err());
-        assert_eq!(std::fs::read(part).unwrap(), b"a");
-        server.join().unwrap();
+        assert_rejected_range(range);
     }
 }
 
@@ -434,10 +382,8 @@ fn a_partial_symlink_cannot_truncate_an_unrelated_file() {
     let destination = directory.path().join("restore.ipsw");
     std::os::unix::fs::symlink(&original, directory.path().join("restore.ipsw.part")).unwrap();
     assert!(
-        download_from(&destination, &Sha256::digest(b"abc"), 0, |_| panic!(
-            "symlink used"
-        ))
-        .is_err()
+        download_from(&destination, &Sha256::digest(b"abc"), 0, |_| panic!("symlink used"))
+            .is_err()
     );
     assert_eq!(std::fs::read(original).unwrap(), b"preserve me");
 }
@@ -445,24 +391,19 @@ fn a_partial_symlink_cannot_truncate_an_unrelated_file() {
 #[test]
 fn new_download_bytes_restore_the_retry_budget_for_ranges_and_interrupted_bodies() {
     for limited_range in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = directory.path().join("retry.ipsw");
+        let (_dir, destination, _) = download_paths();
         let first = if limited_range {
-            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/3\r\nConnection: close\r\n\r\na"
+            partial("bytes 0-0/3", 1, "a")
         } else {
-            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\na"
+            full(3, "a")
         };
         let (url, server) = firmware_server(vec![
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-            first.into(),
-            "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/3\r\nConnection: close\r\n\r\nb".into(),
-            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 2-2/3\r\nConnection: close\r\n\r\nc".into(),
+            UNAVAILABLE.into(),
+            first,
+            partial("bytes 1-2/3", 2, "b"),
+            partial("bytes 2-2/3", 1, "c"),
         ]);
-        let agent = agent_with_body_timeout(None);
-        download_from(&destination, &Sha256::digest(b"abc"), 1, |offset| {
-            send_http(&agent, &firmware_request(&url, offset)?)
-        })
-        .unwrap();
+        test_download(&url, &destination, &Sha256::digest(b"abc"), 1).unwrap();
         assert_eq!(std::fs::read(destination).unwrap(), b"abc");
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 4);

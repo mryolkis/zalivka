@@ -4,10 +4,7 @@ use super::*;
 fn disconnected_plists_report_partial_header_or_body_without_losing_error_kind() {
     for (input, expected) in [
         (vec![0, 0], "reading plist length: received 2 of 4 bytes"),
-        (
-            vec![0, 0, 0, 10, b'<', b'?'],
-            "reading plist body: received 2 of 10 bytes",
-        ),
+        (vec![0, 0, 0, 10, b'<', b'?'], "reading plist body: received 2 of 10 bytes"),
     ] {
         let error = wire::receive(&mut input.as_slice()).unwrap_err();
         assert!(format!("{error:#}").contains(expected));
@@ -32,7 +29,7 @@ fn unframed_xml_uses_element_boundaries_and_preserves_following_messages_and_bin
         let tail = b"\0\xffraw\r\n</plist>";
         let bytes = [xml, &wire::xml(&next).unwrap(), tail].concat();
         for fragment in [1, 3, 4096] {
-            let mut input = std::io::BufReader::with_capacity(128, Duplex::new(bytes.clone(), fragment));
+            let mut input = std::io::BufReader::with_capacity(128, Duplex::fragmented(bytes.clone(), fragment));
             assert_eq!(wire::receive_xml(&mut input).unwrap(), expected);
             assert_eq!(wire::receive_xml(&mut input).unwrap(), next);
             let mut remaining = Vec::new();
@@ -46,10 +43,7 @@ fn unframed_xml_uses_element_boundaries_and_preserves_following_messages_and_bin
 fn unframed_xml_rejects_every_truncated_prefix_and_malformed_document() {
     let xml = b"<plist><dict><key>Command</key><string>Payload</string></dict></plist>";
     for length in 0..xml.len() {
-        assert!(
-            wire::receive_xml(&mut Cursor::new(&xml[..length])).is_err(),
-            "prefix {length}"
-        );
+        assert!(wire::receive_xml(&mut Cursor::new(&xml[..length])).is_err(), "prefix {length}");
     }
     for malformed in [
         &b"<other><plist><dict/></plist></other>"[..],
@@ -58,10 +52,7 @@ fn unframed_xml_rejects_every_truncated_prefix_and_malformed_document() {
         b"<plist><string><![CDATA[</plist>",
         b"<plist/>",
     ] {
-        assert!(
-            wire::receive_xml(&mut Cursor::new(malformed)).is_err(),
-            "{malformed:?}"
-        );
+        assert!(wire::receive_xml(&mut Cursor::new(malformed)).is_err(), "{malformed:?}");
     }
 }
 
@@ -92,7 +83,7 @@ fn framed_plists_handle_fragmented_reads() {
     let value = wire::dict([("MsgType", "StatusMsg".into()), ("Status", 0u64.into())]);
     let mut bytes = Vec::new();
     wire::send(&mut bytes, &value).unwrap();
-    let mut fragmented = Duplex::new(bytes, 1);
+    let mut fragmented = Duplex::fragmented(bytes, 1);
     assert_eq!(wire::receive(&mut fragmented).unwrap(), value);
     for bytes in [vec![0xff; 4], vec![0; 4], vec![0, 0, 0, 9, 1, 2, 3]] {
         assert!(wire::receive(&mut Cursor::new(&bytes)).is_err());
@@ -118,17 +109,10 @@ fn plist_length_and_body_share_one_write_and_still_allow_short_writes() {
             Ok(())
         }
     }
-    let value = wire::dict([
-        ("FileData", Value::Data(vec![3; 8192])),
-        ("Status", (-1i64).into()),
-    ]);
+    let value = wire::dict([("FileData", Value::Data(vec![3; 8192])), ("Status", (-1i64).into())]);
     for binary in [false, true] {
         for limit in [usize::MAX, 7] {
-            let mut out = Output {
-                bytes: Vec::new(),
-                writes: 0,
-                limit,
-            };
+            let mut out = Output { bytes: Vec::new(), writes: 0, limit };
             if binary {
                 wire::send_binary(&mut out, &value).unwrap();
             } else {
@@ -155,10 +139,7 @@ fn binary_plist_and_optional_frames_preserve_framing() {
     wire::send_binary(&mut bytes, &value).unwrap();
     assert_eq!(&bytes[4..12], b"bplist00");
     assert_eq!(wire::receive(&mut Cursor::new(&bytes)).unwrap(), value);
-    assert_eq!(
-        wire::try_receive(&mut Cursor::new(bytes)).unwrap(),
-        Some(value)
-    );
+    assert_eq!(wire::try_receive(&mut Cursor::new(bytes)).unwrap(), Some(value));
     struct Timeout;
     impl Read for Timeout {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -208,10 +189,7 @@ fn optional_plists_retry_interrupted_reads_and_preserve_partial_frame_timeouts()
         if received == 0 {
             assert!(result.unwrap().is_none());
         } else {
-            assert!(
-                result.is_err(),
-                "timeout after {received} bytes was ignored"
-            );
+            assert!(result.is_err(), "timeout after {received} bytes was ignored");
         }
     }
 }

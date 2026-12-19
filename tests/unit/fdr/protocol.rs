@@ -135,10 +135,7 @@ fn proxy_connect_reply_is_complete_and_follows_the_destination_request() {
     impl Write for Peer {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if !self.writes.is_empty() {
-                assert!(
-                    self.connected.get(),
-                    "CONNECT success preceded the upstream connection"
-                );
+                assert!(self.connected.get(), "CONNECT success preceded the upstream connection");
             }
             self.writes.push(bytes.to_vec());
             Ok(bytes.len())
@@ -223,10 +220,7 @@ fn proxy_handshake_accepts_greeting_and_direct_connect_with_fragmented_bytes() {
         };
         expected.extend(&address);
         assert_eq!(peer.output, expected);
-        assert_eq!(
-            peer.input.position() as usize,
-            address.len() + if greeting { 3 } else { 0 }
-        );
+        assert_eq!(peer.input.position() as usize, address.len() + if greeting { 3 } else { 0 });
     }
 }
 
@@ -286,10 +280,7 @@ fn proxy_greeting_selects_no_auth_from_the_entire_method_list() {
         let mut expected = vec![5, 0, 5, 0];
         expected.extend_from_slice(&connect[2..]);
         assert_eq!(peer.output, expected);
-        assert_eq!(
-            peer.input.position() as usize,
-            methods.len() + connect.len()
-        );
+        assert_eq!(peer.input.position() as usize, methods.len() + connect.len());
     }
 }
 

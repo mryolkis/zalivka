@@ -15,10 +15,7 @@ fn bundle_records_are_verified_recursively_and_metadata_alone_is_insufficient() 
     let digest = Sha256::digest(data).to_vec();
     let mut bundle = wire::dict([
         ("unknown product", record(data, &digest)),
-        (
-            "other configs",
-            Value::Array(vec![record(b"config", &Sha256::digest(b"config"))]),
-        ),
+        ("other configs", Value::Array(vec![record(b"config", &Sha256::digest(b"config"))])),
     ]);
     let check = |value: &Value| verify_plist_bundle(&wire::xml(value).unwrap());
     let digests = check(&bundle).unwrap();
@@ -50,10 +47,7 @@ fn large_plist_bundle_is_verified_and_oversized_bundle_is_rejected() {
     bundle.to_writer_binary(&mut binary).unwrap();
     drop(bundle);
     assert!(binary.len() > 64 * 1024 * 1024);
-    assert_eq!(
-        verify_plist_bundle(&binary).unwrap(),
-        HashSet::from([digest])
-    );
+    assert_eq!(verify_plist_bundle(&binary).unwrap(), HashSet::from([digest]));
     drop(binary);
     let mut binary = vec![0; 256 * 1024 * 1024 + 1];
     binary[..8].copy_from_slice(b"bplist00");
@@ -142,8 +136,5 @@ fn uarp_payloads_must_not_overlap_even_when_their_individual_bounds_are_valid() 
     );
     bytes[120..124].copy_from_slice(&8u32.to_be_bytes());
     bytes[116..120].copy_from_slice(&140u32.to_be_bytes());
-    assert_eq!(
-        payload_ranges(&bytes, bytes.len() as u64).unwrap(),
-        [124..140, 140..148]
-    );
+    assert_eq!(payload_ranges(&bytes, bytes.len() as u64).unwrap(), [124..140, 140..148]);
 }

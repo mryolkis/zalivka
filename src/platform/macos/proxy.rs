@@ -106,28 +106,18 @@ pub(crate) fn for_url(uri: &Uri) -> Result<Vec<Option<Proxy>>> {
         && !setting_enabled(&settings, "ProxyAutoConfigEnable")
         && !bypassed(&settings, &target)?
     {
-        if let Some(pac) = dhcp_pac()? {
-            match pac_routes(&url(&pac)?, &target, 0) {
+        let dhcp = dhcp_pac()?;
+        for (address, fallback) in [
+            (dhcp.as_deref(), "DHCP WPAD unavailable; trying DNS"),
+            (Some("http://wpad/wpad.dat"), "DNS WPAD unavailable; using system route"),
+        ] {
+            let Some(address) = address else { continue };
+            match pac_routes(&url(address)?, &target, 0) {
                 Ok(routes) => return Ok(routes),
                 Err(error) => {
                     crate::progress::check_cancelled()?;
-                    crate::log!(
-                        Debug,
-                        "proxy:wpad",
-                        "DHCP WPAD unavailable; trying DNS: {error:#}"
-                    );
+                    crate::log!(Debug, "proxy:wpad", "{fallback}: {error:#}");
                 }
-            }
-        }
-        match pac_routes(&url("http://wpad/wpad.dat")?, &target, 0) {
-            Ok(discovered) => return Ok(discovered),
-            Err(error) => {
-                crate::progress::check_cancelled()?;
-                crate::log!(
-                    Debug,
-                    "proxy:wpad",
-                    "DNS WPAD unavailable; using system route: {error:#}"
-                );
             }
         }
     }
@@ -135,9 +125,7 @@ pub(crate) fn for_url(uri: &Uri) -> Result<Vec<Option<Proxy>>> {
 }
 
 fn setting(dictionary: &Dictionary, key: &str) -> Option<CFType> {
-    dictionary
-        .find(CFString::new(key))
-        .map(|value| (*value).clone())
+    dictionary.find(CFString::new(key)).map(|value| (*value).clone())
 }
 fn setting_enabled(dictionary: &Dictionary, key: &str) -> bool {
     setting(dictionary, key).is_some_and(|value| {
@@ -162,10 +150,7 @@ fn bypassed(settings: &Dictionary, target: &CFURL) -> Result<bool> {
         ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
     ] {
         items.push((CFString::new(enable), CFNumber::from(1).as_CFType()));
-        items.push((
-            CFString::new(host),
-            CFString::new("proxy.invalid").as_CFType(),
-        ));
+        items.push((CFString::new(host), CFString::new("proxy.invalid").as_CFType()));
         items.push((CFString::new(port), CFNumber::from(80).as_CFType()));
     }
     let routes = proxies_for_settings(target, &Dictionary::from_CFType_pairs(&items))?;
@@ -176,19 +161,11 @@ fn pac_routes(pac: &CFURL, target: &CFURL, depth: usize) -> Result<Vec<Option<Pr
     let address = pac.get_string().to_string();
     let script =
         crate::net::proxy_script(&address).with_context(|| format!("loading PAC {address}"))?;
-    let script = CFString::new(&script);
-    resolve(
-        &execute_pac(|callback, context| unsafe {
-            CFNetworkExecuteProxyAutoConfigurationScript(
-                script.as_concrete_TypeRef(),
-                target.as_concrete_TypeRef(),
-                callback,
-                context,
-            )
-        })?,
-        target,
-        depth + 1,
-    )
+    script_routes(&CFString::new(&script), target, depth)
+}
+
+fn script_routes(script: &CFString, target: &CFURL, depth: usize) -> Result<Vec<Option<Proxy>>> {
+    resolve(&execute_pac(script, target)?, target, depth + 1)
 }
 
 #[link(name = "SystemConfiguration", kind = "framework")]
@@ -209,17 +186,9 @@ unsafe extern "C" {
 fn dhcp_pac() -> Result<Option<String>> {
     let name = CFString::new("Zalivka proxy discovery");
     let store = unsafe {
-        SCDynamicStoreCreate(
-            ptr::null(),
-            name.as_concrete_TypeRef(),
-            None,
-            ptr::null_mut(),
-        )
+        SCDynamicStoreCreate(ptr::null(), name.as_concrete_TypeRef(), None, ptr::null_mut())
     };
-    ensure!(
-        !store.is_null(),
-        "opening macOS network configuration for WPAD"
-    );
+    ensure!(!store.is_null(), "opening macOS network configuration for WPAD");
     let store = unsafe { CFType::wrap_under_create_rule(store) };
     let key = CFString::new("State:/Network/Global/IPv4");
     let global =
@@ -254,15 +223,7 @@ fn dhcp_pac() -> Result<Option<String>> {
     if pac.is_empty() {
         return Ok(None);
     }
-    let uri: Uri = pac.parse().context("invalid DHCP WPAD URL")?;
-    ensure!(
-        matches!(uri.scheme_str(), Some("http" | "https"))
-            && uri.host().is_some()
-            && !uri
-                .authority()
-                .is_some_and(|authority| authority.as_str().contains('@')),
-        "DHCP WPAD requires an HTTP(S) PAC URL without embedded credentials"
-    );
+    crate::net::pac_url(pac).context("invalid DHCP WPAD URL")?;
     Ok(Some(pac.to_owned()))
 }
 
@@ -298,10 +259,7 @@ fn resolve(proxies: &Proxies, target: &CFURL, depth: usize) -> Result<Vec<Option
             let pac = if let Some(url) = value.downcast::<CFURL>() {
                 url
             } else {
-                url(&value
-                    .downcast::<CFString>()
-                    .context("invalid PAC URL")?
-                    .to_string())?
+                url(&value.downcast::<CFString>().context("invalid PAC URL")?.to_string())?
             };
             match pac_routes(&pac, target, depth) {
                 Ok(resolved) => routes.extend(resolved),
@@ -315,18 +273,7 @@ fn resolve(proxies: &Proxies, target: &CFURL, depth: usize) -> Result<Vec<Option
             let script = value(&proxy, unsafe { kCFProxyAutoConfigurationJavaScriptKey })
                 .and_then(|v| v.downcast::<CFString>())
                 .context("missing PAC script")?;
-            routes.extend(resolve(
-                &execute_pac(|callback, context| unsafe {
-                    CFNetworkExecuteProxyAutoConfigurationScript(
-                        script.as_concrete_TypeRef(),
-                        target.as_concrete_TypeRef(),
-                        callback,
-                        context,
-                    )
-                })?,
-                target,
-                depth + 1,
-            )?);
+            routes.extend(script_routes(&script, target, depth)?);
         } else {
             let protocols: &[ProxyProtocol] = if kind_is(&kind, unsafe { kCFProxyTypeSOCKS }) {
                 &[ProxyProtocol::Socks5h, ProxyProtocol::Socks4A]
@@ -345,10 +292,7 @@ fn resolve(proxies: &Proxies, target: &CFURL, depth: usize) -> Result<Vec<Option
                 .and_then(|v| v.to_i64())
                 .context("invalid CFNetwork proxy port")?;
             let port = u16::try_from(port).context("CFNetwork proxy port out of range")?;
-            ensure!(
-                !host.is_empty() && port != 0,
-                "invalid CFNetwork proxy address"
-            );
+            ensure!(!host.is_empty() && port != 0, "invalid CFNetwork proxy address");
             for protocol in protocols {
                 let mut builder = Proxy::builder(*protocol).host(&host).port(port);
                 if let Ok(user) = string(&proxy, unsafe { kCFProxyUsernameKey }) {
@@ -366,10 +310,7 @@ fn resolve(proxies: &Proxies, target: &CFURL, depth: usize) -> Result<Vec<Option
     {
         return Err(error);
     }
-    ensure!(
-        !routes.is_empty(),
-        "macOS proxy resolver returned no routes"
-    );
+    ensure!(!routes.is_empty(), "macOS proxy resolver returned no routes");
     Ok(routes)
 }
 
@@ -389,9 +330,7 @@ extern "C" fn pac_finished(info: *mut c_void, proxies: CFArrayRef, error: CFErro
     }
 }
 
-fn execute_pac(
-    start: impl FnOnce(Callback, *mut ClientContext) -> CFRunLoopSourceRef,
-) -> Result<Proxies> {
+fn execute_pac(script: &CFString, target: &CFURL) -> Result<Proxies> {
     let mut result: Option<Result<Proxies>> = None;
     let mut context = ClientContext {
         version: 0,
@@ -400,7 +339,14 @@ fn execute_pac(
         release: None,
         description: None,
     };
-    let source = start(pac_finished, &mut context);
+    let source = unsafe {
+        CFNetworkExecuteProxyAutoConfigurationScript(
+            script.as_concrete_TypeRef(),
+            target.as_concrete_TypeRef(),
+            pac_finished,
+            &mut context,
+        )
+    };
     ensure!(!source.is_null(), "starting macOS PAC/WPAD resolution");
     let source = unsafe { CFRunLoopSource::wrap_under_create_rule(source) };
     let run_loop = CFRunLoop::get_current();
@@ -410,10 +356,7 @@ fn execute_pac(
     let waited = (|| {
         while result.is_none() {
             crate::progress::check_cancelled()?;
-            ensure!(
-                Instant::now() < deadline,
-                "macOS PAC/WPAD resolution timed out"
-            );
+            ensure!(Instant::now() < deadline, "macOS PAC/WPAD resolution timed out");
             CFRunLoop::run_in_mode(mode, Duration::from_millis(50), true);
         }
         Ok(())

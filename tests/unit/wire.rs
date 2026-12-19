@@ -51,12 +51,7 @@ fn all_plist_formats_preserve_values_at_the_depth_limit_and_reject_the_next_leve
             if depth <= 128 {
                 assert_eq!(decoded.unwrap(), value);
             } else {
-                assert!(
-                    decoded
-                        .unwrap_err()
-                        .to_string()
-                        .contains("nested too deeply")
-                );
+                assert!(decoded.unwrap_err().to_string().contains("nested too deeply"));
             }
         }
     }
@@ -77,12 +72,7 @@ fn malformed_collections_and_trailing_roots_are_not_accepted_as_partial_values()
 
 #[test]
 fn xml_depth_is_bounded_before_decoding_nested_values() {
-    let xml = format!(
-        "<plist>{}{}{}",
-        "<array>".repeat(300),
-        "</array>".repeat(300),
-        "</plist>"
-    );
+    let xml = format!("<plist>{}{}{}", "<array>".repeat(300), "</array>".repeat(300), "</plist>");
     assert!(
         receive_xml(&mut xml.as_bytes())
             .unwrap_err()
@@ -94,10 +84,7 @@ fn xml_depth_is_bounded_before_decoding_nested_values() {
 #[test]
 fn plist_writer_refuses_growth_past_its_budget_without_partial_writes() {
     let mut bytes = Vec::new();
-    let mut writer = LimitedWriter {
-        bytes: &mut bytes,
-        remaining: 3,
-    };
+    let mut writer = LimitedWriter { bytes: &mut bytes, remaining: 3 };
     writer.write_all(b"ab").unwrap();
     assert!(writer.write_all(b"cd").is_err());
     writer.write_all(b"c").unwrap();
@@ -111,10 +98,7 @@ fn optional_metadata_distinguishes_absence_from_malformed_present_values() {
     assert_eq!(optional(&missing, &["Arguments", "Flag"]).unwrap(), None);
     for flag in [false, true] {
         let message = dict([("Arguments", dict([("Flag", flag.into())]))]);
-        assert_eq!(
-            optional_boolean(&message, &["Arguments", "Flag"]).unwrap(),
-            Some(flag)
-        );
+        assert_eq!(optional_boolean(&message, &["Arguments", "Flag"]).unwrap(), Some(flag));
     }
     for message in [
         false.into(),
@@ -131,9 +115,7 @@ fn optional_metadata_distinguishes_absence_from_malformed_present_values() {
 fn unframed_xml_size_limit_also_bounds_an_unterminated_comment() {
     let limit = 64 * 1024;
     let prefix = b"<plist><!--";
-    let input = prefix
-        .as_slice()
-        .chain(std::io::repeat(b'x').take(limit as u64));
+    let input = prefix.as_slice().chain(std::io::repeat(b'x').take(limit as u64));
     let mut input = std::io::BufReader::new(input);
     assert!(receive_xml_limited(&mut input, limit).is_err());
     let mut remaining = Vec::new();
@@ -155,12 +137,7 @@ fn oversized_plist_frames_are_rejected_before_reading_the_body() {
 
 #[test]
 fn data_request_names_are_consistent_across_envelopes_and_direct_messages() {
-    for envelope in [
-        None,
-        Some("DataRequestMsg"),
-        Some("AsyncDataRequestMsg"),
-        Some("URLAsset"),
-    ] {
+    for envelope in [None, Some("DataRequestMsg"), Some("AsyncDataRequestMsg"), Some("URLAsset")] {
         let mut message = dict([("DataType", "URLAsset".into())]);
         if let Some(envelope) = envelope {
             message
@@ -170,19 +147,13 @@ fn data_request_names_are_consistent_across_envelopes_and_direct_messages() {
         }
         assert_eq!(data_type(&message).unwrap(), "URLAsset");
     }
-    assert_eq!(
-        data_type(&dict([("MsgType", "URLAsset".into())])).unwrap(),
-        "URLAsset"
-    );
+    assert_eq!(data_type(&dict([("MsgType", "URLAsset".into())])).unwrap(), "URLAsset");
     for message in [
         dict([("MsgType", "DataRequestMsg".into())]),
         dict([("MsgType", "AsyncDataRequestMsg".into())]),
         dict([("MsgType", "URLAsset".into()), ("DataType", false.into())]),
         dict([("MsgType", false.into()), ("DataType", "URLAsset".into())]),
-        dict([
-            ("MsgType", "StatusMsg".into()),
-            ("DataType", "URLAsset".into()),
-        ]),
+        dict([("MsgType", "StatusMsg".into()), ("DataType", "URLAsset".into())]),
         dict([
             ("MsgType", "URLAsset".into()),
             ("DataType", "StreamedImageDecryptionKey".into()),
@@ -230,17 +201,7 @@ fn unsigned_plist_numbers_reject_signs_and_accept_only_digits_in_the_selected_ra
     for (value, expected) in [("0", 0), ("42", 42), ("0xff", 255), ("0XFF", 255)] {
         assert_eq!(number(&value.into()).unwrap(), expected);
     }
-    for value in [
-        "+1",
-        "0x+1",
-        "-1",
-        " 1",
-        "1 ",
-        "0x",
-        "",
-        "0x0x1",
-        "18446744073709551616",
-    ] {
+    for value in ["+1", "0x+1", "-1", " 1", "1 ", "0x", "", "0x0x1", "18446744073709551616"] {
         assert!(number(&value.into()).is_err(), "{value}");
     }
 }

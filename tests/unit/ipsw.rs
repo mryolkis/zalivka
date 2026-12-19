@@ -28,14 +28,8 @@ fn prefetch_preserves_short_reads_interruptions_and_final_partial_blocks() {
     for size in [0, 1, STREAM_CHUNK, 3 * STREAM_CHUNK + 123] {
         let expected: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
         let mut output = Vec::new();
-        let input = Fragmented {
-            bytes: &expected,
-            interrupt: false,
-        };
-        assert_eq!(
-            copy_prefetched(input, &mut output).unwrap(),
-            expected.len() as u64
-        );
+        let input = Fragmented { bytes: &expected, interrupt: false };
+        assert_eq!(copy_prefetched(input, &mut output).unwrap(), expected.len() as u64);
         assert_eq!(output, expected);
     }
 }
@@ -71,23 +65,14 @@ fn prefetch_overlaps_reads_with_writes_bounds_read_ahead_and_joins_on_output_fai
                 // While this write is blocked, the next block is queued and
                 // one more can be read. A fourth read must wait for output.
                 for expected in 1..=3 {
-                    assert_eq!(
-                        self.reads.recv_timeout(Duration::from_secs(5)).unwrap(),
-                        expected
-                    );
+                    assert_eq!(self.reads.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
                 }
-                assert!(matches!(
-                    self.reads.try_recv(),
-                    Err(mpsc::TryRecvError::Empty)
-                ));
+                assert!(matches!(self.reads.try_recv(), Err(mpsc::TryRecvError::Empty)));
                 assert_eq!(bytes, vec![1; STREAM_CHUNK]);
                 return Ok(17);
             }
             assert_eq!(bytes.len(), STREAM_CHUNK - 17);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "original output failure",
-            ))
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "original output failure"))
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -104,10 +89,7 @@ fn prefetch_overlaps_reads_with_writes_bounds_read_ahead_and_joins_on_output_fai
     let error = copy_prefetched(input, &mut output).unwrap_err();
     assert_eq!(output.calls, 2);
     assert_eq!(error.to_string(), "original output failure");
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
     assert!(dropped.load(Ordering::Acquire));
 }
 
@@ -123,11 +105,9 @@ fn prefetch_propagates_input_failure_after_queued_data() {
         }
     }
     let mut output = Vec::new();
-    let error = copy_prefetched(
-        BrokenReader(Cursor::new(vec![7; STREAM_CHUNK + 123])),
-        &mut output,
-    )
-    .unwrap_err();
+    let error =
+        copy_prefetched(BrokenReader(Cursor::new(vec![7; STREAM_CHUNK + 123])), &mut output)
+            .unwrap_err();
     assert_eq!(error.to_string(), "input failed");
     assert_eq!(output, vec![7; STREAM_CHUNK]);
 }
@@ -204,19 +184,13 @@ fn image_streaming_throughput() {
     }
     let bytes: Vec<_> = (0..64 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let expected = crc32fast::hash(&bytes);
-    for compression in [
-        zip::CompressionMethod::Stored,
-        zip::CompressionMethod::Deflated,
-    ] {
+    for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
         let manifest = crate::wire::dict([
             (
                 "BuildIdentities",
                 plist::Value::Array(vec![plist::Value::Dictionary(Default::default())]),
             ),
-            (
-                "SupportedProductTypes",
-                plist::Value::Array(vec!["MacBookAir10,1".into()]),
-            ),
+            ("SupportedProductTypes", plist::Value::Array(vec!["MacBookAir10,1".into()])),
         ]);
         let file = crate::test_support::ipsw(&manifest, &[("OS.dmg", &bytes)], compression);
         for baseline in [true, false] {
@@ -235,10 +209,7 @@ fn image_streaming_throughput() {
                     .unwrap();
                     std::io::copy(&mut zip.by_name("OS.dmg").unwrap(), &mut output).unwrap();
                 } else {
-                    Ipsw::open(file.path())
-                        .unwrap()
-                        .stream("OS.dmg", &mut output)
-                        .unwrap();
+                    Ipsw::open(file.path()).unwrap().stream("OS.dmg", &mut output).unwrap();
                 }
                 assert_eq!(output.bytes, bytes.len() as u64);
                 assert_eq!(output.crc.finalize(), expected);
@@ -269,14 +240,8 @@ fn filesystem_fixture(
     );
     let file = crate::test_support::ipsw(
         &crate::wire::dict([
-            (
-                "BuildIdentities",
-                plist::Value::Array(vec![identity.value.clone()]),
-            ),
-            (
-                "SupportedProductTypes",
-                plist::Value::Array(vec!["MacBookAir10,1".into()]),
-            ),
+            ("BuildIdentities", plist::Value::Array(vec![identity.value.clone()])),
+            ("SupportedProductTypes", plist::Value::Array(vec!["MacBookAir10,1".into()])),
         ]),
         &[("OS.dmg", &image)],
         compression,
@@ -300,10 +265,7 @@ fn prepared_filesystems_are_reused_with_independent_worker_cursors_and_cleaned_u
     let mut second = worker.image("OS.dmg").unwrap();
     first.read_exact(&mut [0; 7]).unwrap();
     let mut streamed = Vec::new();
-    assert_eq!(
-        ipsw.stream("OS.dmg", &mut streamed).unwrap(),
-        expected.len() as u64
-    );
+    assert_eq!(ipsw.stream("OS.dmg", &mut streamed).unwrap(), expected.len() as u64);
     assert_eq!(streamed, expected);
     let mut bytes = Vec::new();
     second.read_to_end(&mut bytes).unwrap();
@@ -321,10 +283,7 @@ fn filesystem_preparation_rejects_storage_and_crc_failures_before_caching_an_ima
     let (archive, identity, _) = filesystem_fixture(zip::CompressionMethod::Deflated, false);
     let mut ipsw = Ipsw::open(archive.path()).unwrap();
     let not_a_directory = tempfile::NamedTempFile::new().unwrap();
-    assert!(
-        ipsw.prepare_filesystem_in(&identity, not_a_directory.path())
-            .is_err()
-    );
+    assert!(ipsw.prepare_filesystem_in(&identity, not_a_directory.path()).is_err());
     assert!(ipsw.prepared_images.is_empty());
     let (archive, identity, _) = filesystem_fixture(zip::CompressionMethod::Deflated, true);
     let mut ipsw = Ipsw::open(archive.path()).unwrap();
@@ -336,20 +295,11 @@ fn filesystem_preparation_rejects_storage_and_crc_failures_before_caching_an_ima
 fn stored_and_prepared_images_have_the_same_bounds_and_independent_cursors() {
     use std::io::{Seek, SeekFrom};
 
-    for compression in [
-        zip::CompressionMethod::Stored,
-        zip::CompressionMethod::Deflated,
-    ] {
+    for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
         let (archive, identity, expected) = filesystem_fixture(compression, false);
         let mut ipsw = Ipsw::open(archive.path()).unwrap();
         if compression == zip::CompressionMethod::Deflated {
-            assert!(
-                ipsw.image("OS.dmg")
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("not prepared")
-            );
+            assert!(ipsw.image("OS.dmg").err().unwrap().to_string().contains("not prepared"));
         }
         ipsw.prepare_filesystem(&identity).unwrap();
         let mut first = ipsw.image("OS.dmg").unwrap();
@@ -359,11 +309,7 @@ fn stored_and_prepared_images_have_the_same_bounds_and_independent_cursors() {
         assert_eq!(second.size(), first.size());
         assert!(first.seek(SeekFrom::Start(first.size() + 1)).is_err());
         assert!(first.seek(SeekFrom::Current(-1)).is_err());
-        assert!(
-            first
-                .seek(SeekFrom::End(-((first.size() + 1) as i64)))
-                .is_err()
-        );
+        assert!(first.seek(SeekFrom::End(-((first.size() + 1) as i64))).is_err());
         first.seek(SeekFrom::End(-7)).unwrap();
         let mut tail = Vec::new();
         first.read_to_end(&mut tail).unwrap();

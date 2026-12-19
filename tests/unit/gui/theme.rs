@@ -15,9 +15,7 @@ fn invalid_config_environment_falls_back_to_the_user_directory() {
         "--nocapture",
     ]);
     let expected = if cfg!(windows) {
-        child
-            .env("LOCALAPPDATA", "relative")
-            .env("USERPROFILE", directory.path());
+        child.env("LOCALAPPDATA", "relative").env("USERPROFILE", directory.path());
         directory
             .path()
             .join("AppData")
@@ -25,21 +23,11 @@ fn invalid_config_environment_falls_back_to_the_user_directory() {
             .join("zalivka")
             .join("theme")
     } else {
-        child
-            .env("XDG_CONFIG_HOME", "relative")
-            .env("HOME", directory.path());
-        directory
-            .path()
-            .join(".config")
-            .join("zalivka")
-            .join("theme")
+        child.env("XDG_CONFIG_HOME", "relative").env("HOME", directory.path());
+        directory.path().join(".config").join("zalivka").join("theme")
     };
     let output = child.env(CHILD, expected).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
 }
 
 #[test]

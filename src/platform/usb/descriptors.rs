@@ -49,28 +49,22 @@ fn select_mux_interface<'a>(
 ) -> Option<MuxInterface> {
     configurations
         .flat_map(|configuration| {
-            configuration
-                .interface_alt_settings()
-                .filter_map(move |interface| {
-                    if (
-                        interface.class(),
-                        interface.subclass(),
-                        interface.protocol(),
-                    ) != MUX_INTERFACE
-                    {
-                        return None;
-                    }
-                    let output = bulk_endpoint(&interface, false)?;
-                    let input = bulk_endpoint(&interface, true)?;
-                    Some(MuxInterface {
-                        configuration: configuration.configuration_value(),
-                        number: interface.interface_number(),
-                        alternate: interface.alternate_setting(),
-                        output: output.address(),
-                        input: input.address(),
-                        packet_size: output.max_packet_size(),
-                    })
+            configuration.interface_alt_settings().filter_map(move |interface| {
+                if (interface.class(), interface.subclass(), interface.protocol()) != MUX_INTERFACE
+                {
+                    return None;
+                }
+                let output = bulk_endpoint(&interface, false)?;
+                let input = bulk_endpoint(&interface, true)?;
+                Some(MuxInterface {
+                    configuration: configuration.configuration_value(),
+                    number: interface.interface_number(),
+                    alternate: interface.alternate_setting(),
+                    output: output.address(),
+                    input: input.address(),
+                    packet_size: output.max_packet_size(),
                 })
+            })
         })
         // WinUSB cannot change configurations. Ties retain descriptor order.
         .min_by_key(|interface| Some(interface.configuration) != active)
@@ -79,10 +73,7 @@ fn select_mux_interface<'a>(
 pub(crate) fn mux_interface(device: &nusb::Device) -> Result<MuxInterface> {
     select_mux_interface(
         device.configurations(),
-        device
-            .active_configuration()
-            .ok()
-            .map(|c| c.configuration_value()),
+        device.active_configuration().ok().map(|c| c.configuration_value()),
     )
     .context("no Apple USB multiplex interface")
 }

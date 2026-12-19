@@ -9,11 +9,7 @@ fn cli_inspection_and_offline_plan_run_without_usb() {
         .arg("--json")
         .output()
         .unwrap();
-    assert!(
-        inspect.status.success(),
-        "{}",
-        String::from_utf8_lossy(&inspect.stderr)
-    );
+    assert!(inspect.status.success(), "{}", String::from_utf8_lossy(&inspect.stderr));
     let output: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
     assert_eq!(output["identities"][0]["device_class"], "j313ap");
     let plan = std::process::Command::new(env!("CARGO_BIN_EXE_zalivka"))
@@ -22,21 +18,13 @@ fn cli_inspection_and_offline_plan_run_without_usb() {
         .args(["--identity", "0"])
         .output()
         .unwrap();
-    assert!(
-        plan.status.success(),
-        "{}",
-        String::from_utf8_lossy(&plan.stderr)
-    );
+    assert!(plan.status.success(), "{}", String::from_utf8_lossy(&plan.stderr));
     let output: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(output["hardware_checked"], false);
     assert_eq!(output["boot_components_verified"], true);
     assert_eq!(output["runtime_operations_known"], false);
     assert_eq!(output["hardware_restore_validated"], false);
-    assert!(
-        !output["limitations"]
-            .to_string()
-            .contains("no physical Mac restore")
-    );
+    assert!(!output["limitations"].to_string().contains("no physical Mac restore"));
     assert!(output.get("stages").is_none());
 }
 
@@ -75,9 +63,7 @@ fn offline_plan_uses_the_manifest_component_names_and_stage_flags() {
     let mut id = identity();
     for (name, first) in [("FutureFirst", true), ("FutureSecond", false)] {
         let mut entry = component_entry("Firmware/future", &bytes);
-        let info = entry.as_dictionary_mut().unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap();
+        let info = info_mut(&mut entry);
         info.remove("Img4PayloadType");
         info.insert("IsLoadedByiBoot".into(), true.into());
         info.insert("IsLoadedByiBootStage1".into(), first.into());
@@ -90,11 +76,7 @@ fn offline_plan_uses_the_manifest_component_names_and_stage_flags() {
         .args(["--identity", "1"])
         .output()
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let plan: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     for (stage, expected) in [(0, "FutureFirst"), (1, "FutureSecond")] {
         let components = plan["iboot_firmware_stages"][stage]
@@ -118,11 +100,7 @@ fn cli_defaults_to_trace_and_keeps_stdout_machine_readable() {
         .arg(file.path())
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report["entries"].as_u64().unwrap() > 0);
     let diagnostics = String::from_utf8(output.stderr).unwrap();

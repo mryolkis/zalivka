@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{data_field, number_field};
 use crate::{device::DeviceInfo, wire};
 
 fn archive(value: Value) -> Value {
@@ -9,10 +10,7 @@ fn archive(value: Value) -> Value {
                     .into_iter()
                     .map(|(k, v)| (add(k.into(), objects), add(v, objects)))
                     .unzip();
-                wire::dict([
-                    ("NS.keys", Value::Array(keys)),
-                    ("NS.objects", Value::Array(values)),
-                ])
+                wire::dict([("NS.keys", Value::Array(keys)), ("NS.objects", Value::Array(values))])
             }
             Value::Array(values) => wire::dict([(
                 "NS.objects",
@@ -41,10 +39,7 @@ fn uarp(board: u64, revision_min: u64, revision_max: u64) -> Vec<u8> {
             (
                 "Payload MetaData",
                 wire::dict([
-                    (
-                        "Personalization Manifest Prefix",
-                        "USBPortController".into(),
-                    ),
+                    ("Personalization Manifest Prefix", "USBPortController".into()),
                     ("Personalization Board ID (64 bits)", board.into()),
                     (
                         "Personalization Matching Data",
@@ -57,10 +52,7 @@ fn uarp(board: u64, revision_min: u64, revision_max: u64) -> Vec<u8> {
                                 "Personalization Matching Data Product Revision Maximum",
                                 revision_max.into(),
                             ),
-                            (
-                                "Personalization Matching Data Payload Tags",
-                                "PT99,AC99".into(),
-                            ),
+                            ("Personalization Matching Data Payload Tags", "PT99,AC99".into()),
                         ])]),
                     ),
                 ]),
@@ -80,13 +72,7 @@ fn uarp(board: u64, revision_min: u64, revision_max: u64) -> Vec<u8> {
         let offset = 44 + i * 40;
         out[offset..offset + 4].copy_from_slice(&40u32.to_be_bytes());
         out[offset + 4..offset + 8].copy_from_slice(*tag);
-        for (field, value) in [
-            (8, 2u32),
-            (12, 66),
-            (16, 40),
-            (32, (164 + i * 3) as u32),
-            (36, 3),
-        ] {
+        for (field, value) in [(8, 2u32), (12, 66), (16, 40), (32, (164 + i * 3) as u32), (36, 3)] {
             out[offset + field..offset + field + 4].copy_from_slice(&value.to_be_bytes());
         }
         out.extend(*bytes);
@@ -107,10 +93,7 @@ fn ace3_selects_by_board_and_revision_and_encodes_the_controller_image() {
         .iter()
         .map(|v| u32::from_le_bytes(*v))
         .collect();
-    assert_eq!(
-        &words[..9],
-        &[0xace00003, 0x00206640, 0x2800, 64, 3, 3, 70, 9, 15]
-    );
+    assert_eq!(&words[..9], &[0xace00003, 0x00206640, 0x2800, 64, 3, 3, 70, 9, 15]);
     assert_eq!(&image[40..64], &[0xff; 24]);
     // Independent bit-at-a-time reference, including bit order and no final XOR.
     let mut crc = u32::MAX;
@@ -131,13 +114,28 @@ fn ace3_selects_by_board_and_revision_and_encodes_the_controller_image() {
 }
 
 #[test]
+fn ace3_skips_extended_index_fields_and_preserves_payload_order() {
+    let mut firmware = uarp(9, 0, 255);
+    // Extend only the patch row. Shift the payloads and metadata by eight bytes.
+    firmware.splice(84..84, [0xff; 8]);
+    for (offset, value) in [(8, 181u32), (40, 128), (44, 48), (76, 172), (124, 175), (164, 178)] {
+        firmware[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    assert_eq!(
+        crate::firmware::payload_ranges(&firmware, firmware.len() as u64).unwrap(),
+        [172..175, 175..178, 178..181]
+    );
+    let selected = payloads(&firmware, 9, 0).unwrap();
+    assert_eq!(selected.patch, b"ABC");
+    assert_eq!(selected.config, b"DEF");
+    assert_eq!(selected.digest_list, b"GHI");
+}
+
+#[test]
 fn ace3_rejects_truncation_bad_offsets_cycles_and_oversized_images() {
     let firmware = uarp(9, 0, 255);
     for length in 0..firmware.len() {
-        assert!(
-            payloads(&firmware[..length], 9, 0).is_err(),
-            "length {length}"
-        );
+        assert!(payloads(&firmware[..length], 9, 0).is_err(), "length {length}");
     }
     for (offset, value) in [
         (4, 45u32),
@@ -155,33 +153,17 @@ fn ace3_rejects_truncation_bad_offsets_cycles_and_oversized_images() {
     let mut cyclic = archive("value".into());
     cyclic.as_dictionary_mut().unwrap().insert(
         "$objects".into(),
-        Value::Array(vec![
-            Value::Uid(plist::Uid::new(1)),
-            Value::Uid(plist::Uid::new(1)),
-        ]),
+        Value::Array(vec![Value::Uid(plist::Uid::new(1)), Value::Uid(plist::Uid::new(1))]),
     );
-    assert!(
-        unarchive(&cyclic)
-            .unwrap_err()
-            .to_string()
-            .contains("cyclic")
-    );
-    assert!(
-        binary(
-            payloads(&firmware, 9, 0).unwrap(),
-            &vec![1; 4 * 1024 * 1024]
-        )
-        .is_err()
-    );
+    assert!(unarchive(&cyclic).unwrap_err().to_string().contains("cyclic"));
+    assert!(binary(payloads(&firmware, 9, 0).unwrap(), &vec![1; 4 * 1024 * 1024]).is_err());
 }
 
 #[test]
 fn port_ticket_uses_controller_identity_fuses_and_reversed_nonce() {
-    let mut controller = DeviceInfo::parse(
-        "ECID:2a CPID:22 BDID:22813200 SDOM:01 CPFM:03 PREV:20",
-        Mode::PortDfu,
-    )
-    .unwrap();
+    let mut controller =
+        DeviceInfo::parse("ECID:2a CPID:22 BDID:22813200 SDOM:01 CPFM:03 PREV:20", Mode::PortDfu)
+            .unwrap();
     controller.ap_nonce = vec![1, 2, 3, 4];
     let identity = Identity::new(
         0,
@@ -202,17 +184,8 @@ fn port_ticket_uses_controller_identity_fuses_and_reversed_nonce() {
         ]),
     );
     let ticket = request(&controller, &identity).unwrap();
-    assert_eq!(
-        wire::get(&ticket, &["USBPortController1,Nonce"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        [4, 3, 2, 1]
-    );
-    assert_eq!(
-        wire::number(wire::get(&ticket, &["USBPortController1,ECID"]).unwrap()).unwrap(),
-        42
-    );
+    assert_eq!(data_field(&ticket, &["USBPortController1,Nonce"]), [4, 3, 2, 1]);
+    assert_eq!(number_field(&ticket, &["USBPortController1,ECID"]), 42);
     assert!(wire::get(&ticket, &["ApECID"]).is_err());
     assert!(wire::get(&ticket, &[FIRMWARE, "Info"]).is_err());
     controller.board_id += 1;
@@ -233,25 +206,16 @@ fn current_m4_m5_controller_metadata_builds_bound_tickets() {
         for value in model["identities"].as_array().unwrap() {
             let value: Value = serde_json::from_value(value.clone()).unwrap();
             let mut identity = Identity::new(0, value);
-            let chip =
-                wire::number(wire::get(&identity.value, &["USBPortController1,ChipID"]).unwrap())
-                    .unwrap();
-            let board =
-                wire::number(wire::get(&identity.value, &["USBPortController1,BoardID"]).unwrap())
-                    .unwrap();
+            let chip = number_field(&identity.value, &["USBPortController1,ChipID"]);
+            let board = number_field(&identity.value, &["USBPortController1,BoardID"]);
             let mut controller = DeviceInfo::parse(
                 &format!("ECID:2A CPID:{chip:X} BDID:{board:X} CPFM:03 PREV:20"),
                 Mode::PortDfu,
             )
             .unwrap();
             controller.ap_nonce = vec![1; 32];
-            identity.value.as_dictionary_mut().unwrap()["Manifest"]
-                .as_dictionary_mut()
-                .unwrap()
-                .insert(
-                    FIRMWARE.into(),
-                    wire::dict([("Digest", Value::Data(vec![1; 32]))]),
-                );
+            crate::test_support::manifest_mut(&mut identity)
+                .insert(FIRMWARE.into(), wire::dict([("Digest", Value::Data(vec![1; 32]))]));
             request(&controller, &identity).unwrap();
             checked += 1;
         }
@@ -270,15 +234,8 @@ fn apple_ace3_archive_matches_build_manifest() {
     .unwrap();
     let manifest = wire::decode_plist(&manifest).unwrap();
     let mut checked = 0;
-    for value in wire::get(&manifest, &["BuildIdentities"])
-        .unwrap()
-        .as_array()
-        .unwrap()
-    {
-        if wire::optional(value, &["Manifest", FIRMWARE])
-            .unwrap()
-            .is_none()
-        {
+    for value in wire::get(&manifest, &["BuildIdentities"]).unwrap().as_array().unwrap() {
+        if wire::optional(value, &["Manifest", FIRMWARE]).unwrap().is_none() {
             continue;
         }
         let Some(board) = wire::optional(value, &["USBPortController1,BoardID"]).unwrap() else {
@@ -290,10 +247,7 @@ fn apple_ace3_archive_matches_build_manifest() {
             };
             crate::ipsw::verify_digest(
                 selected.digest_list,
-                wire::get(value, &["Manifest", FIRMWARE, "Digest"])
-                    .unwrap()
-                    .as_data()
-                    .unwrap(),
+                data_field(value, &["Manifest", FIRMWARE, "Digest"]),
             )
             .unwrap();
             let image = binary(selected, b"synthetic ticket, no signing request").unwrap();

@@ -29,9 +29,7 @@ fn pac_server(script: &str) -> (String, thread::JoinHandle<()>) {
             }
         };
         stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             let mut byte = [0];
@@ -52,26 +50,17 @@ fn native_pac_resolves_each_url_and_explicit_direct() {
             return "DIRECT";
         }"#,
     );
-    let proxy = auto_proxy(
-        &"https://gs.apple.com/TSS/controller?action=2"
-            .parse()
-            .unwrap(),
-        false,
-        &pac,
-    )
-    .unwrap()
-    .unwrap();
+    let proxy =
+        auto_proxy(&"https://gs.apple.com/TSS/controller?action=2".parse().unwrap(), false, &pac)
+            .unwrap()
+            .unwrap();
     assert_eq!((proxy.host(), proxy.port()), ("127.0.0.1", 3128));
     server.join().unwrap();
     // A second destination uses the cached PAC, but reevaluates its rule.
     assert!(
-        auto_proxy(
-            &"https://updates.cdn-apple.com/file.ipsw".parse().unwrap(),
-            false,
-            &pac
-        )
-        .unwrap()
-        .is_none()
+        auto_proxy(&"https://updates.cdn-apple.com/file.ipsw".parse().unwrap(), false, &pac)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -101,9 +90,7 @@ fn native_pac_choice_opens_an_fdr_tunnel_without_target_dns() {
             }
         };
         stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut request = vec![];
         while !request.ends_with(b"\r\n\r\n") {
             let mut byte = [0];
@@ -114,15 +101,10 @@ fn native_pac_choice_opens_an_fdr_tunnel_without_target_dns() {
         assert!(request.starts_with(b"CONNECT does-not-resolve.invalid:443 HTTP/1.1\r\n"));
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nPAC").unwrap();
     });
-    let (pac, server) = pac_server(&format!(
-        "function FindProxyForURL(url, host) {{ return 'PROXY {address}'; }}"
-    ));
-    let proxy = auto_proxy(
-        &"https://does-not-resolve.invalid:443/".parse().unwrap(),
-        false,
-        &pac,
-    )
-    .unwrap();
+    let (pac, server) =
+        pac_server(&format!("function FindProxyForURL(url, host) {{ return 'PROXY {address}'; }}"));
+    let proxy =
+        auto_proxy(&"https://does-not-resolve.invalid:443/".parse().unwrap(), false, &pac).unwrap();
     let mut stream =
         crate::proxy::socket::connect_blocking("does-not-resolve.invalid", 443, proxy).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

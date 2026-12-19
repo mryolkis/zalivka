@@ -1,5 +1,5 @@
 //! The WinUSB API has no device reset. Ask the *parent hub* to cycle just this port.
-//! https://learn.microsoft.com/windows-hardware/drivers/ddi/usbioctl/ni-usbioctl-ioctl_usb_hub_cycle_port
+//! <https://learn.microsoft.com/windows-hardware/drivers/ddi/usbioctl/ni-usbioctl-ioctl_usb_hub_cycle_port>
 use super::Ioctl;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -15,10 +15,7 @@ use windows_sys::Win32::{
 };
 
 fn parent_hub(device: &nusb::DeviceInfo) -> Result<OwnedHandle> {
-    ensure!(
-        device.port_number() != 0,
-        "Windows returned an invalid USB port number"
-    );
+    ensure!(device.port_number() != 0, "Windows returned an invalid USB port number");
     let paths = super::interface_paths(
         &GUID_DEVINTERFACE_USB_HUB,
         Some(device.parent_instance_id()),
@@ -56,19 +53,12 @@ pub(crate) fn check_access(device: &nusb::DeviceInfo) -> Result<()> {
 
 pub(crate) fn cycle_port(device: &nusb::DeviceInfo) -> Result<()> {
     let handle = parent_hub(device)?;
-    cycle_port_request(
-        handle.as_raw_handle(),
-        device.port_number(),
-        DeviceIoControl,
-    )
+    cycle_port_request(handle.as_raw_handle(), device.port_number(), DeviceIoControl)
 }
 
 fn cycle_port_request(handle: HANDLE, port: u32, ioctl: Ioctl) -> Result<()> {
     ensure!(port != 0, "Windows returned an invalid USB port number");
-    let mut params = USB_CYCLE_PORT_PARAMS {
-        ConnectionIndex: port,
-        StatusReturned: 0,
-    };
+    let mut params = USB_CYCLE_PORT_PARAMS { ConnectionIndex: port, StatusReturned: 0 };
     let buffer = (&mut params as *mut USB_CYCLE_PORT_PARAMS).cast::<c_void>();
     let size = size_of::<USB_CYCLE_PORT_PARAMS>() as u32;
     let mut returned = 0;
@@ -91,15 +81,9 @@ fn cycle_port_request(handle: HANDLE, port: u32, ioctl: Ioctl) -> Result<()> {
     if success == 0 {
         return Err(std::io::Error::last_os_error()).context("cycling DFU USB port");
     }
-    ensure!(
-        returned == size,
-        "USB hub returned {returned} bytes for port cycle; expected {size}"
-    );
+    ensure!(returned == size, "USB hub returned {returned} bytes for port cycle; expected {size}");
     let status = params.StatusReturned;
-    ensure!(
-        status == 0,
-        "USB hub could not cycle DFU port {port}: USBD status {status:#010x}"
-    );
+    ensure!(status == 0, "USB hub could not cycle DFU port {port}: USBD status {status:#010x}");
     Ok(())
 }
 

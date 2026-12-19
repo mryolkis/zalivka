@@ -7,10 +7,7 @@ fn serialized_connection_headers_never_reach_the_origin() {
     ).unwrap();
     assert_eq!(request.body(), b"abc");
     assert_eq!(request.headers().len(), 2);
-    assert_eq!(
-        request.headers()["content-type"],
-        "application/octet-stream"
-    );
+    assert_eq!(request.headers()["content-type"], "application/octet-stream");
     assert_eq!(request.headers()["authorization"], "Bearer fixture");
     for value in ["", "x-private,", "invalid name"] {
         let raw = format!("GET /key HTTP/1.1\r\nHost: gs.apple.com\r\nConnection: {value}\r\n\r\n");
@@ -27,12 +24,7 @@ fn asset_requests_bound_headers_and_preserve_the_plist_get_contract() {
             ("RequestBody", Value::Data(body)),
         ])
     };
-    assert!(
-        asset_request(&direct("GET", vec![1]))
-            .unwrap()
-            .body()
-            .is_empty()
-    );
+    assert!(asset_request(&direct("GET", vec![1])).unwrap().body().is_empty());
     assert!(asset_request(&direct("DELETE", vec![1])).is_err());
     for method in ["GET", "DELETE"] {
         let raw =
@@ -40,10 +32,9 @@ fn asset_requests_bound_headers_and_preserve_the_plist_get_contract() {
         assert!(serialized_asset_request(raw.as_bytes()).is_err());
     }
     let mut args = direct("POST", vec![1]);
-    args.as_dictionary_mut().unwrap().insert(
-        "RequestURL".into(),
-        "https://gs.apple.com/key#fragment".into(),
-    );
+    args.as_dictionary_mut()
+        .unwrap()
+        .insert("RequestURL".into(), "https://gs.apple.com/key#fragment".into());
     assert!(asset_request(&args).is_err());
     args.as_dictionary_mut()
         .unwrap()
@@ -61,10 +52,9 @@ fn asset_requests_bound_headers_and_preserve_the_plist_get_contract() {
         "Trailer",
         "Upgrade",
     ] {
-        args.as_dictionary_mut().unwrap().insert(
-            "RequestAdditionalHeaders".into(),
-            wire::dict([(name, "value".into())]),
-        );
+        args.as_dictionary_mut()
+            .unwrap()
+            .insert("RequestAdditionalHeaders".into(), wire::dict([(name, "value".into())]));
         assert!(asset_request(&args).is_err(), "{name}");
     }
 }
@@ -79,10 +69,7 @@ fn serialized_assets_support_origin_form_and_absolute_urls_with_binary_bodies() 
         ),
     )]))
     .unwrap();
-    assert_eq!(
-        request.uri().to_string(),
-        "https://WKMS.SD.APPLE.COM:443/key?a=%2F"
-    );
+    assert_eq!(request.uri().to_string(), "https://WKMS.SD.APPLE.COM:443/key?a=%2F");
     assert_eq!(request.headers()["range"], "bytes=0-4");
     assert!(!request.headers().contains_key("host"));
     assert!(request.body().is_empty());
@@ -95,10 +82,7 @@ fn serialized_assets_support_origin_form_and_absolute_urls_with_binary_bodies() 
     assert_eq!(request.uri().to_string(), "https://wkms.sd.apple.com/key");
     assert_eq!(request.method(), Method::POST);
     assert_eq!(request.body(), &[0, 255, 1]);
-    assert_eq!(
-        request.headers()["content-type"],
-        "application/octet-stream"
-    );
+    assert_eq!(request.headers()["content-type"], "application/octet-stream");
     assert!(!request.headers().contains_key("content-length"));
 }
 
@@ -141,18 +125,12 @@ fn serialized_assets_reject_ambiguous_framing_and_non_apple_destinations() {
 #[test]
 fn asset_requests_preserve_repeated_header_values_and_the_binary_body() {
     let direct = wire::dict([
-        (
-            "RequestURL",
-            "https://wkms.sd.apple.com/key?value=%2F".into(),
-        ),
+        ("RequestURL", "https://wkms.sd.apple.com/key?value=%2F".into()),
         ("RequestMethod", "POST".into()),
         ("RequestBody", Value::Data(vec![0, 255, 1])),
         (
             "RequestAdditionalHeaders",
-            wire::dict([
-                ("X-Fixture", "first".into()),
-                ("x-fixture", "second".into()),
-            ]),
+            wire::dict([("X-Fixture", "first".into()), ("x-fixture", "second".into())]),
         ),
     ]);
     let serialized = wire::dict([("SerializedRequest", Value::Data(
@@ -179,26 +157,15 @@ fn chunked_serialized_requests_decode_binary_data_extensions_and_trailers() {
     let raw = b"POST /key HTTP/1.1\r\nHost: wkms.sd.apple.com\r\nTransfer-Encoding: Chunked\r\nTrailer: X-Checksum\r\n\r\n2;tag=\"a;\\\"b\";flag\r\n\0\xff\r\n3\r\nabc\r\n0;done=yes\r\nX-Checksum: fixture\r\n\r\n";
     let request = serialized_asset_request(raw).unwrap();
     assert_eq!(request.body(), b"\0\xffabc");
-    for name in [
-        "transfer-encoding",
-        "content-length",
-        "trailer",
-        "x-checksum",
-    ] {
+    for name in ["transfer-encoding", "content-length", "trailer", "x-checksum"] {
         assert!(!request.headers().contains_key(name));
     }
     assert!(decode_http_chunks(b"0\r\n\r\n").unwrap().is_empty());
-    assert_eq!(
-        decode_http_chunks(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(),
-        b"0123456789"
-    );
+    assert_eq!(decode_http_chunks(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(), b"0123456789");
     let mut boundary = b"1000000\r\n".to_vec();
     boundary.resize(boundary.len() + 16 * 1024 * 1024, 1);
     boundary.extend_from_slice(b"\r\n0\r\n\r\n");
-    assert_eq!(
-        decode_http_chunks(&boundary).unwrap().len(),
-        16 * 1024 * 1024
-    );
+    assert_eq!(decode_http_chunks(&boundary).unwrap().len(), 16 * 1024 * 1024);
 }
 
 #[test]
@@ -238,21 +205,12 @@ fn chunked_requests_reject_truncation_overflow_and_conflicting_framing() {
 #[test]
 fn asset_requests_reject_invalid_headers_for_both_methods() {
     for method in ["GET", "POST"] {
-        for name in [
-            "Host",
-            "Connection",
-            "Content-Length",
-            "TRANSFER-ENCODING",
-            "invalid name",
-        ] {
+        for name in ["Host", "Connection", "Content-Length", "TRANSFER-ENCODING", "invalid name"] {
             let args = wire::dict([
                 ("RequestMethod", method.into()),
                 ("RequestURL", "https://gs.apple.com/key".into()),
                 ("RequestBody", Value::Data(vec![1])),
-                (
-                    "RequestAdditionalHeaders",
-                    wire::dict([(name, "value".into())]),
-                ),
+                ("RequestAdditionalHeaders", wire::dict([(name, "value".into())])),
             ]);
             assert!(asset_request(&args).is_err(), "{method}: {name}");
         }

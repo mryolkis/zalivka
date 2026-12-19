@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use plist::{Dictionary, Value};
 use quick_xml::{Reader, Writer, events::Event};
 use serde::de::Error as _;
-use std::io::{BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 // Serialized plist body size, excluding the four-byte frame prefix.
 pub const MAX_PLIST: usize = 512 * 1024 * 1024;
@@ -13,7 +13,7 @@ pub const MAX_PLIST: usize = 512 * 1024 * 1024;
 pub(crate) fn decode_plist(bytes: &[u8]) -> Result<Value> {
     use plist::stream::{Event as PlistEvent, Reader as PlistReader};
     let mut depth = 0usize;
-    let events = PlistReader::new(std::io::Cursor::new(bytes)).map(|event| {
+    let events = PlistReader::new(io::Cursor::new(bytes)).map(|event| {
         let event = event?;
         match &event {
             PlistEvent::StartArray(_) | PlistEvent::StartDictionary(_) => {
@@ -39,11 +39,10 @@ pub fn dict(items: impl IntoIterator<Item = (impl Into<String>, Value)>) -> Valu
 }
 
 pub(crate) fn copy_keys(target: &mut Dictionary, source: &Dictionary, keys: &[&str]) {
-    target.extend(keys.iter().filter_map(|key| {
-        source
-            .get(key)
-            .map(|value| ((*key).to_owned(), value.clone()))
-    }));
+    target.extend(
+        keys.iter()
+            .filter_map(|key| source.get(key).map(|value| ((*key).to_owned(), value.clone()))),
+    );
 }
 
 pub fn get<'a>(v: &'a Value, path: &[&str]) -> Result<&'a Value> {
@@ -74,6 +73,23 @@ pub fn optional_boolean(value: &Value, path: &[&str]) -> Result<Option<bool>> {
         .transpose()
 }
 
+/// Protocol flags default to false only when absent. Malformed fields still fail.
+pub(crate) fn flag(value: &Value, path: &[&str]) -> Result<bool> {
+    Ok(optional_boolean(value, path)?.unwrap_or(false))
+}
+
+pub(crate) fn dictionary_at<'a>(value: &'a Value, path: &[&str]) -> Result<&'a Dictionary> {
+    dictionary(get(value, path)?)
+}
+
+pub(crate) fn number_at(value: &Value, path: &[&str]) -> Result<u64> {
+    number(get(value, path)?)
+}
+
+pub(crate) fn number_or(value: &Value, path: &[&str], default: u64) -> Result<u64> {
+    optional(value, path)?.map_or(Ok(default), number)
+}
+
 pub fn string<'a>(v: &'a Value, path: &[&str]) -> Result<&'a str> {
     get(v, path)?.as_string().context("expected plist string")
 }
@@ -82,21 +98,18 @@ pub fn string<'a>(v: &'a Value, path: &[&str]) -> Result<&'a str> {
 /// A present but malformed DataType must not fall back to another interpretation.
 pub(crate) fn data_type(message: &Value) -> Result<&str> {
     let fields = dictionary(message)?;
-    let name = fields
-        .get("DataType")
-        .map(|value| value.as_string().context("invalid DataType"))
-        .transpose()?;
-    let envelope = fields
-        .get("MsgType")
-        .map(|value| value.as_string().context("invalid MsgType"))
-        .transpose()?;
+    let field = |key| {
+        fields
+            .get(key)
+            .map(|value| value.as_string().with_context(|| format!("invalid {key}")))
+            .transpose()
+    };
+    let name = field("DataType")?;
+    let envelope = field("MsgType")?;
     match (name, envelope) {
         (Some(name), Some("DataRequestMsg" | "AsyncDataRequestMsg") | None) => Ok(name),
         (Some(name), Some(kind)) => {
-            ensure!(
-                name == kind,
-                "conflicting DataType {name} and MsgType {kind}"
-            );
+            ensure!(name == kind, "conflicting DataType {name} and MsgType {kind}");
             Ok(name)
         }
         (None, Some("DataRequestMsg" | "AsyncDataRequestMsg")) => {
@@ -109,11 +122,8 @@ pub(crate) fn data_type(message: &Value) -> Result<&str> {
 
 /// A missing or zero service port uses the caller's protocol-specific default.
 pub fn data_port(message: &Value, default: u16) -> Result<u16> {
-    let port = dictionary(message)?
-        .get("DataPort")
-        .map(|value| -> Result<u16> { Ok(u16::try_from(number(value)?)?) })
-        .transpose()?;
-    Ok(port.filter(|port| *port != 0).unwrap_or(default))
+    let port = u16::try_from(number_or(message, &["DataPort"], 0)?)?;
+    Ok(if port == 0 { default } else { port })
 }
 
 pub fn number(v: &Value) -> Result<u64> {
@@ -143,10 +153,7 @@ pub fn number(v: &Value) -> Result<u64> {
 
 pub fn xml(v: &Value) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    v.to_writer_xml(LimitedWriter {
-        bytes: &mut out,
-        remaining: MAX_PLIST,
-    })?;
+    v.to_writer_xml(LimitedWriter { bytes: &mut out, remaining: MAX_PLIST })?;
     Ok(out)
 }
 
@@ -175,11 +182,7 @@ pub(crate) fn send_binary_le(w: &mut impl Write, v: &Value) -> Result<()> {
 /// Append a complete frame directly to an existing batch. Offsets inside a
 /// binary plist stay relative to its own writer, not the enclosing batch.
 pub(crate) fn append_binary(bytes: &mut Vec<u8>, v: &impl serde::Serialize) -> Result<()> {
-    append_frame(
-        bytes,
-        |out| plist::to_writer_binary(out, v),
-        u32::to_be_bytes,
-    )
+    append_frame(bytes, |out| plist::to_writer_binary(out, v), u32::to_be_bytes)
 }
 
 fn append_frame(
@@ -189,20 +192,13 @@ fn append_frame(
 ) -> Result<()> {
     let start = bytes.len();
     bytes.extend_from_slice(&[0; 4]);
-    let result = (|| {
-        encode(&mut LimitedWriter {
-            bytes,
-            remaining: MAX_PLIST,
-        })?;
-        let length = bytes.len() - start - 4;
-        ensure!(length <= MAX_PLIST, "outgoing plist too large");
-        bytes[start..start + 4].copy_from_slice(&length_prefix(length as u32));
-        Ok(())
-    })();
-    if result.is_err() {
+    if let Err(error) = encode(&mut LimitedWriter { bytes, remaining: MAX_PLIST }) {
         bytes.truncate(start);
+        return Err(error.into());
     }
-    result
+    let length = bytes.len() - start - 4;
+    bytes[start..start + 4].copy_from_slice(&length_prefix(length as u32));
+    Ok(())
 }
 
 /// Enforce the frame limit during encoding, before a large value can grow the
@@ -213,16 +209,16 @@ struct LimitedWriter<'a> {
 }
 
 impl Write for LimitedWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.remaining {
-            return Err(std::io::Error::other("outgoing plist too large"));
+            return Err(io::Error::other("outgoing plist too large"));
         }
         self.bytes.extend_from_slice(bytes);
         self.remaining -= bytes.len();
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -239,7 +235,7 @@ fn send_frame(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
 pub fn try_receive(r: &mut impl Read) -> Result<Option<Value>> {
     let mut prefix = [0; 4];
     match r.read_exact(&mut prefix[..1]) {
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(None),
         result => result.context("service disconnected during optional message read")?,
     };
     r.read_exact(&mut prefix[1..])?;
@@ -254,10 +250,7 @@ pub fn receive(r: &mut impl Read) -> Result<Value> {
 
 pub(crate) fn receive_body(r: &mut impl Read, len: u32) -> Result<Value> {
     let len = len as usize;
-    ensure!(
-        (1..=MAX_PLIST).contains(&len),
-        "invalid plist frame length {len}"
-    );
+    ensure!((1..=MAX_PLIST).contains(&len), "invalid plist frame length {len}");
     let mut buf = vec![0; len];
     read_frame_part(r, &mut buf, "body")?;
     let value = decode_plist(&buf)?;
@@ -270,22 +263,18 @@ fn read_frame_part(r: &mut impl Read, buffer: &mut [u8], part: &str) -> Result<(
     let mut received = 0;
     while received < buffer.len() {
         let error = match r.read(&mut buffer[received..]) {
-            Ok(0) => std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "service closed the plist stream",
-            ),
+            Ok(0) => {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "service closed the plist stream")
+            }
             Ok(n) => {
                 received += n;
                 continue;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => error,
         };
         return Err(error).with_context(|| {
-            format!(
-                "reading plist {part}: received {received} of {} bytes",
-                buffer.len()
-            )
+            format!("reading plist {part}: received {received} of {} bytes", buffer.len())
         });
     }
     Ok(())
@@ -303,22 +292,15 @@ fn receive_xml_limited(r: &mut impl BufRead, limit: usize) -> Result<Value> {
     let mut buffer = Vec::new();
     let mut depth = 0usize;
     loop {
-        let event = reader
-            .read_event_into(&mut buffer)
-            .context("reading ASR XML")?;
+        let event = reader.read_event_into(&mut buffer).context("reading ASR XML")?;
         match &event {
             Event::Start(tag) => {
-                ensure!(
-                    depth != 0 || tag.name().as_ref() == "plist",
-                    "ASR XML root is not plist"
-                );
+                ensure!(depth != 0 || tag.name().as_ref() == "plist", "ASR XML root is not plist");
                 depth += 1;
                 ensure!(depth <= 256, "ASR XML nested too deeply");
             }
             Event::End(_) => {
-                depth = depth
-                    .checked_sub(1)
-                    .context("unexpected ASR XML closing tag")?;
+                depth = depth.checked_sub(1).context("unexpected ASR XML closing tag")?;
             }
             Event::Empty(tag) if depth == 0 => {
                 ensure!(tag.name().as_ref() == "plist", "ASR XML root is not plist");

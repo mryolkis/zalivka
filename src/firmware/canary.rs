@@ -14,15 +14,12 @@ pub fn canary_response(arguments: &Value) -> Result<Option<Value>> {
         wire::string(arguments, &["MessageArgType"])? == "FirmwareResponseData",
         "invalid Canary message type"
     );
-    let info = wire::dictionary(wire::get(arguments, &["MessageArgInfo"])?)?;
+    let info = wire::dictionary_at(arguments, &["MessageArgInfo"])?;
     let mut query = info.get("QueryLoop0");
     if let Some(generated) = wire::dictionary(arguments)?.get("DeviceGeneratedRequest")
         && let Some(value) = wire::dictionary(generated)?.get("QueryLoop0")
     {
-        ensure!(
-            query.is_none_or(|previous| previous == value),
-            "conflicting Canary QueryLoop0"
-        );
+        ensure!(query.is_none_or(|previous| previous == value), "conflicting Canary QueryLoop0");
         query = Some(value);
     }
     let query = query
@@ -30,10 +27,8 @@ pub fn canary_response(arguments: &Value) -> Result<Option<Value>> {
         .context("Canary QueryLoop0 must be boolean")?;
     if let Some(tags) = wire::dictionary(arguments)?.get("DeviceGeneratedTags") {
         let tags = wire::dictionary(tags)?;
-        let names = super::request::tags(
-            tags.get("ResponseTags")
-                .context("missing Canary ResponseTags")?,
-        )?;
+        let names =
+            super::request::tags(tags.get("ResponseTags").context("missing Canary ResponseTags")?)?;
         ensure!(
             names
                 .iter()
@@ -59,10 +54,7 @@ pub fn canary_response(arguments: &Value) -> Result<Option<Value>> {
     }
     let test = Value::Data(vec![if query { 1 } else { 2 }; 4]);
     Ok(Some(wire::dict([
-        (
-            "Test,Ticket,1",
-            wire::dict([("Test,Ticket,1", test.clone())]),
-        ),
+        ("Test,Ticket,1", wire::dict([("Test,Ticket,1", test.clone())])),
         ("Test,Ticket,2", test),
         (
             "FirmwareData",

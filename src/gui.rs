@@ -3,14 +3,14 @@ mod dialogs;
 mod events;
 mod journal;
 mod setup;
-mod widgets;
-use setup::{Action, Setup};
 mod theme;
 mod view;
+mod widgets;
 mod worker;
-use worker::{Job, Output};
 
+use setup::{Action, Setup};
 use theme::{Tone, configure};
+use worker::{Job, Output};
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -26,7 +26,7 @@ use std::{
 };
 use zalivka::{
     catalog,
-    device::{DeviceInfo, parse_ecid},
+    device::DeviceInfo,
     drivers,
     logging::{Level, Record},
     progress, usb,
@@ -46,19 +46,12 @@ impl Wake for UsbRepaint {
     fn wake(self: Arc<Self>) {
         self.0.request_repaint();
     }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.request_repaint();
-    }
 }
 
 fn trim_logs(records: &mut VecDeque<Record>) {
     if records.len() > 4000 {
         // Preserve operation history when diagnostic records fill the buffer.
-        let index = records
-            .iter()
-            .position(|record| record.level < Level::Info)
-            .unwrap_or(0);
+        let index = records.iter().position(|record| record.level < Level::Info).unwrap_or(0);
         records.remove(index);
     }
 }
@@ -99,12 +92,10 @@ enum Picker {
     Connect,
 }
 enum Event {
-    Scan {
-        devices: std::result::Result<Vec<DeviceInfo>, String>,
-    },
-    Host(std::result::Result<Option<drivers::HostStatus>, String>),
+    Scan(Result<Vec<DeviceInfo>, String>),
+    Host(Result<Option<drivers::HostStatus>, String>),
     Worker(u64, Output),
-    Firmware(u64, std::result::Result<catalog::Release, String>),
+    Firmware(u64, Result<catalog::Release, String>),
     Picked(Picker, Option<PathBuf>),
 }
 
@@ -124,7 +115,7 @@ struct Confirmation {
 struct FirmwareSelection {
     device: DeviceInfo,
     request: u64,
-    release: Option<std::result::Result<catalog::Release, String>>,
+    release: Option<Result<catalog::Release, String>>,
 }
 
 impl FirmwareSelection {
@@ -146,7 +137,7 @@ struct App {
     scanning: bool,
     checking_host: bool,
     scan_error: Option<String>,
-    host: std::result::Result<Option<drivers::HostStatus>, String>,
+    host: Result<Option<drivers::HostStatus>, String>,
     windows_reboot_required: bool,
     last_scan: Instant,
     usb_events: Option<usb::DeviceEvents>,
@@ -201,40 +192,33 @@ impl App {
             confirmation: None,
         }
     }
+
     fn target(&self) -> Option<&DeviceInfo> {
-        let ecid = parse_ecid(self.setup.ecid.trim()).ok()?;
+        let ecid = self.setup.parsed_ecid().ok()?;
         self.devices.iter().find(|d| d.ecid == ecid)
     }
+
     fn blocked_reason(&self) -> Option<&'static str> {
         if self.windows_reboot_required {
             return Some("Restart Windows after installing the driver");
         }
         match &self.host {
-            Err(_) => return Some("Could not check Windows readiness"),
-            Ok(Some(host)) => {
-                if let Some(reason) = host.blocking_reason() {
-                    return Some(reason);
-                }
+            Err(_) => Some("Could not check Windows readiness"),
+            Ok(Some(host)) => host.blocking_reason(),
+            Ok(None) if cfg!(windows) => Some("Checking Windows readiness"),
+            Ok(None) => None,
+        }
+        .or_else(|| match self.target() {
+            None if self.devices.is_empty() => Some("Connect a Mac in DFU mode"),
+            None => Some("Select a Mac"),
+            Some(device) if !device.mode.can_restore() => Some("Put the Mac in DFU mode"),
+            Some(_) if self.setup.use_local_ipsw && self.setup.local_file().is_err() => {
+                Some("Select an IPSW file")
             }
-            Ok(None) if cfg!(windows) => return Some("Checking Windows readiness"),
-            _ => {}
-        }
-        match self.target() {
-            None => {
-                return Some(if self.devices.is_empty() {
-                    "Connect a Mac in DFU mode"
-                } else {
-                    "Select a Mac"
-                });
-            }
-            Some(d) if !d.mode.can_restore() => return Some("Put the Mac in DFU mode"),
-            _ => {}
-        }
-        if !self.setup.automatic && self.setup.local_file().is_err() {
-            return Some("Select an IPSW file");
-        }
-        None
+            Some(_) => None,
+        })
     }
+
     fn error(&mut self, title: impl Into<String>, error: impl std::fmt::Display) {
         self.notice = Some(Notice {
             title: title.into(),
@@ -244,14 +228,20 @@ impl App {
             expires_at: None,
         });
     }
-    fn journal_text(&self, details: bool) -> String {
+
+    fn journal_records(&self, details: bool) -> impl Iterator<Item = &Record> {
         self.logs
             .iter()
-            .filter(|record| details || record.level >= Level::Info)
+            .filter(move |record| details || record.level >= Level::Info)
+    }
+
+    fn journal_text(&self, details: bool) -> String {
+        self.journal_records(details)
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n")
     }
+
     fn journal_error(&mut self, error: Option<&str>) {
         if self.log_path.is_some()
             && let Some(error) = error
@@ -264,10 +254,12 @@ impl App {
             self.journal_open = true;
         }
     }
+
     fn journal_line(&mut self, line: Record) {
         self.logs.push_back(line);
         trim_logs(&mut self.logs);
     }
+
     fn background(
         &self,
         ctx: &egui::Context,
@@ -284,6 +276,7 @@ impl App {
             })
             .map(|_| ())
     }
+
     fn detect(&mut self, ctx: &egui::Context) {
         if self.scanning || self.job.is_some() {
             return;
@@ -291,9 +284,9 @@ impl App {
         self.scanning = true;
         self.usb_scan_pending = false;
         self.last_scan = Instant::now();
-        if let Err(e) = self.background(ctx, "detect", || Event::Scan {
-            devices: usb::detect().map_err(|e| format!("{e:#}")),
-        }) {
+        if let Err(e) = self
+            .background(ctx, "detect", || Event::Scan(usb::detect().map_err(|e| format!("{e:#}"))))
+        {
             self.scanning = false;
             self.scan_error = Some(e.to_string());
         }
@@ -309,6 +302,7 @@ impl App {
             }
         }
     }
+
     fn poll_usb(&mut self, ctx: &egui::Context) {
         if let Some(events) = &mut self.usb_events {
             let waker = self
@@ -323,15 +317,9 @@ impl App {
     }
 
     fn scan_interval(&self) -> Duration {
-        if self
-            .usb_retry_until
-            .is_some_and(|until| Instant::now() < until)
-        {
+        if self.usb_retry_until.is_some_and(|until| Instant::now() < until) {
             USB_RETRY_INTERVAL
-        } else if self
-            .usb_events
-            .as_ref()
-            .is_some_and(usb::DeviceEvents::available)
+        } else if self.usb_events.as_ref().is_some_and(usb::DeviceEvents::available)
             && self.scan_error.is_none()
         {
             IDLE_SCAN_INTERVAL
@@ -339,35 +327,41 @@ impl App {
             SCAN_INTERVAL
         }
     }
+
+    fn selected_firmware(&self) -> Option<&FirmwareSelection> {
+        let device = self.target()?;
+        self.firmware.as_ref().filter(|selection| selection.matches(device))
+    }
+
+    fn discard_stale_firmware(&mut self) {
+        if self.selected_firmware().is_none() {
+            self.firmware = None;
+        }
+    }
+
     fn refresh_firmware(&mut self, ctx: &egui::Context, retry: bool) {
+        if !retry && self.selected_firmware().is_some() {
+            return;
+        }
         let Some(device) = self.target().cloned() else {
             self.firmware = None;
             return;
         };
-        if !retry
-            && self
-                .firmware
-                .as_ref()
-                .is_some_and(|firmware| firmware.matches(&device))
-        {
-            return;
-        }
         self.next_firmware_request += 1;
         let request = self.next_firmware_request;
-        self.firmware = Some(FirmwareSelection {
+        let mut selection = FirmwareSelection {
             device: device.clone(),
             request,
             release: None,
-        });
+        };
         if let Err(error) = self.background(ctx, "firmware", move || {
-            Event::Firmware(
-                request,
-                catalog::latest(&device).map_err(|e| format!("{e:#}")),
-            )
+            Event::Firmware(request, catalog::latest(&device).map_err(|e| format!("{e:#}")))
         }) {
-            self.firmware.as_mut().unwrap().release = Some(Err(error.to_string()));
+            selection.release = Some(Err(error.to_string()));
         }
+        self.firmware = Some(selection);
     }
+
     fn pick(&mut self, picker: Picker, ctx: &egui::Context) {
         if self.picking {
             return;
@@ -380,18 +374,12 @@ impl App {
             Picker::Connect => "DAWTKN file",
         });
         if let Err(e) = self.background(ctx, "file", move || {
-            let dialog = rfd::FileDialog::new();
+            let dialog = rfd::FileDialog::new().set_title(&title);
             let path = match picker {
-                Picker::Firmware => dialog
-                    .set_title(&title)
-                    .add_filter("Apple IPSW", &["ipsw"])
-                    .pick_file(),
-                Picker::Cache => dialog.set_title(&title).pick_folder(),
-                Picker::Tokens => dialog
-                    .set_title(&title)
-                    .add_filter("Property list", &["plist"])
-                    .pick_file(),
-                Picker::Connect => dialog.set_title(&title).pick_file(),
+                Picker::Firmware => dialog.add_filter("Apple IPSW", &["ipsw"]).pick_file(),
+                Picker::Cache => dialog.pick_folder(),
+                Picker::Tokens => dialog.add_filter("Property list", &["plist"]).pick_file(),
+                Picker::Connect => dialog.pick_file(),
             };
             Event::Picked(picker, path)
         }) {
@@ -399,16 +387,17 @@ impl App {
             self.error("Could not open the file picker", e);
         }
     }
+
     fn open_firmware_folder(&self) -> Result<()> {
-        let directory = if self.setup.cache.trim().is_empty() {
-            catalog::cache_directory()?
-        } else {
-            PathBuf::from(self.setup.cache.trim())
-        };
+        let directory = self
+            .setup
+            .cache_directory()
+            .map_or_else(catalog::cache_directory, |path| Ok(path.to_owned()))?;
         std::fs::create_dir_all(&directory).context("creating firmware directory")?;
         let directory = std::path::absolute(directory).context("locating firmware directory")?;
         zalivka::platform::open_directory(&directory)
     }
+
     fn start(&mut self, action: Action, ctx: &egui::Context) {
         if self.job.is_some() {
             return;
@@ -430,22 +419,11 @@ impl App {
             // a USB ECID. Do not label this job with an unrelated selection.
             setup.ecid.clear();
         }
-        setup.release = self.firmware.as_ref().and_then(|selection| {
-            self.target()
-                .filter(|device| selection.matches(device))
-                .and(selection.release.as_ref())
-                .and_then(|release| release.as_ref().ok())
-                .cloned()
-        });
-        let result = Job::spawn(
-            id,
-            action,
-            setup,
-            &self.tx,
-            ctx,
-            self.windows_reboot_required,
-        );
-        match result {
+        setup.release = self
+            .selected_firmware()
+            .and_then(|firmware| firmware.release.as_ref()?.as_ref().ok())
+            .cloned();
+        match Job::spawn(id, action, setup, &self.tx, ctx, self.windows_reboot_required) {
             Ok((job, path)) => {
                 self.logs.clear();
                 self.log_path = Some(path);

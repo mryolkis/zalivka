@@ -72,10 +72,7 @@ fn embedded_packages_match_windows_expansion_byte_for_byte() {
                     "{arch}: {name}",
                 );
             }
-            assert_eq!(
-                std::fs::read_dir(directory.path()).unwrap().count(),
-                driver.files().len()
-            );
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), driver.files().len());
             let bytes = std::fs::read(inf).unwrap();
             let text = if bytes.starts_with(&[0xff, 0xfe]) {
                 String::from_utf16(
@@ -97,19 +94,13 @@ fn embedded_packages_match_windows_expansion_byte_for_byte() {
                 .join("\n")
                 .to_ascii_uppercase();
             let (version, hardware) = match driver {
-                Driver::Usb => (
-                    "538.0.0.0",
-                    vec!["PID_1227", "PID_1281", "PID_12AC", "PID_F014"],
-                ),
+                Driver::Usb => ("538.0.0.0", vec!["PID_1227", "PID_1281", "PID_12AC", "PID_F014"]),
                 Driver::Kis => ("1.1.5.0", vec![r"USB\VID_05AC&PID_1881"]),
                 Driver::Rsm => ("1.1.7.0", vec![r"KIS\VID_05AC&PID_0001"]),
             };
             assert!(active.contains(version));
             for hardware in hardware {
-                assert!(
-                    active.contains(hardware),
-                    "{driver:?}/{arch}: missing {hardware}"
-                );
+                assert!(active.contains(hardware), "{driver:?}/{arch}: missing {hardware}");
             }
             if driver != Driver::Usb {
                 assert!(active.contains(if arch == "amd64" {

@@ -1,4 +1,5 @@
 //! Transfer identities, byte counters and operation progress shared with the GUI.
+use crate::logging::{Level, Queue, Record};
 use std::{
     cell::RefCell,
     io,
@@ -10,6 +11,9 @@ use std::{
 };
 
 pub const MAC_STARTUP_HINT: &str = "Check that the Mac starts. If it shows the Activate Mac screen, connect the Mac to Wi-Fi or Ethernet and complete activation.";
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
 const INTERVAL: Duration = Duration::from_millis(500);
 static NEXT_TRANSFER: AtomicU64 = AtomicU64::new(1);
 thread_local! {
@@ -21,7 +25,7 @@ type CancelAction = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct Context {
     output: Arc<dyn Fn(Event) + Send + Sync>,
-    logs: Option<crate::logging::Queue>,
+    logs: Option<Queue>,
     cancelled: Arc<AtomicBool>,
     cancel_actions: Arc<Mutex<Vec<CancelAction>>>,
 }
@@ -39,7 +43,7 @@ impl Context {
     /// Keep progress immediate while formatting and writing diagnostics separately.
     pub fn with_async_logs(mut self, flush: impl Fn() + Send + 'static) -> io::Result<Self> {
         let output = self.output.clone();
-        self.logs = Some(crate::logging::Queue::new(move |record| match record {
+        self.logs = Some(Queue::new(move |record| match record {
             Some(record) => output(Event::Log(record)),
             None => flush(),
         })?);
@@ -48,42 +52,28 @@ impl Context {
 
     /// Called at completion and before taking a complete journal snapshot.
     pub fn flush_logs(&self) -> io::Result<()> {
-        match &self.logs {
-            Some(logs) => logs.flush(),
-            None => Ok(()),
-        }
+        self.logs.as_ref().map_or(Ok(()), Queue::flush)
     }
 
-    fn log(&self, record: crate::logging::Record) {
-        let record = match &self.logs {
-            Some(logs) => match logs.record(record) {
-                Ok(()) => return,
-                Err(record) => record,
-            },
-            None => record,
-        };
-        (self.output)(Event::Log(record));
+    fn log(&self, record: Record) {
+        Queue::deliver(self.logs.as_ref(), record, |record| (self.output)(Event::Log(record)));
     }
 
     pub fn run<T>(&self, task: impl FnOnce() -> T) -> T {
         struct Reset(Option<Context>);
         impl Drop for Reset {
             fn drop(&mut self) {
-                CURRENT.with(|slot| slot.replace(self.0.take()));
+                CURRENT.set(self.0.take());
             }
         }
-        let _reset = Reset(CURRENT.with(|slot| slot.replace(Some(self.clone()))));
+        let _reset = Reset(CURRENT.replace(Some(self.clone())));
         task()
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        let actions = std::mem::take(
-            &mut *self
-                .cancel_actions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
+        let actions =
+            std::mem::take(&mut *self.cancel_actions.lock().unwrap_or_else(|e| e.into_inner()));
         for action in actions {
             action();
         }
@@ -94,23 +84,20 @@ impl Context {
 }
 
 pub(crate) fn active() -> bool {
-    CURRENT.with(|slot| slot.borrow().is_some())
+    CURRENT.with_borrow(Option::is_some)
 }
 
-pub(crate) fn log(record: crate::logging::Record) -> Result<(), crate::logging::Record> {
-    let context = CURRENT.with(|slot| slot.borrow().clone());
-    match context {
-        Some(context) => {
-            context.log(record);
-            Ok(())
-        }
-        None => Err(record),
-    }
+pub(crate) fn log(record: Record) -> Result<(), Record> {
+    let Some(context) = CURRENT.with_borrow(Clone::clone) else {
+        return Err(record);
+    };
+    context.log(record);
+    Ok(())
 }
 
 /// Carry the current operation into its FDR, USB and request threads.
 pub(crate) fn inherit<T>(task: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let context = CURRENT.with(|slot| slot.borrow().clone());
+    let context = CURRENT.with_borrow(Clone::clone);
     move || match context {
         Some(context) => context.run(task),
         None => task(),
@@ -118,7 +105,7 @@ pub(crate) fn inherit<T>(task: impl FnOnce() -> T) -> impl FnOnce() -> T {
 }
 
 pub fn check_cancelled() -> io::Result<()> {
-    if CURRENT.with(|slot| slot.borrow().as_ref().is_some_and(Context::cancelled)) {
+    if CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(Context::cancelled)) {
         Err(io::Error::other("Operation stopped"))
     } else {
         Ok(())
@@ -126,12 +113,8 @@ pub fn check_cancelled() -> io::Result<()> {
 }
 
 pub(crate) fn on_cancel(action: impl FnOnce() + Send + 'static) {
-    let context = CURRENT.with(|slot| slot.borrow().clone());
-    if let Some(context) = context {
-        let mut actions = context
-            .cancel_actions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    if let Some(context) = CURRENT.with_borrow(Clone::clone) {
+        let mut actions = context.cancel_actions.lock().unwrap_or_else(|e| e.into_inner());
         if context.cancelled() {
             drop(actions);
             action();
@@ -143,7 +126,7 @@ pub(crate) fn on_cancel(action: impl FnOnce() + Send + 'static) {
 /// Worker state is independent of human-readable logs and their retained history.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Log(crate::logging::Record),
+    Log(Record),
     Transfer(Update),
     RestoreCompleted,
     ProvisioningWarning {
@@ -167,8 +150,7 @@ pub enum Event {
 
 impl Event {
     pub fn emit(self) {
-        let context = CURRENT.with(|slot| slot.borrow().clone());
-        if let Some(context) = context {
+        if let Some(context) = CURRENT.with_borrow(Clone::clone) {
             if let Self::Log(record) = self {
                 context.log(record);
             } else {
@@ -199,6 +181,28 @@ impl Update {
                 self.completed as f32 / total as f32
             }
         })
+    }
+
+    pub fn summary(&self) -> String {
+        let speed = self.bytes_per_second / MIB as f64;
+        if self.finished {
+            format!(
+                "{}: complete; {}; {:.1} s; {speed:.1} MiB/s",
+                self.stage,
+                human_bytes(self.completed),
+                self.elapsed_seconds
+            )
+        } else {
+            format!(
+                "{}: {}; {speed:.1} MiB/s",
+                self.stage,
+                transfer_size(self.completed, self.total)
+            )
+        }
+    }
+
+    fn log(&self, level: Level) {
+        crate::logging::emit(level, "transfer", format_args!("{}", self.summary()));
     }
 }
 
@@ -235,20 +239,30 @@ impl Progress {
         crate::logging::emit(
             progress.level(),
             "transfer",
-            format_args!(
-                "{}: started; {}{}",
-                progress.stage,
-                human_bytes(completed),
-                total
-                    .map(|n| format!(" / {}", human_bytes(n)))
-                    .unwrap_or_default()
-            ),
+            format_args!("{}: started; {}", progress.stage, transfer_size(completed, total)),
         );
         progress
     }
 
     pub(crate) fn completed(&self) -> u64 {
         self.completed
+    }
+
+    pub(crate) fn read_chunks(
+        &mut self,
+        reader: &mut impl io::Read,
+        mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut buffer = vec![0; MIB as usize];
+        loop {
+            check_cancelled()?;
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                return Ok(());
+            }
+            consume(&buffer[..n])?;
+            self.advance(n as u64);
+        }
     }
 
     pub fn advance(&mut self, bytes: u64) {
@@ -266,17 +280,13 @@ impl Progress {
                 self.stage,
                 self.completed
             );
+            self.total = None;
         }
-        self.total = self.total.filter(|total| *total >= self.completed);
         let now = Instant::now();
         if now.duration_since(self.sampled_at) >= INTERVAL {
             let update = self.update(now);
             if now.duration_since(self.logged_at) >= Duration::from_secs(30) {
-                crate::logging::emit(
-                    self.level(),
-                    "transfer",
-                    format_args!("{}", update.summary()),
-                );
+                update.log(self.level());
                 self.logged_at = now;
             }
             Event::Transfer(update).emit();
@@ -291,11 +301,7 @@ impl Progress {
         }
         self.finished = true;
         let update = self.update(Instant::now());
-        crate::logging::emit(
-            self.level(),
-            "transfer",
-            format_args!("{}", update.summary()),
-        );
+        update.log(self.level());
         Event::Transfer(update).emit();
     }
 
@@ -305,33 +311,28 @@ impl Progress {
         }
     }
 
-    fn level(&self) -> crate::logging::Level {
-        if self.total.unwrap_or(self.completed) >= 64 * 1024 * 1024 {
-            crate::logging::Level::Info
+    fn level(&self) -> Level {
+        if self.total.unwrap_or(self.completed) >= 64 * MIB {
+            Level::Info
         } else {
-            crate::logging::Level::Debug
+            Level::Debug
         }
     }
 
     fn update(&self, now: Instant) -> Update {
-        let (elapsed, bytes) = if self.finished {
-            (
-                now.duration_since(self.started).as_secs_f64(),
-                self.completed - self.initial_bytes,
-            )
+        let (since, baseline) = if self.finished {
+            (self.started, self.initial_bytes)
         } else {
-            (
-                now.duration_since(self.sampled_at).as_secs_f64(),
-                self.completed - self.sampled_bytes,
-            )
+            (self.sampled_at, self.sampled_bytes)
         };
+        let elapsed = now.duration_since(since).as_secs_f64();
         Update {
             id: self.id,
             stage: self.stage.clone(),
             completed: self.completed,
             total: self.total,
             bytes_per_second: if elapsed > 0.0 {
-                bytes as f64 / elapsed
+                (self.completed - baseline) as f64 / elapsed
             } else {
                 0.0
             },
@@ -352,38 +353,27 @@ impl Drop for Progress {
     }
 }
 
-impl Update {
-    pub fn summary(&self) -> String {
-        let size = human_bytes(self.completed);
-        if self.finished {
-            let speed = self.bytes_per_second / 1048576.0;
-            format!(
-                "{}: complete; {size}; {:.1} s; {speed:.1} MiB/s",
-                self.stage, self.elapsed_seconds
-            )
-        } else {
-            format!(
-                "{}: {size}{}; {:.1} MiB/s",
-                self.stage,
-                self.total
-                    .map(|n| format!(" / {}", human_bytes(n)))
-                    .unwrap_or_default(),
-                self.bytes_per_second / 1048576.0
-            )
-        }
+fn transfer_size(completed: u64, total: Option<u64>) -> String {
+    let size = human_bytes(completed);
+    match total {
+        Some(total) => format!("{size} / {}", human_bytes(total)),
+        None => size,
+    }
+}
+
+/// Return the rounded value and its IEC unit separately for localized displays.
+pub fn byte_parts(bytes: u64) -> (String, &'static str) {
+    match bytes {
+        GIB.. => (format!("{:.2}", bytes as f64 / GIB as f64), "GiB"),
+        MIB.. => (format!("{:.1}", bytes as f64 / MIB as f64), "MiB"),
+        KIB.. => (format!("{:.1}", bytes as f64 / KIB as f64), "KiB"),
+        _ => (bytes.to_string(), "B"),
     }
 }
 
 pub fn human_bytes(bytes: u64) -> String {
-    if bytes >= 1073741824 {
-        format!("{:.2} GiB", bytes as f64 / 1073741824.0)
-    } else if bytes >= 1048576 {
-        format!("{:.1} MiB", bytes as f64 / 1048576.0)
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
+    let (value, unit) = byte_parts(bytes);
+    format!("{value} {unit}")
 }
 
 #[cfg(test)]

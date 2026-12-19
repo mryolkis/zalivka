@@ -31,9 +31,7 @@ impl Journal {
             && let Err(error) = record.write_to(&mut self.log)
         {
             self.error = Some(error.to_string());
-            record
-                .message
-                .push_str(&format!(" / Disk journal incomplete: {error}"));
+            record.message.push_str(&format!(" / Disk journal incomplete: {error}"));
             record.level = record.level.max(Level::Warning);
         }
         let wake = self.pending.is_empty();
@@ -112,12 +110,6 @@ mod tests {
         assert!(!journal.flush());
         assert_eq!(journal.pending.len(), 4000);
         assert_eq!(journal.pending.front().unwrap().level, Level::Info);
-        assert_eq!(
-            std::fs::read_to_string(file.path())
-                .unwrap()
-                .lines()
-                .count(),
-            8001
-        );
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap().lines().count(), 8001);
     }
 }

@@ -1,14 +1,20 @@
+//! Host readiness, USB diagnostics and driver setup.
 #[cfg(target_os = "linux")]
 use super::linux::drivers as linux;
 #[cfg(windows)]
-use super::windows::{package, setup};
+use super::windows::setup;
+#[cfg(windows)]
+pub use super::windows::{
+    package::install,
+    setup::{open_installed_apps, run_helper as run_elevated_helper},
+};
 
-use super::usb::{self, APPLE_VENDOR};
+use super::usb;
 use crate::device::Mode;
 use anyhow::{Context, Result, ensure};
 use nusb::MaybeFuture;
 use serde::Serialize;
-use std::{fs::File, io::Write, path::Path};
+use std::{io::Write, path::Path};
 
 pub(crate) const UDEV_RULES: &str = include_str!("../../packaging/70-zalivka.rules");
 
@@ -59,32 +65,21 @@ pub fn check_host() -> Result<()> {
 
 pub fn prepare_windows() -> Result<bool> {
     #[cfg(windows)]
-    return setup::run(setup::Action::Prepare).inspect(|reboot| {
-        crate::log!(Info, "drivers", "Setup complete; reboot={reboot}");
-    });
+    return setup::run(setup::Action::Prepare);
     #[cfg(not(windows))]
     anyhow::bail!("Driver setup is only available on Windows")
-}
-
-#[cfg(windows)]
-pub fn run_elevated_helper() -> Option<u32> {
-    setup::run_helper()
 }
 
 /// Remove Apple restore device records and reinstall the signed USB package.
 pub fn reset_windows() -> Result<bool> {
     #[cfg(windows)]
-    return setup::run(setup::Action::Reset).inspect(|reboot| {
-        crate::log!(Info, "drivers", "Reset complete; reboot={reboot}");
-    });
+    return setup::run(setup::Action::Reset);
     #[cfg(not(windows))]
     anyhow::bail!("USB driver reset is only available on Windows")
 }
 
+#[cfg(not(windows))]
 pub fn open_installed_apps() -> Result<()> {
-    #[cfg(windows)]
-    return setup::open_installed_apps();
-    #[cfg(not(windows))]
     anyhow::bail!("Windows apps are unavailable on this operating system")
 }
 
@@ -112,24 +107,15 @@ pub fn doctor() -> Result<Vec<UsbDiagnostic>> {
 
 pub(crate) fn diagnostics(restore_only: bool) -> Result<Vec<UsbDiagnostic>> {
     let mut diagnostics = vec![];
-    for info in nusb::list_devices()
-        .wait()
-        .context("enumerating USB devices")?
-    {
-        if info.vendor_id() != APPLE_VENDOR {
-            continue;
-        }
-        let mode = Mode::from_pid(info.product_id());
+    for info in usb::apple_devices()? {
+        let pid = info.product_id();
         // Preparing a Mac must not probe an unrelated iPhone in normal mode.
-        if restore_only && mode.is_none() && ![0x12ac, 0x1881].contains(&info.product_id()) {
+        if restore_only && !usb::is_restore_product(pid) {
             continue;
         }
-        let mux: Vec<u8> = info
-            .interfaces()
-            .filter(|i| (i.class(), i.subclass(), i.protocol()) == usb::MUX_INTERFACE)
-            .map(|i| i.interface_number())
-            .collect();
-        if mode.is_none() && mux.is_empty() && info.product_id() != 0x1881 {
+        let mode = usb::recovery_mode(pid);
+        let mux: Vec<_> = usb::mux_interfaces(&info).collect();
+        if mode.is_none() && mux.is_empty() {
             continue;
         }
         let mut interfaces = if mux.is_empty() { vec![0] } else { mux };
@@ -138,20 +124,16 @@ pub(crate) fn diagnostics(restore_only: bool) -> Result<Vec<UsbDiagnostic>> {
         let mut reset_error = None;
         let probe = (|| -> Result<String> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if mode.is_none() && info.product_id() != 0x1881 {
+            if mode.is_none() {
                 super::unix::mux::check_device(&info)?;
                 return Ok("usbmuxd".into());
             }
-            if info.product_id() == 0x1881 {
-                let device = info.open().wait()?;
-                let mut kis = usb::Kis::open(&device, &info)?;
-                kis.info()?;
+            let device =
+                info.open().wait().context("opening USB device and reading descriptors")?;
+            if pid == usb::KIS_PID {
+                usb::Kis::open(&device, &info)?.info()?;
                 return Ok("kis".into());
             }
-            let device = info
-                .open()
-                .wait()
-                .context("opening USB device and reading descriptors")?;
             // Use the same descriptors as the actual transport, including a
             // recovery interface whose number is not zero.
             let number = match mode {
@@ -179,22 +161,24 @@ pub(crate) fn diagnostics(restore_only: bool) -> Result<Vec<UsbDiagnostic>> {
                 dfu_state = Some(state[0]);
                 #[cfg(windows)]
                 {
-                    reset_error = interface
-                        .check_reset_access(&info)
-                        .err()
-                        .map(|e| format!("{e:#}"));
+                    reset_error =
+                        interface.check_reset_access(&info).err().map(|e| format!("{e:#}"));
                 }
             }
             Ok(interface.transport().into())
         })();
+        let (transport, error) = match probe {
+            Ok(name) => (Some(name), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
         diagnostics.push(UsbDiagnostic {
-            product_id: format!("{:04x}", info.product_id()),
+            product_id: format!("{pid:04x}"),
             serial: info.serial_number().map(str::to_owned),
             interfaces,
-            accessible: probe.is_ok(),
-            transport: probe.as_ref().ok().cloned(),
+            accessible: transport.is_some(),
+            transport,
             dfu_state,
-            error: probe.err().map(|e| format!("{e:#}")),
+            error,
             #[cfg(windows)]
             driver: info.driver().map(str::to_owned),
             #[cfg(windows)]
@@ -217,9 +201,7 @@ pub fn winusb_inf(pid: u16, interface: Option<u8>) -> Result<String> {
     }
     let hardware = format!(
         "USB\\VID_05AC&PID_{pid:04X}{}",
-        interface
-            .map(|i| format!("&MI_{i:02X}"))
-            .unwrap_or_default()
+        interface.map(|i| format!("&MI_{i:02X}")).unwrap_or_default()
     );
     Ok(format!(
         r#"; Build a signed CAT for this INF before installation.
@@ -257,22 +239,10 @@ Device="Apple DFU / Restore (WinUSB)"
 pub fn export(directory: &Path, pid: u16, interface: Option<u8>) -> Result<()> {
     let inf = winusb_inf(pid, interface)?;
     std::fs::create_dir_all(directory)?;
-    for (name, content) in [
-        ("zalivka.inf", inf.as_str()),
-        ("70-zalivka.rules", UDEV_RULES),
-    ] {
-        File::options()
-            .write(true)
-            .create_new(true)
-            .open(directory.join(name))?
-            .write_all(content.as_bytes())?;
+    for (name, content) in [("zalivka.inf", inf.as_str()), ("70-zalivka.rules", UDEV_RULES)] {
+        crate::storage::create_output(&directory.join(name))?.write_all(content.as_bytes())?;
     }
     Ok(())
-}
-
-#[cfg(windows)]
-pub fn install(inf: &Path) -> Result<bool> {
-    package::install(inf)
 }
 
 #[cfg(not(windows))]
@@ -292,11 +262,7 @@ pub fn install_udev() -> Result<()> {
 pub fn prepare_linux() -> Result<()> {
     #[cfg(target_os = "linux")]
     return linux::prepare().inspect(|()| {
-        crate::log!(
-            Info,
-            "udev",
-            "USB access configured. Reconnect the USB cable."
-        );
+        crate::log!(Info, "udev", "USB access configured. Reconnect the USB cable.");
     });
     #[cfg(not(target_os = "linux"))]
     anyhow::bail!("Linux USB setup is available only on Linux")

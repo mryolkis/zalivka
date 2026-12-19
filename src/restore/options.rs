@@ -7,26 +7,14 @@ use anyhow::{Context, Result};
 use plist::{Dictionary, Value};
 
 pub fn supported_data_types() -> Value {
-    let mut types = DataType::async_types();
-    // This is the protocol vocabulary, including field names and legacy types.
-    // false marks a required entry; it does not disable the entry.
+    let mut types = DataType::supported_types();
+    // Field names and legacy protocol vocabulary have no request handler.
     for name in [
         "DataType",
-        "SystemImageData",
-        "SystemImageRootHash",
-        "SystemImageCanonicalMetadata",
         "ProvisioningData",
-        "FDRTrustData",
         "FDRMemoryCommit",
-        "NORData",
-        "FUDData",
-        "EANData",
         "RootData",
         "OverlayRootDataCount",
-        "KernelCache",
-        "RootTicket",
-        "BuildIdentityDict",
-        "BuildIdentityDictV2",
         "BasebandBootData",
         "BasebandStackData",
         "BasebandData",
@@ -40,17 +28,9 @@ pub fn supported_data_types() -> Value {
         "USBCFWData",
         "OpalFWData",
         "StockholmPostflight",
-        "FirmwareUpdaterData",
-        "FirmwareUpdaterDataV2",
         "FileData",
         "FileDataDone",
         "RecoveryOSOverlayRootDataCount",
-        "SourceBootObjectV3",
-        "SourceBootObjectV4",
-        "RecoveryOSLocalPolicy",
-        "PersonalizedBootObjectV3",
-        "BootabilityBundle",
-        "BootabilityBundleV2",
         "MessageUseStreamedImageFile",
     ] {
         types.insert(name.into(), false.into());
@@ -61,102 +41,76 @@ pub fn supported_data_types() -> Value {
 }
 
 pub fn options(id: &Identity) -> Result<Value> {
-    let update = id.behavior()? == Behavior::Update;
+    let behavior = id.behavior()?;
+    let erase = behavior == Behavior::Erase;
     // The booleans mark optionality, not an on/off switch. Legacy required
     // message names must also be present.
     let mut d = Dictionary::from_iter([
         ("SupportedDataTypes", supported_data_types()),
         (
             "SupportedMessageTypes",
-            wire::dict(
-                [
-                    ("MsgType", false),
-                    ("DataRequestMsg", false),
-                    ("AsyncDataRequestMsg", true),
-                    ("ProgressMsg", false),
-                    ("StatusMsg", false),
-                    ("CheckpointMsg", true),
-                    ("PreviousRestoreLogMsg", false),
-                    ("BBUpdateStatusMsg", false),
-                    ("ProvisioningInfo", false),
-                    ("ProvisioningAck", false),
-                    ("ProvisioningStatusMsg", false),
-                    ("ReceivedFinalStatusMsg", false),
-                    ("AsyncWait", true),
-                    ("RestoreProtocol", true),
-                    ("RestoreAttestation", true),
-                    ("RestoredCrash", true),
-                    ("CrashLog", true),
-                ]
-                .into_iter()
-                .map(|(name, optional)| (name, optional.into())),
-            ),
+            Value::Dictionary(Dictionary::from_iter([
+                ("MsgType", false),
+                ("DataRequestMsg", false),
+                ("AsyncDataRequestMsg", true),
+                ("ProgressMsg", false),
+                ("StatusMsg", false),
+                ("CheckpointMsg", true),
+                ("PreviousRestoreLogMsg", false),
+                ("BBUpdateStatusMsg", false),
+                ("ProvisioningInfo", false),
+                ("ProvisioningAck", false),
+                ("ProvisioningStatusMsg", false),
+                ("ReceivedFinalStatusMsg", false),
+                ("AsyncWait", true),
+                ("RestoreProtocol", true),
+                ("RestoreAttestation", true),
+                ("RestoredCrash", true),
+                ("CrashLog", true),
+            ])),
         ),
-        (
-            "SupportedAsyncDataTypes",
-            Value::Dictionary(DataType::async_types()),
-        ),
-        (
-            "SupportedHostProtocols",
-            Value::Array(vec!["MuxSocket".into()]),
-        ),
-        (
-            "AuthInstallRestoreBehavior",
-            if update { "Update" } else { "Erase" }.into(),
-        ),
-        ("CreateFilesystemPartitions", (!update).into()),
-        ("FormatForAPFS", (!update).into()),
+        ("SupportedAsyncDataTypes", Value::Dictionary(DataType::async_types())),
+        ("SupportedHostProtocols", Value::Array(vec!["MuxSocket".into()])),
+        ("AuthInstallRestoreBehavior", behavior.name().into()),
+        ("CreateFilesystemPartitions", erase.into()),
+        ("FormatForAPFS", erase.into()),
         ("AutoBootDelay", 0u64.into()),
         ("BootImageType", "User".into()),
         ("SystemImageType", "User".into()),
         ("DFUFileType", "RELEASE".into()),
+        ("FlashNOR", true.into()),
+        ("SystemImage", true.into()),
+        ("ShouldRestoreSystemImage", true.into()),
+        ("PersonalizedDuringPreflight", true.into()),
+        ("RootToInstall", false.into()),
+        ("InstallDiags", false.into()),
+        ("UpdateBaseband", false.into()),
+        ("SkipPreflightPersonalization", false.into()),
     ]);
-    for key in [
-        "FlashNOR",
-        "SystemImage",
-        "ShouldRestoreSystemImage",
-        "PersonalizedDuringPreflight",
-    ] {
-        d.insert(key.into(), true.into());
-    }
-    for key in [
-        "RootToInstall",
-        "InstallDiags",
-        "UpdateBaseband",
-        "SkipPreflightPersonalization",
-    ] {
-        d.insert(key.into(), false.into());
-    }
     if id.is_macos()? {
-        for key in [
-            "AddSystemPartitionPadding",
-            "DisableUserAuthentication",
-            "FitSystemPartitionToContent",
-            "InstallRecoveryOS",
-            "MacOSSwapPerformed",
-            "MacOSVariantPresent",
-            "RecoveryOSUnpack",
+        for (key, enabled) in [
+            ("AddSystemPartitionPadding", true),
+            ("DisableUserAuthentication", true),
+            ("FitSystemPartitionToContent", true),
+            ("InstallRecoveryOS", true),
+            ("MacOSSwapPerformed", true),
+            ("MacOSVariantPresent", true),
+            ("RecoveryOSUnpack", true),
+            ("AllowUntetheredRestore", false),
+            ("AuthInstallEnableSso", false),
+            ("FormatForLwVM", false),
         ] {
-            d.insert(key.into(), true.into());
+            d.insert(key.into(), enabled.into());
         }
-        for key in [
-            "AllowUntetheredRestore",
-            "AuthInstallEnableSso",
-            "FormatForLwVM",
+        d.insert("AuthInstallRecoveryOSVariant".into(), id.info("MacOSVariant")?.clone());
+        for (field, option) in [
+            ("recoveryOSPartitionSize", "recoveryOSPartitionSize"),
+            ("MinimumSystemPartition", "SystemPartitionSize"),
         ] {
-            d.insert(key.into(), false.into());
-        }
-        d.insert(
-            "AuthInstallRecoveryOSVariant".into(),
-            id.info("MacOSVariant")?.clone(),
-        );
-        if let Some(value) = wire::optional(&id.value, &["Info", "recoveryOSPartitionSize"])? {
-            wire::number(value).context("invalid recoveryOSPartitionSize")?;
-            d.insert("recoveryOSPartitionSize".into(), value.clone());
-        }
-        if let Some(value) = wire::optional(&id.value, &["Info", "MinimumSystemPartition"])? {
-            wire::number(value).context("invalid MinimumSystemPartition")?;
-            d.insert("SystemPartitionSize".into(), value.clone());
+            if let Some(value) = wire::optional(&id.value, &["Info", field])? {
+                wire::number(value).with_context(|| format!("invalid {field}"))?;
+                d.insert(option.into(), value.clone());
+            }
         }
     }
     if let Some(value) = wire::optional(&id.value, &["Info", "SystemPartitionPadding"])? {

@@ -11,9 +11,8 @@ pub(super) fn log_progress(
     message: &Value,
     mut output: impl FnMut(Record),
 ) -> Result<crate::progress::Event> {
-    let operation = wire::get(message, &["Operation"])
-        .and_then(wire::number)
-        .context("invalid ProgressMsg.Operation")?;
+    let operation =
+        wire::number_at(message, &["Operation"]).context("invalid ProgressMsg.Operation")?;
     let value = wire::get(message, &["Progress"])?;
     let progress = value.as_signed_integer().with_context(|| {
         format!("invalid ProgressMsg.Progress: expected signed plist integer, got {value:?}")
@@ -29,19 +28,13 @@ pub(super) fn log_progress(
             format!("Operation {operation}: {progress}%")
         },
     ));
-    Ok(crate::progress::Event::OperationProgress {
-        operation,
-        progress,
-    })
+    Ok(crate::progress::Event::OperationProgress { operation, progress })
 }
 
 /// These optional weights are progress hints, not a condition for restoring.
 pub(super) fn operation_weights(message: &Value) -> Option<crate::progress::Event> {
-    let weights =
-        wire::dictionary(wire::get(message, &["OperationWeights", "operation_weights"]).ok()?)
-            .ok()?;
-    let ids =
-        wire::dictionary(wire::get(message, &["OperationWeights", "operation_ids"]).ok()?).ok()?;
+    let weights = wire::dictionary_at(message, &["OperationWeights", "operation_weights"]).ok()?;
+    let ids = wire::dictionary_at(message, &["OperationWeights", "operation_ids"]).ok()?;
     let mut operations = BTreeMap::new();
     for (key, value) in weights {
         let operation = wire::number(ids.get(key)?).ok()?;
@@ -50,10 +43,7 @@ pub(super) fn operation_weights(message: &Value) -> Option<crate::progress::Even
             return None;
         }
     }
-    operations
-        .values()
-        .any(|weight| *weight > 0)
-        .then_some(())?;
+    operations.values().any(|weight| *weight > 0).then_some(())?;
     let mut progresses = BTreeMap::new();
     if let Some(values) =
         wire::optional(message, &["OperationWeights", "operation_progresses"]).ok()?
@@ -79,12 +69,12 @@ pub(super) fn log_checkpoint(
     message: &Value,
     mut output: impl FnMut(Record),
 ) -> Result<(crate::progress::Event, bool)> {
-    let id = wire::number(wire::get(message, &["CHECKPOINT_ID"])?)?;
+    let id = wire::number_at(message, &["CHECKPOINT_ID"])?;
     let name = wire::string(message, &["CHECKPOINT_NAME"]).unwrap_or("unknown");
     let result = wire::get(message, &["CHECKPOINT_RESULT"])?
         .as_signed_integer()
         .context("invalid checkpoint result")?;
-    let complete = wire::optional_boolean(message, &["CHECKPOINT_COMPLETE"])?.unwrap_or(false);
+    let complete = wire::flag(message, &["CHECKPOINT_COMPLETE"])?;
     let phase = if complete { "completed" } else { "started" };
     // Checkpoints describe individual steps; only StatusMsg decides the final result.
     output(Record::new(
@@ -98,37 +88,20 @@ pub(super) fn log_checkpoint(
     ));
     let error = wire::string(message, &["CHECKPOINT_ERROR"]).ok();
     for (text, level) in [
-        (
-            wire::string(message, &["CHECKPOINT_WARNING"]).ok(),
-            Level::Warning,
-        ),
+        (wire::string(message, &["CHECKPOINT_WARNING"]).ok(), Level::Warning),
         (error, Level::Error),
     ] {
         if let Some(text) = text {
-            output(Record::new(
-                level,
-                "restored:cp",
-                format!("{name} (0x{id:x}): {text}"),
-            ));
+            output(Record::new(level, "restored:cp", format!("{name} (0x{id:x}): {text}")));
         }
     }
     if !complete {
-        output(Record::new(
-            Level::Info,
-            "restore",
-            format!("Stage: {}", name.replace('_', " ")),
-        ));
+        output(Record::new(Level::Info, "restore", format!("Stage: {}", name.replace('_', " "))));
     }
     let provisioning_failed = complete
         && matches!(name, "create_production_ucrt" | "create_production_dcrt")
         && (result != 0 || error.is_some_and(|error| !error.trim().is_empty()));
-    Ok((
-        crate::progress::Event::Checkpoint {
-            name: name.into(),
-            complete,
-        },
-        provisioning_failed,
-    ))
+    Ok((crate::progress::Event::Checkpoint { name: name.into(), complete }, provisioning_failed))
 }
 
 /// Once firmware is running, a diagnostic write must not interrupt the device

@@ -1,13 +1,10 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn cancelled_or_expired_connects_do_not_allocate_channels_or_write_syn() {
     let state = Arc::new(Mutex::new(State::default()));
-    state
-        .lock()
-        .unwrap()
-        .input
-        .push_back(crate::test_mux::version_packet());
+    state.lock().unwrap().input.push_back(version_packet());
     let session = Session::new(EventUsb(state.clone(), InputReady::new(|_| Ok(false)))).unwrap();
     let writes = state.lock().unwrap().output.len();
     assert!(session.connect_until(12345, Instant::now()).is_err());
@@ -28,7 +25,7 @@ fn mux_header_rejects_oversized_payloads_without_touching_the_buffer() {
     }
 }
 use crate::mux::direct::{InputReady, Link, PacketTransport, SYN, decode_packet};
-use crate::test_mux::encode_packet;
+use crate::test_mux::{syn_ack, tcp, version_packet};
 use anyhow::ensure;
 use std::sync::Weak;
 use std::{
@@ -68,11 +65,11 @@ fn fdr_reader_skips_firmware_acks_without_logging_payloads() {
     .run(|| {
         let state = Arc::new(Mutex::new(State::default()));
         state.lock().unwrap().input = [
-            crate::test_mux::version_packet(),
-            crate::test_mux::tcp(12345, 1, 0, 1, 0x12, &[]),
-            crate::test_mux::tcp(45678, 2, 0, 1, 0x12, &[]),
-            crate::test_mux::tcp(12345, 1, 1, 65, ACK, &[]),
-            crate::test_mux::tcp(45678, 2, 1, 1, ACK, b"FDR"),
+            version_packet(),
+            syn_ack(12345, 1),
+            syn_ack(45678, 2),
+            tcp(12345, 1, 1, 65, ACK, &[]),
+            tcp(45678, 2, 1, 1, ACK, b"FDR"),
         ]
         .into();
         let session = Session::new(EventUsb(state, InputReady::new(|_| Ok(false)))).unwrap();
@@ -102,11 +99,7 @@ fn fdr_reader_skips_firmware_acks_without_logging_payloads() {
             .count(),
         1
     );
-    assert!(
-        !records
-            .iter()
-            .any(|record| record.message.starts_with("12345 -> 1:"))
-    );
+    assert!(!records.iter().any(|record| record.message.starts_with("12345 -> 1:")));
     assert!(!records.iter().any(|record| {
         (record.source == "usbmux:io" || record.source.starts_with("fdr:"))
             && record.message.contains(" offset=")
@@ -124,7 +117,7 @@ fn version_handshake_waits_for_fragmented_input_and_propagates_wait_errors() {
             state.empty_reads = 0;
             state.waits += 1;
             ensure!(!fail, "injected handshake wait failure");
-            let packet = crate::test_mux::version_packet();
+            let packet = version_packet();
             let fragment = if state.waits == 1 {
                 &packet[..5]
             } else {
@@ -152,16 +145,12 @@ fn version_handshake_waits_for_fragmented_input_and_propagates_wait_errors() {
     }
 }
 
-fn tcp(ack: u32, flags: u8) -> Vec<u8> {
-    let mut bytes = vec![0; 20];
-    bytes[..2].copy_from_slice(&12345u16.to_be_bytes());
-    bytes[2..4].copy_from_slice(&1u16.to_be_bytes());
-    bytes[4..8].copy_from_slice(&u32::from(flags != (SYN | ACK)).to_be_bytes());
-    bytes[8..12].copy_from_slice(&ack.to_be_bytes());
-    bytes[12] = 0x50;
-    bytes[13] = flags;
-    bytes[14..16].copy_from_slice(&1u16.to_be_bytes()); // 256-byte window.
-    encode_packet(6, 2, 0, 0, &bytes).unwrap()
+fn small_window_ack(ack: u32, flags: u8) -> Vec<u8> {
+    let seq = u32::from(flags != (SYN | ACK));
+    let mut packet = tcp(12345, 1, seq, ack, flags, &[]);
+    packet[12..14].fill(0); // First mux sequence number.
+    packet[30..32].copy_from_slice(&1u16.to_be_bytes()); // 256-byte window.
+    packet
 }
 
 impl PacketTransport for EventUsb {
@@ -173,7 +162,7 @@ impl PacketTransport for EventUsb {
             && packet.payload.len() > 20
         {
             let seq = u32::from_be_bytes(packet.payload[4..8].try_into()?);
-            state.ack = Some(tcp(seq + (packet.payload.len() - 20) as u32, ACK));
+            state.ack = Some(small_window_ack(seq + (packet.payload.len() - 20) as u32, ACK));
         }
         Ok(())
     }
@@ -203,19 +192,13 @@ fn window_event_wait_releases_link_and_rechecks_ack_timeout_cancel_and_error() {
         Completion::Fail,
     ] {
         let state = Arc::new(Mutex::new(State::default()));
-        state.lock().unwrap().input = [
-            encode_packet(0, 0, 0, 0, &[0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
-            tcp(1, SYN | ACK),
-        ]
-        .into();
+        state.lock().unwrap().input = [version_packet(), small_window_ack(1, SYN | ACK)].into();
         let waiting = state.clone();
         let ready = InputReady::new(move |timeout| {
             assert_eq!(timeout, Duration::from_millis(1));
             let mut state = waiting.lock().unwrap();
             let link = state.link.upgrade().unwrap();
-            let guard = link
-                .try_lock()
-                .expect("notification waited under mux mutex");
+            let guard = link.try_lock().expect("notification waited under mux mutex");
             if matches!(completion, Completion::Cancel) {
                 guard.cancelled.store(true, Ordering::Release);
             }
@@ -267,12 +250,7 @@ fn window_event_wait_releases_link_and_rechecks_ack_timeout_cancel_and_error() {
                 assert_eq!(stream.profile.bytes, 256);
             }
             Completion::Fail => {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("injected event wait failure")
-                );
+                assert!(result.unwrap_err().to_string().contains("injected event wait failure"));
                 assert_eq!(stream.profile.bytes, 256);
             }
         }
@@ -281,19 +259,13 @@ fn window_event_wait_releases_link_and_rechecks_ack_timeout_cancel_and_error() {
 
 #[test]
 fn fatal_input_errors_cancel_all_services_and_fin_requires_the_expected_sequence() {
-    use crate::test_mux::{tcp as packet, version_packet};
     for bad in [
         vec![0; 8],
-        packet(12345, 1, 99, 1, ACK | 1, &[]),
-        packet(12345, 1, 99, 1, ACK, b"out of order"),
+        tcp(12345, 1, 99, 1, ACK | 1, &[]),
+        tcp(12345, 1, 99, 1, ACK, b"out of order"),
     ] {
         let state = Arc::new(Mutex::new(State::default()));
-        state.lock().unwrap().input = [
-            version_packet(),
-            packet(12345, 1, 0, 1, SYN | ACK, &[]),
-            bad,
-        ]
-        .into();
+        state.lock().unwrap().input = [version_packet(), syn_ack(12345, 1), bad].into();
         let session = Session::new(EventUsb(state, InputReady::new(|_| Ok(false)))).unwrap();
         let mut stream = session.connect(12345).unwrap();
         assert!(stream.read(&mut [0]).is_err());
@@ -304,13 +276,12 @@ fn fatal_input_errors_cancel_all_services_and_fin_requires_the_expected_sequence
 
 #[test]
 fn closed_mux_channels_cannot_accept_payload_after_eof() {
-    use crate::test_mux::{tcp as packet, version_packet};
     let state = Arc::new(Mutex::new(State::default()));
     state.lock().unwrap().input = [
         version_packet(),
-        packet(12345, 1, 0, 1, SYN | ACK, &[]),
-        packet(12345, 1, 1, 1, ACK | 1, &[]),
-        packet(12345, 1, 2, 1, ACK, b"late data"),
+        syn_ack(12345, 1),
+        tcp(12345, 1, 1, 1, ACK | 1, &[]),
+        tcp(12345, 1, 2, 1, ACK, b"late data"),
     ]
     .into();
     let session = Session::new(EventUsb(state, InputReady::new(|_| Ok(false)))).unwrap();
@@ -323,7 +294,6 @@ fn closed_mux_channels_cannot_accept_payload_after_eof() {
 
 #[test]
 fn a_failed_window_ack_does_not_discard_bytes_already_read() {
-    use crate::test_mux::{tcp as packet, version_packet};
     struct FailingAck {
         packets: VecDeque<Vec<u8>>,
         writes: usize,
@@ -340,12 +310,7 @@ fn a_failed_window_ack_does_not_discard_bytes_already_read() {
     }
     let payload = vec![0x5a; 16384];
     let session = Session::new(FailingAck {
-        packets: [
-            version_packet(),
-            packet(12345, 1, 0, 1, SYN | ACK, &[]),
-            packet(12345, 1, 1, 1, ACK, &payload),
-        ]
-        .into(),
+        packets: [version_packet(), syn_ack(12345, 1), tcp(12345, 1, 1, 1, ACK, &payload)].into(),
         writes: 0,
     })
     .unwrap();

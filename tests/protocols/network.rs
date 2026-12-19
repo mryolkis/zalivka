@@ -27,20 +27,8 @@ fn https_and_fdr_targets_are_validated() {
 #[test]
 fn apple_catalog_resolves_mac_and_t2_hardware_and_uses_current_universal_release() {
     for (chip, board, key, product, url) in [
-        (
-            0x8103,
-            0x26,
-            "637567235",
-            "MacBookAir10,1",
-            catalog::MACOS_CATALOG,
-        ),
-        (
-            0x8012,
-            0x0a,
-            "167804946",
-            "iBridge2,1",
-            catalog::BRIDGEOS_CATALOG,
-        ),
+        (0x8103, 0x26, "637567235", "MacBookAir10,1", catalog::MACOS_CATALOG),
+        (0x8012, 0x0a, "167804946", "iBridge2,1", catalog::BRIDGEOS_CATALOG),
     ] {
         let mut device = device_info();
         device.chip_id = chip;
@@ -79,24 +67,14 @@ fn apple_catalog_selects_the_highest_matching_schema_without_skipping_invalid_ve
     };
     let newest = "https://updates.cdn-apple.com/newest.ipsw";
     let mut data = catalog_fixture("637567235", product, &"ab".repeat(20), newest);
-    let versions = data.as_dictionary_mut().unwrap()["MobileDeviceSoftwareVersionsByVersion"]
-        .as_dictionary_mut()
-        .unwrap();
-    versions.insert(
-        "2".into(),
-        schema("https://updates.cdn-apple.com/older.ipsw"),
-    );
+    let versions = dictionary_field_mut(&mut data, "MobileDeviceSoftwareVersionsByVersion");
+    versions.insert("2".into(), schema("https://updates.cdn-apple.com/older.ipsw"));
     versions.insert("10".into(), schema(newest));
     versions.insert("010".into(), schema(newest));
     // A newer schema that only lists other models must not hide this model.
     versions.insert("11".into(), wire::dict([] as [(&str, Value); 0]));
-    assert_eq!(
-        catalog::resolve(&data, &device).unwrap().unwrap().url,
-        newest
-    );
-    let versions = data.as_dictionary_mut().unwrap()["MobileDeviceSoftwareVersionsByVersion"]
-        .as_dictionary_mut()
-        .unwrap();
+    assert_eq!(catalog::resolve(&data, &device).unwrap().unwrap().url, newest);
+    let versions = dictionary_field_mut(&mut data, "MobileDeviceSoftwareVersionsByVersion");
     versions.insert("invalid".into(), schema(newest));
     assert!(
         catalog::resolve(&data, &device)
@@ -104,9 +82,7 @@ fn apple_catalog_selects_the_highest_matching_schema_without_skipping_invalid_ve
             .to_string()
             .contains("schema version")
     );
-    let versions = data.as_dictionary_mut().unwrap()["MobileDeviceSoftwareVersionsByVersion"]
-        .as_dictionary_mut()
-        .unwrap();
+    let versions = dictionary_field_mut(&mut data, "MobileDeviceSoftwareVersionsByVersion");
     versions.remove("invalid");
     // A matching but malformed newest release must fail rather than fall back.
     versions.insert(
@@ -129,18 +105,9 @@ fn metadata_catalog_never_falls_back_from_malformed_newer_schema_or_conflicting_
         &"ab".repeat(20),
         "https://updates.cdn-apple.com/restore.ipsw",
     );
-    for invalid in [
-        true.into(),
-        wire::dict([("MobileDeviceSoftwareVersions", true.into())]),
-    ] {
+    for invalid in [true.into(), wire::dict([("MobileDeviceSoftwareVersions", true.into())])] {
         let mut value = base.clone();
-        value
-            .as_dictionary_mut()
-            .unwrap()
-            .get_mut("MobileDeviceSoftwareVersionsByVersion")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
+        dictionary_field_mut(&mut value, "MobileDeviceSoftwareVersionsByVersion")
             .insert("2".into(), invalid);
         assert!(catalog::resolve(&value, &device).is_err());
     }
@@ -154,13 +121,7 @@ fn metadata_catalog_never_falls_back_from_malformed_newer_schema_or_conflicting_
     let schema = wire::get(&alternate, &["MobileDeviceSoftwareVersionsByVersion", "1"])
         .unwrap()
         .clone();
-    value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("MobileDeviceSoftwareVersionsByVersion")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
+    dictionary_field_mut(&mut value, "MobileDeviceSoftwareVersionsByVersion")
         .insert("01".into(), schema);
     assert!(catalog::resolve(&value, &device).is_err());
 }
@@ -173,16 +134,8 @@ fn apple_catalog_rejects_unknown_hardware_invalid_hashes_and_untrusted_urls() {
     for (product, checksum, url) in [
         ("MacBookAir10,1", "bad".to_owned(), good_url),
         ("MacBookAir10,1", "gg".repeat(20), good_url),
-        (
-            "MacBookAir10,1",
-            "ab".repeat(20),
-            "https://evil.invalid/restore.ipsw",
-        ),
-        (
-            "MacBookAir10,1",
-            "ab".repeat(20),
-            "https://updates.cdn-apple.com/restore.zip",
-        ),
+        ("MacBookAir10,1", "ab".repeat(20), "https://evil.invalid/restore.ipsw"),
+        ("MacBookAir10,1", "ab".repeat(20), "https://updates.cdn-apple.com/restore.zip"),
         ("", "ab".repeat(20), good_url),
     ] {
         let data = catalog_fixture("637567235", product, &checksum, url);
@@ -195,6 +148,24 @@ fn apple_catalog_rejects_unknown_hardware_invalid_hashes_and_untrusted_urls() {
     assert!(catalog::resolve(&data, &device).is_err());
 }
 
+fn cache_entry(release: &catalog::Release) -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(format!(
+        "{}-{}.ipsw",
+        release.build,
+        base16ct::lower::encode_string(&release.sha1)
+    ));
+    (directory, path)
+}
+
+fn cached_erase(
+    release: &catalog::Release,
+    device: &DeviceInfo,
+    directory: &tempfile::TempDir,
+) -> Result<Ipsw> {
+    catalog::ensure_cached(release, device, directory.path(), None, Behavior::Erase)
+}
+
 #[test]
 fn automatic_download_reuses_compatible_cache_without_rehashing_the_archive() {
     let file = fixture(None, false);
@@ -202,62 +173,20 @@ fn automatic_download_reuses_compatible_cache_without_rehashing_the_archive() {
     // The catalog hash identifies the cache entry; restore checks its components.
     release.sha1 = [0xab; 20];
     assert!(net::verify_file(file.path(), &release.sha1).is_err());
-    let directory = tempfile::tempdir().unwrap();
-    let expected = directory.path().join(format!(
-        "{}-{}.ipsw",
-        release.build,
-        base16ct::lower::encode_string(&release.sha1)
-    ));
+    let (directory, expected) = cache_entry(&release);
     std::fs::copy(file.path(), &expected).unwrap();
-    let cached = catalog::ensure_cached(
-        &release,
-        &device_info(),
-        directory.path(),
-        None,
-        Behavior::Erase,
-    )
-    .unwrap();
+    let cached = cached_erase(&release, &device_info(), &directory).unwrap();
     assert_eq!(cached.path(), expected);
-    assert_eq!(
-        std::fs::read(cached.path()).unwrap(),
-        std::fs::read(file.path()).unwrap()
-    );
+    assert_eq!(std::fs::read(cached.path()).unwrap(), std::fs::read(file.path()).unwrap());
     let mut wrong_device = device_info();
     wrong_device.board_id += 1;
-    assert!(
-        catalog::ensure_cached(
-            &release,
-            &wrong_device,
-            directory.path(),
-            None,
-            Behavior::Erase
-        )
-        .is_err()
-    );
+    assert!(cached_erase(&release, &wrong_device, &directory).is_err());
     let mut wrong_version = release.clone();
     wrong_version.version = "99.0".into();
-    assert!(
-        catalog::ensure_cached(
-            &wrong_version,
-            &device_info(),
-            directory.path(),
-            None,
-            Behavior::Erase
-        )
-        .is_err()
-    );
+    assert!(cached_erase(&wrong_version, &device_info(), &directory).is_err());
     let mut wrong_model = release;
     wrong_model.product_type = "Mac99,1".into();
-    assert!(
-        catalog::ensure_cached(
-            &wrong_model,
-            &device_info(),
-            directory.path(),
-            None,
-            Behavior::Erase
-        )
-        .is_err()
-    );
+    assert!(cached_erase(&wrong_model, &device_info(), &directory).is_err());
 }
 
 #[test]
@@ -268,43 +197,18 @@ fn cached_firmware_verifies_required_components_without_scanning_other_identitie
         .as_dictionary_mut()
         .unwrap()
         .insert("ApBoardID".into(), "0x0b".into());
-    manifest_mut(&mut other)
-        .get_mut("iBSS")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
+    info_mut(&mut manifest_mut(&mut other)["iBSS"])
         .insert("Path".into(), "Firmware/other-iBSS".into());
 
     for (corrupt_path, required) in [("Firmware/iBSS", true), ("Firmware/other-iBSS", false)] {
-        let file = fixture_files(
-            Some(other.clone()),
-            false,
-            &[("Firmware/other-iBSS", &im4p(b"test"))],
-        );
+        let file =
+            fixture_files(Some(other.clone()), false, &[("Firmware/other-iBSS", &im4p(b"test"))]);
         let release = fixture_release(file.path());
         test_support::corrupt_crc(file.path(), corrupt_path);
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(format!(
-            "{}-{}.ipsw",
-            release.build,
-            base16ct::lower::encode_string(&release.sha1)
-        ));
+        let (directory, path) = cache_entry(&release);
         std::fs::copy(file.path(), &path).unwrap();
-        let mut ipsw = catalog::ensure_cached(
-            &release,
-            &device_info(),
-            directory.path(),
-            None,
-            Behavior::Erase,
-        )
-        .unwrap();
-        let mut selected = ipsw
-            .select_behavior(&device_info(), None, Behavior::Erase)
-            .unwrap();
+        let mut ipsw = cached_erase(&release, &device_info(), &directory).unwrap();
+        let mut selected = ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap();
         assert_eq!(selected.index, 0);
         assert_eq!(
             restore::preflight(&mut ipsw, &mut selected).is_err(),
@@ -312,10 +216,7 @@ fn cached_firmware_verifies_required_components_without_scanning_other_identitie
             "{corrupt_path}"
         );
         // The explicit full-archive check still diagnoses either corruption.
-        assert!(
-            ipsw.verify_all_with_options(&Default::default()).is_err(),
-            "{corrupt_path}"
-        );
+        assert!(ipsw.verify_all_with_options(&Default::default()).is_err(), "{corrupt_path}");
     }
 }
 
@@ -323,21 +224,9 @@ fn cached_firmware_verifies_required_components_without_scanning_other_identitie
 fn cached_firmware_handoff_retains_the_open_archive() {
     let file = fixture(None, false);
     let release = fixture_release(file.path());
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join(format!(
-        "{}-{}.ipsw",
-        release.build,
-        base16ct::lower::encode_string(&release.sha1)
-    ));
+    let (directory, path) = cache_entry(&release);
     std::fs::copy(file.path(), &path).unwrap();
-    let mut ipsw = catalog::ensure_cached(
-        &release,
-        &device_info(),
-        directory.path(),
-        None,
-        Behavior::Erase,
-    )
-    .unwrap();
+    let mut ipsw = cached_erase(&release, &device_info(), &directory).unwrap();
     assert_eq!(ipsw.path(), path);
     // A consumer uses the archive that the catalog actually validated; it
     // does not reopen a pathname that could now refer to another file.
@@ -355,19 +244,12 @@ fn cached_revive_selects_update_and_preserves_the_explicit_identity() {
         .as_dictionary_mut()
         .unwrap()
         .insert("ApBoardID".into(), "0x0b".into());
-    let info = upgrade.value.as_dictionary_mut().unwrap()["Info"]
-        .as_dictionary_mut()
-        .unwrap();
+    let info = info_mut(&mut upgrade.value);
     info.insert("RestoreBehavior".into(), "Update".into());
     info.insert("Variant".into(), "Customer Upgrade Install (IPSW)".into());
     let file = fixture(Some(upgrade), false);
     let release = fixture_release(file.path());
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join(format!(
-        "{}-{}.ipsw",
-        release.build,
-        base16ct::lower::encode_string(&release.sha1)
-    ));
+    let (directory, path) = cache_entry(&release);
     std::fs::copy(file.path(), &path).unwrap();
     let mut device = device_info();
     device.board_id = 0x0b;
@@ -380,53 +262,22 @@ fn cached_revive_selects_update_and_preserves_the_explicit_identity() {
         );
     }
     assert!(
-        catalog::ensure_cached(
-            &release,
-            &device,
-            directory.path(),
-            Some(0),
-            Behavior::Update
-        )
-        .is_err()
+        catalog::ensure_cached(&release, &device, directory.path(), Some(0), Behavior::Update)
+            .is_err()
     );
-    assert!(
-        catalog::ensure_cached(&release, &device, directory.path(), None, Behavior::Erase).is_err()
-    );
+    assert!(cached_erase(&release, &device, &directory).is_err());
 }
 
 #[test]
 fn automatic_download_refuses_corrupt_cache_and_unsafe_build_names() {
     let file = fixture(None, false);
     let mut release = fixture_release(file.path());
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join(format!(
-        "{}-{}.ipsw",
-        release.build,
-        base16ct::lower::encode_string(&release.sha1)
-    ));
+    let (directory, path) = cache_entry(&release);
     std::fs::write(&path, b"corrupt").unwrap();
-    assert!(
-        catalog::ensure_cached(
-            &release,
-            &device_info(),
-            directory.path(),
-            None,
-            Behavior::Erase
-        )
-        .is_err()
-    );
+    assert!(cached_erase(&release, &device_info(), &directory).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
     release.build = "../escape".into();
-    assert!(
-        catalog::ensure_cached(
-            &release,
-            &device_info(),
-            directory.path(),
-            None,
-            Behavior::Erase
-        )
-        .is_err()
-    );
+    assert!(cached_erase(&release, &device_info(), &directory).is_err());
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! Desktop actions call the same native operations as the terminal.
+use super::Picker;
 use anyhow::{Result, ensure};
 use std::path::Path;
-use zalivka::device::parse_ecid;
-use zalivka::{drivers, ipsw::Behavior, operations};
+use zalivka::{catalog, device::parse_ecid, drivers, ipsw::Behavior, operations};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -17,139 +17,133 @@ pub(super) enum Action {
     EnterDfu,
 }
 
+pub(super) struct Labels {
+    pub(super) title: &'static str,
+    pub(super) completed: &'static str,
+    pub(super) log_name: &'static str,
+}
+
 impl Action {
-    pub(super) fn title(self) -> &'static str {
-        match self {
-            Self::Revive => "Revive",
-            Self::Restore => "Restore",
-            Self::Download => "Firmware download",
-            Self::Verify => "IPSW verification",
-            Self::Doctor => "USB diagnostics",
-            Self::PrepareWindows => "Windows setup",
-            Self::InstallUdev => "Linux USB setup",
-            Self::ResetDrivers => "Reset Apple USB drivers",
-            Self::EnterDfu => "Enter DFU mode",
-        }
+    pub(super) fn labels(self) -> Labels {
+        let (title, completed, log_name) = match self {
+            Self::Revive => ("Revive", "Revive complete", "revive"),
+            Self::Restore => ("Restore", "Restore complete", "restore"),
+            Self::Download => ("Firmware download", "Firmware downloaded", "fetch"),
+            Self::Verify => ("IPSW verification", "IPSW verified", "verify"),
+            Self::Doctor => ("USB diagnostics", "Diagnostics complete", "doctor"),
+            Self::PrepareWindows => ("Windows setup", "Windows setup complete", "drivers"),
+            Self::InstallUdev => ("Linux USB setup", "USB access configured", "udev"),
+            Self::ResetDrivers => {
+                ("Reset Apple USB drivers", "USB driver reset complete", "drivers")
+            }
+            Self::EnterDfu => ("Enter DFU mode", "Mac entered DFU mode", "enter-dfu"),
+        };
+        Labels { title, completed, log_name }
     }
-    pub(super) fn log_name(self) -> &'static str {
-        match self {
-            Self::Revive => "revive",
-            Self::Restore => "restore",
-            Self::Download => "fetch",
-            Self::Verify => "verify",
-            Self::Doctor => "doctor",
-            Self::PrepareWindows | Self::ResetDrivers => "drivers",
-            Self::InstallUdev => "udev",
-            Self::EnterDfu => "enter-dfu",
-        }
-    }
-    pub(super) fn completed_title(self) -> &'static str {
-        match self {
-            Self::Revive => "Revive complete",
-            Self::Restore => "Restore complete",
-            Self::Download => "Firmware downloaded",
-            Self::Verify => "IPSW verified",
-            Self::Doctor => "Diagnostics complete",
-            Self::PrepareWindows => "Windows setup complete",
-            Self::InstallUdev => "USB access configured",
-            Self::ResetDrivers => "USB driver reset complete",
-            Self::EnterDfu => "Mac entered DFU mode",
-        }
-    }
+
     pub(super) fn requires_admin(self) -> bool {
         matches!(
             self,
             Self::PrepareWindows | Self::ResetDrivers | Self::InstallUdev | Self::EnterDfu
         )
     }
+
     pub(super) fn writes_device(self) -> bool {
         matches!(self, Self::Revive | Self::Restore)
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Setup {
     pub(super) ecid: String,
-    pub(super) automatic: bool,
+    pub(super) use_local_ipsw: bool,
     pub(super) ipsw: String,
     pub(super) cache: String,
     pub(super) tokens: String,
     pub(super) connect_data: String,
-    pub(super) release: Option<zalivka::catalog::Release>,
+    pub(super) release: Option<catalog::Release>,
 }
 
-impl Default for Setup {
-    fn default() -> Self {
-        Self {
-            ecid: String::new(),
-            automatic: true,
-            ipsw: String::new(),
-            cache: String::new(),
-            tokens: String::new(),
-            connect_data: String::new(),
-            release: None,
-        }
-    }
+fn optional_path(text: &str) -> Option<&Path> {
+    let path = text.trim();
+    (!path.is_empty()).then(|| Path::new(path))
+}
+
+pub(super) fn is_ipsw(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ipsw"))
 }
 
 impl Setup {
+    pub(super) fn set_path(&mut self, picker: Picker, path: &Path) {
+        let field = match picker {
+            Picker::Firmware => {
+                self.use_local_ipsw = true;
+                &mut self.ipsw
+            }
+            Picker::Cache => &mut self.cache,
+            Picker::Tokens => &mut self.tokens,
+            Picker::Connect => &mut self.connect_data,
+        };
+        *field = path.display().to_string();
+    }
+
+    pub(super) fn parsed_ecid(&self) -> Result<u64> {
+        parse_ecid(self.ecid.trim()).map_err(anyhow::Error::msg)
+    }
+
+    pub(super) fn cache_directory(&self) -> Option<&Path> {
+        optional_path(&self.cache)
+    }
+
+    pub(super) fn ipsw_path(&self) -> &Path {
+        Path::new(self.ipsw.trim())
+    }
+
     pub(super) fn local_file(&self) -> Result<&Path> {
-        let path = Path::new(self.ipsw.trim());
-        ensure!(
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("ipsw")),
-            "Select an .ipsw file"
-        );
+        let path = self.ipsw_path();
+        ensure!(is_ipsw(path), "Select an .ipsw file");
         ensure!(path.is_file(), "IPSW file not found");
         Ok(path)
     }
+
     pub(super) fn validate(&self, action: Action) -> Result<()> {
-        if action == Action::Verify || (action.writes_device() && !self.automatic) {
+        if action == Action::Verify || (action.writes_device() && self.use_local_ipsw) {
             self.local_file()?;
         }
         if action.writes_device() || action == Action::Download {
-            parse_ecid(self.ecid.trim()).map_err(anyhow::Error::msg)?;
+            self.parsed_ecid()?;
         }
         Ok(())
     }
 
     pub(super) fn restore_options(&self, transcript: &Path) -> Result<operations::Restore> {
-        let path = |text: &str| (!text.trim().is_empty()).then(|| text.trim().into());
+        let (ipsw, firmware_dir, release) = if self.use_local_ipsw {
+            (Some(self.local_file()?.to_owned()), None, None)
+        } else {
+            (None, self.cache_directory().map(Path::to_owned), self.release.clone())
+        };
         Ok(operations::Restore {
-            ipsw: if self.automatic {
-                None
-            } else {
-                Some(self.local_file()?.into())
-            },
-            firmware_dir: if self.automatic {
-                path(&self.cache)
-            } else {
-                None
-            },
-            release: self.automatic.then(|| self.release.clone()).flatten(),
-            ecid: parse_ecid(self.ecid.trim()).map_err(anyhow::Error::msg)?,
+            ipsw,
+            firmware_dir,
+            release,
+            ecid: self.parsed_ecid()?,
             identity: None,
             transcript: Some(transcript.to_path_buf()),
-            authorization_tokens: path(&self.tokens),
-            apple_connect_data: path(&self.connect_data),
+            authorization_tokens: optional_path(&self.tokens).map(Path::to_owned),
+            apple_connect_data: optional_path(&self.connect_data).map(Path::to_owned),
         })
     }
 
     pub(super) fn run(&self, action: Action, transcript: &Path) -> Result<()> {
         match action {
-            Action::Restore | Action::Revive => {
-                self.restore_options(transcript)?
-                    .run(if action == Action::Restore {
-                        Behavior::Erase
-                    } else {
-                        Behavior::Update
-                    })?
-            }
+            Action::Restore => self.restore_options(transcript)?.run(Behavior::Erase)?,
+            Action::Revive => self.restore_options(transcript)?.run(Behavior::Update)?,
             Action::Download => {
-                let ecid = parse_ecid(self.ecid.trim()).map_err(anyhow::Error::msg)?;
-                let directory =
-                    (!self.cache.trim().is_empty()).then(|| Path::new(self.cache.trim()));
-                operations::fetch(ecid, directory, self.release.as_ref())?;
+                operations::fetch(
+                    self.parsed_ecid()?,
+                    self.cache_directory(),
+                    self.release.as_ref(),
+                )?;
             }
             Action::Verify => {
                 operations::verify_with_options(self.local_file()?, None, &Default::default())?;

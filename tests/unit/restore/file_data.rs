@@ -39,10 +39,7 @@ fn borrowed_file_data_preserves_wire_bytes_and_independent_plist_offsets() {
     let mut input = Cursor::new(actual);
     for size in sizes {
         let frame = receive(&mut input).unwrap();
-        assert_eq!(
-            get(&frame, &["FileData"]).unwrap().as_data().unwrap(),
-            &image[..size]
-        );
+        assert_eq!(get(&frame, &["FileData"]).unwrap().as_data().unwrap(), &image[..size]);
     }
     assert_eq!(input.position(), input.get_ref().len() as u64);
 }

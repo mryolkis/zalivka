@@ -6,22 +6,14 @@ use sha2::{Digest, Sha384};
 
 pub(crate) fn host_fields() -> Dictionary {
     Dictionary::from_iter([
-        (
-            "@HostPlatformInfo",
-            Value::from(if cfg!(windows) { "windows" } else { "mac" }),
-        ),
-        (
-            "@VersionInfo",
-            concat!(env!("CARGO_PKG_NAME"), "-", env!("CARGO_PKG_VERSION")).into(),
-        ),
+        ("@HostPlatformInfo", Value::from(if cfg!(windows) { "windows" } else { "mac" })),
+        ("@VersionInfo", concat!(env!("CARGO_PKG_NAME"), "-", env!("CARGO_PKG_VERSION")).into()),
     ])
 }
 
 /// Coprocessor tickets also carry the AP hardware and actual fuse modes.
 pub(crate) fn updater_fields(device: &DeviceInfo) -> Result<Dictionary> {
-    let fuse = device
-        .chip_fuse_mode
-        .context("strict restore requires device CPFM")?;
+    let fuse = device.chip_fuse_mode.context("strict restore requires device CPFM")?;
     let mut d = host_fields();
     d.extend([
         ("ApChipID".into(), u64::from(device.chip_id).into()),
@@ -37,9 +29,7 @@ fn device_fields(device: &DeviceInfo) -> Result<Dictionary> {
         !device.ap_nonce.is_empty(),
         "ApNonce is unavailable; cannot request a device-bound Apple ticket"
     );
-    let domain = device
-        .security_domain
-        .context("strict restore requires device SDOM")?;
+    let domain = device.security_domain.context("strict restore requires device SDOM")?;
     let mut d = updater_fields(device)?;
     d.extend([
         ("@ApImg4Ticket".into(), true.into()),
@@ -72,19 +62,13 @@ fn base(device: &DeviceInfo, id: &Identity) -> Result<Dictionary> {
             "PermitNeRDPivot",
         ],
     );
-    if wire::optional_boolean(&id.value, &["Info", "RequiresUIDMode"])?.unwrap_or(false) {
+    if wire::flag(&id.value, &["Info", "RequiresUIDMode"])? {
         // Use upstream's retail DFU compatibility defaults: UID mode off,
         // Sika fuse zero. These are not measurements from the BuildManifest.
-        let uid = wire::optional_boolean(&id.value, &["UID_MODE"])?.unwrap_or(false);
+        let uid = wire::flag(&id.value, &["UID_MODE"])?;
         d.insert("UID_MODE".into(), uid.into());
-        d.insert(
-            "Ap,SikaFuse".into(),
-            wire::optional(&id.value, &["Ap,SikaFuse"])?
-                .map(wire::number)
-                .transpose()?
-                .unwrap_or(0)
-                .into(),
-        );
+        let fuse = wire::number_or(&id.value, &["Ap,SikaFuse"], 0)?;
+        d.insert("Ap,SikaFuse".into(), fuse.into());
     }
     if !device.sep_nonce.is_empty() {
         d.insert("SepNonce".into(), Value::Data(device.sep_nonce));
@@ -137,7 +121,7 @@ fn component_request(value: &Value, parameters: &Dictionary) -> Result<Option<Di
     let fields = wire::dictionary(value)?;
     let info = fields.get("Info").map(wire::dictionary).transpose()?;
     // FTAB payloads use separate updater tickets, not the AP boot manifest.
-    if wire::optional_boolean(value, &["Info", "IsFTAB"])?.unwrap_or(false) {
+    if wire::flag(value, &["Info", "IsFTAB"])? {
         return Ok(None);
     }
     let trusted = fields
@@ -163,11 +147,7 @@ fn component_request(value: &Value, parameters: &Dictionary) -> Result<Option<Di
     }
     let trusted = entry
         .get("Trusted")
-        .map(|value| {
-            value
-                .as_boolean()
-                .context("invalid signing Trusted flag after rules")
-        })
+        .map(|value| value.as_boolean().context("invalid signing Trusted flag after rules"))
         .transpose()?
         .unwrap_or(false);
     let digest = entry
@@ -196,12 +176,9 @@ fn component_request(value: &Value, parameters: &Dictionary) -> Result<Option<Di
 }
 
 pub fn apply_rules(entry: &mut Dictionary, rules: &Value, parameters: &Dictionary) -> Result<()> {
-    for rule in rules
-        .as_array()
-        .context("RestoreRequestRules must be an array")?
-    {
-        let conditions = wire::dictionary(wire::get(rule, &["Conditions"])?)?;
-        let actions = wire::dictionary(wire::get(rule, &["Actions"])?)?;
+    for rule in rules.as_array().context("RestoreRequestRules must be an array")? {
+        let conditions = wire::dictionary_at(rule, &["Conditions"])?;
+        let actions = wire::dictionary_at(rule, &["Actions"])?;
         let matches = conditions.iter().all(|(key, expected)| {
             let key = match key.as_str() {
                 "ApRawProductionMode" | "ApCurrentProductionMode" => "ApProductionMode",
@@ -236,10 +213,7 @@ pub fn local_policy_request(
     d.insert(
         "Ap,LocalPolicy".into(),
         wire::dict([
-            (
-                "Digest",
-                Value::Data(Sha384::digest(img4::empty_local_policy()).to_vec()),
-            ),
+            ("Digest", Value::Data(Sha384::digest(img4::empty_local_policy()).to_vec())),
             ("Trusted", true.into()),
         ]),
     );
@@ -254,15 +228,9 @@ pub fn local_policy_request(
         }
         let uuid = uuid::Uuid::parse_str(wire::string(args, &["Ap,VolumeUUID"])?)
             .context("invalid local policy volume UUID")?;
-        d.insert(
-            "Ap,VolumeUUID".into(),
-            Value::Data(uuid.as_bytes().to_vec()),
-        );
+        d.insert("Ap,VolumeUUID".into(), Value::Data(uuid.as_bytes().to_vec()));
     } else {
-        d.insert(
-            "Ap,NextStageIM4MHash".into(),
-            Value::Data(Sha384::digest(next_ticket).to_vec()),
-        );
+        d.insert("Ap,NextStageIM4MHash".into(), Value::Data(Sha384::digest(next_ticket).to_vec()));
     }
     Ok(Value::Dictionary(d))
 }

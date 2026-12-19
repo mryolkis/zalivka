@@ -34,11 +34,8 @@ pub(super) struct Attestation {
 
 impl Attestation {
     pub(super) fn new(id: &Identity, device: &DeviceInfo, ticket: &Value) -> Result<Self> {
-        let mode = wire::dictionary(wire::get(&id.value, &["Info"])?)?
-            .get("RestoreAttestationMode")
-            .map(wire::number)
-            .transpose()?
-            .unwrap_or(0);
+        let info = wire::get(&id.value, &["Info"])?;
+        let mode = wire::number_or(info, &["RestoreAttestationMode"], 0)?;
         ensure!(mode <= 8, "unsupported RestoreAttestationMode {mode}");
         let enabled = mode != 0 && id.behavior()? == Behavior::Erase;
         // Apple's legacy levels 1..4 correspond to levels 5..8 during
@@ -157,20 +154,14 @@ impl Attestation {
             );
             Ok(u64::from_str_radix(field, 16)?)
         };
-        ensure!(
-            number()? == u64::from(self.device.chip_id),
-            "attestation chip ID mismatch"
-        );
+        ensure!(number()? == u64::from(self.device.chip_id), "attestation chip ID mismatch");
         ensure!(number()? == self.device.ecid, "attestation ECID mismatch");
         let security = number()?;
         ensure!(
             security <= 255 && Some((security & 3) as u32) == self.device.security_domain,
             "attestation security domain mismatch"
         );
-        let fuse = self
-            .device
-            .chip_fuse_mode
-            .context("attestation requires device CPFM")?;
+        let fuse = self.device.chip_fuse_mode.context("attestation requires device CPFM")?;
         ensure!(
             security & 12 == u64::from(fuse & 3) << 2,
             "attestation production/security mode mismatch"
@@ -180,18 +171,12 @@ impl Attestation {
             "attestation restore-ticket digest mismatch"
         );
         if self.level >= 6 {
-            ensure!(
-                required(1007)? == b"ibss",
-                "attestation digest tag is not ibss (DFU)"
-            );
+            ensure!(required(1007)? == b"ibss", "attestation digest tag is not ibss (DFU)");
         }
         if self.level >= 8 {
             let flags = required(1010)?;
             let mask = required(1011)?;
-            ensure!(
-                flags.len() == 4 && mask.len() == 4,
-                "invalid attestation flags/mask length"
-            );
+            ensure!(flags.len() == 4 && mask.len() == 4, "invalid attestation flags/mask length");
             let flags = u32::from_be_bytes(flags.try_into()?);
             let mask = u32::from_be_bytes(mask.try_into()?);
             ensure!(mask & 8 != 0, "attestation LocalBoot flag is not measured");
@@ -255,9 +240,7 @@ fn certificate_from_der(bytes: &[u8]) -> Result<X509Certificate<'_>> {
     let (rest, certificate) = X509Certificate::from_der(bytes)
         .map_err(|e| anyhow::anyhow!("invalid X.509 certificate: {e}"))?;
     ensure!(rest.is_empty(), "trailing data after X.509 certificate");
-    certificate
-        .extensions_map()
-        .context("duplicate X.509 extensions")?;
+    certificate.extensions_map().context("duplicate X.509 extensions")?;
     Ok(certificate)
 }
 
@@ -272,10 +255,7 @@ fn device_identifiers(leaf: &[u8]) -> Result<HashMap<u32, &[u8]>> {
 
 fn parse_identifiers(bytes: &[u8]) -> Result<HashMap<u32, &[u8]>> {
     let (sequence, rest) = img4::parse(bytes)?;
-    ensure!(
-        sequence.tag == 0x30 && rest.is_empty(),
-        "invalid BAA device identifier sequence"
-    );
+    ensure!(sequence.tag == 0x30 && rest.is_empty(), "invalid BAA device identifier sequence");
     let mut fields = sequence.content;
     let mut properties = HashMap::new();
     while !fields.is_empty() {
@@ -287,10 +267,7 @@ fn parse_identifiers(bytes: &[u8]) -> Result<HashMap<u32, &[u8]>> {
         );
         let mut header = Vec::new();
         field.header.write_der_header(&mut header)?;
-        ensure!(
-            fields.starts_with(&header),
-            "noncanonical BAA property header"
-        );
+        ensure!(fields.starts_with(&header), "noncanonical BAA property header");
         let (value, trailing) = img4::parse(field.data)?;
         ensure!(trailing.is_empty(), "trailing BAA property data");
         // Known restore properties are byte strings. Other signed BAA fields

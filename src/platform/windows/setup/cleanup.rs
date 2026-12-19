@@ -1,10 +1,11 @@
 //! Remove only Apple restore devnodes; leave driver packages in DriverStore intact.
+use super::super::check_win32;
 use super::{architecture, stop_service, wide};
-use crate::platform::windows::DeviceInfoSet;
+use crate::platform::{usb, windows::DeviceInfoSet};
 use anyhow::{Context, Result, ensure};
 use std::{
     io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, OwnedHandle},
     ptr,
 };
 use windows_sys::Win32::{
@@ -14,7 +15,6 @@ use windows_sys::Win32::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
     UI::Shell::IsUserAnAdmin,
 };
 
@@ -33,10 +33,7 @@ fn is_restore_device(instance: &str) -> bool {
     let Some(pid) = hardware.strip_prefix("VID_05AC&PID_") else {
         return false;
     };
-    pid.len() == 4
-        && u16::from_str_radix(pid, 16).is_ok_and(|pid| {
-            crate::device::Mode::from_pid(pid).is_some() || matches!(pid, 0x12ac | 0x1881)
-        })
+    pid.len() == 4 && u16::from_str_radix(pid, 16).is_ok_and(usb::is_restore_product)
 }
 
 struct DriverPrivilege {
@@ -45,23 +42,12 @@ struct DriverPrivilege {
 }
 impl DriverPrivilege {
     fn enable() -> Result<Self> {
-        let mut token = ptr::null_mut();
-        ensure!(
-            unsafe {
-                OpenProcessToken(
-                    GetCurrentProcess(),
-                    TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
-                    &mut token,
-                )
-            } != 0,
-            "Opening token for device rescan: {}",
-            io::Error::last_os_error()
-        );
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let token = super::token::open(TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)
+            .context("Opening token for device rescan")?;
         let mut requested: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
         requested.PrivilegeCount = 1;
         requested.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        ensure!(
+        check_win32(
             unsafe {
                 LookupPrivilegeValueW(
                     ptr::null(),
@@ -69,9 +55,8 @@ impl DriverPrivilege {
                     &mut requested.Privileges[0].Luid,
                 )
             } != 0,
-            "Looking up SeLoadDriverPrivilege: {}",
-            io::Error::last_os_error()
-        );
+            "Looking up SeLoadDriverPrivilege",
+        )?;
         let mut previous: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
         let mut length = 0;
         let ok = unsafe {
@@ -120,18 +105,9 @@ impl Drop for DriverPrivilege {
 fn devices() -> Result<(DeviceInfoSet, Vec<(String, SP_DEVINFO_DATA)>)> {
     // Deliberately omit DIGCF_PRESENT: stale, disconnected records matter here.
     let raw = unsafe {
-        SetupDiGetClassDevsW(
-            ptr::null(),
-            wide("USB").as_ptr(),
-            ptr::null_mut(),
-            DIGCF_ALLCLASSES,
-        )
+        SetupDiGetClassDevsW(ptr::null(), wide("USB").as_ptr(), ptr::null_mut(), DIGCF_ALLCLASSES)
     };
-    ensure!(
-        raw != INVALID_HANDLE_VALUE as isize,
-        "USB device list: {}",
-        io::Error::last_os_error()
-    );
+    check_win32(raw != INVALID_HANDLE_VALUE as isize, "USB device list")?;
     let set = DeviceInfoSet(raw);
     let mut devices = Vec::new();
     for index in 0.. {
@@ -146,7 +122,7 @@ fn devices() -> Result<(DeviceInfoSet, Vec<(String, SP_DEVINFO_DATA)>)> {
         }
         let mut id = [0u16; 512];
         let mut length = 0;
-        ensure!(
+        check_win32(
             unsafe {
                 SetupDiGetDeviceInstanceIdW(
                     set.0,
@@ -156,13 +132,9 @@ fn devices() -> Result<(DeviceInfoSet, Vec<(String, SP_DEVINFO_DATA)>)> {
                     &mut length,
                 )
             } != 0,
-            "Reading USB device identifier: {}",
-            io::Error::last_os_error()
-        );
-        ensure!(
-            (1..=id.len() as u32).contains(&length),
-            "Invalid USB identifier length: {length}"
-        );
+            "Reading USB device identifier",
+        )?;
+        ensure!((1..=id.len() as u32).contains(&length), "Invalid USB identifier length: {length}");
         let instance =
             String::from_utf16(&id[..length as usize - 1]).context("UTF-16 USB identifier")?;
         if is_restore_device(&instance) {
@@ -175,10 +147,7 @@ fn devices() -> Result<(DeviceInfoSet, Vec<(String, SP_DEVINFO_DATA)>)> {
 fn rescan() -> Result<()> {
     let mut root = 0;
     let result = unsafe { CM_Locate_DevNodeW(&mut root, ptr::null(), CM_LOCATE_DEVNODE_NORMAL) };
-    ensure!(
-        result == CR_SUCCESS,
-        "Device tree root: CONFIGRET {result:#x}"
-    );
+    ensure!(result == CR_SUCCESS, "Device tree root: CONFIGRET {result:#x}");
     let result = unsafe { CM_Reenumerate_DevNode(root, CM_REENUMERATE_NORMAL) };
     ensure!(result == CR_SUCCESS, "Device rescan: CONFIGRET {result:#x}");
     crate::log!(Info, "drivers:usb", "Device rescan requested");
@@ -202,20 +171,13 @@ fn with_rescan(
 }
 
 pub(super) fn reset_elevated(reboot: &mut bool) -> Result<()> {
-    crate::log!(
-        Debug,
-        "drivers:reset",
-        "Resetting Apple USB; version={}",
-        crate::VERSION
-    );
+    crate::log!(Debug, "drivers:reset", "Resetting Apple USB; version={}", crate::VERSION);
     ensure!(
         unsafe { IsUserAnAdmin() } != 0,
         "USB driver reset requires local Windows administrator rights"
     );
     let _privilege = DriverPrivilege::enable()?;
-    let directory = tempfile::Builder::new()
-        .prefix("zalivka-apple-reset-")
-        .tempdir()?;
+    let directory = tempfile::Builder::new().prefix("zalivka-apple-reset-").tempdir()?;
     let arch = architecture()?;
     let mut infs = Vec::new();
     for driver in crate::platform::windows::package::DRIVERS {
@@ -224,12 +186,7 @@ pub(super) fn reset_elevated(reboot: &mut bool) -> Result<()> {
         infs.push(driver.unpack(&path, arch)?);
     }
     let (set, targets) = devices()?;
-    crate::log!(
-        Info,
-        "drivers:reset",
-        "Records to remove: {}",
-        targets.len()
-    );
+    crate::log!(Info, "drivers:reset", "Records to remove: {}", targets.len());
     // Complete all preflight checks before removing anything.
     stop_service()?;
     with_rescan(
@@ -240,11 +197,7 @@ pub(super) fn reset_elevated(reboot: &mut bool) -> Result<()> {
                 let ok =
                     unsafe { DiUninstallDevice(ptr::null_mut(), set.0, data, 0, &mut required) };
                 *reboot |= required != 0;
-                ensure!(
-                    ok != 0,
-                    "Removing {instance}: {}",
-                    io::Error::last_os_error()
-                );
+                ensure!(ok != 0, "Removing {instance}: {}", io::Error::last_os_error());
             }
             // Keep all DriverStore packages: reinstall the original signed package with normal ranking.
             for inf in &infs {

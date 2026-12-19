@@ -5,12 +5,18 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use std::{
     collections::BTreeMap,
-    fs::File,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc::Sender},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use zalivka::localization::{format as trf, text as tr};
+use zalivka::{
+    localization::{format as trf, text as tr},
+    storage,
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 pub(super) struct Job {
     pub(super) id: u64,
@@ -106,39 +112,37 @@ impl Job {
 
     pub(super) fn phase(&self) -> String {
         if self.restore_completed {
-            tr("Restore complete")
-        } else if self.action == Action::EnterDfu && self.checkpoint.is_some() {
-            tr("Waiting for the Mac to enter DFU mode")
-        } else if let Some(name) = &self.checkpoint {
-            trf("Stage: {}", &[&name.replace('_', " ")])
-        } else {
-            tr(if self.action == Action::InstallUdev {
-                "Approve the Linux administrator prompt"
-            } else if self.action == Action::EnterDfu {
-                "Approve the macOS administrator prompt"
-            } else if self.action.requires_admin() {
-                "Approve the Windows administrator prompt"
-            } else {
-                "Preparing"
-            })
+            return tr("Restore complete");
         }
+        let action = self.action;
+        if let Some(name) = &self.checkpoint {
+            return if action == Action::EnterDfu {
+                tr("Waiting for the Mac to enter DFU mode")
+            } else {
+                trf("Stage: {}", &[&name.replace('_', " ")])
+            };
+        }
+        tr(match action {
+            Action::InstallUdev => "Approve the Linux administrator prompt",
+            Action::EnterDfu => "Approve the macOS administrator prompt",
+            _ if action.requires_admin() => "Approve the Windows administrator prompt",
+            _ => "Preparing",
+        })
     }
 
     pub(super) fn can_stop(&self) -> bool {
         !self.action.writes_device() && !self.action.requires_admin()
     }
 
-    pub(super) fn stop(&mut self) -> std::io::Result<()> {
+    pub(super) fn stop(&self) -> std::io::Result<()> {
         if !self.can_stop() || self.completion.is_some() {
-            return Err(std::io::Error::other(
-                "This operation cannot be stopped right now",
-            ));
+            return Err(std::io::Error::other("This operation cannot be stopped right now"));
         }
         self.context.cancel();
         Ok(())
     }
 
-    pub(super) fn pending_logs(&mut self) -> Option<(Vec<Record>, Option<String>)> {
+    pub(super) fn pending_logs(&self) -> Option<(Vec<Record>, Option<String>)> {
         // Rendering never waits for disk I/O in the journal thread.
         let mut journal = match self.journal.try_lock() {
             Ok(journal) => journal,
@@ -152,9 +156,7 @@ impl Job {
         match output {
             Output::State(event) => self.worker_event(event),
             Output::Finished(completion) => {
-                if self.completion.is_none() {
-                    self.completion = Some(completion);
-                }
+                self.completion.get_or_insert(completion);
             }
         }
     }
@@ -162,35 +164,24 @@ impl Job {
     fn worker_event(&mut self, event: progress::Event) {
         self.last_activity = Instant::now();
         match event {
-            progress::Event::Log(_) => {}
+            progress::Event::Transfer(update) if update.finished => {
+                self.transfers.remove(&update.id);
+            }
             progress::Event::Transfer(update) => {
-                if update.finished {
-                    self.transfers.remove(&update.id);
-                } else {
-                    self.transfers.insert(
-                        update.id,
-                        Transfer {
-                            update,
-                            received: Instant::now(),
-                        },
-                    );
-                }
+                let transfer = Transfer { update, received: self.last_activity };
+                self.transfers.insert(transfer.update.id, transfer);
             }
             progress::Event::RestoreCompleted => {
                 self.restore_completed = true;
                 self.overall_fraction = Some(1.0);
                 self.transfers.clear();
             }
-            progress::Event::ProvisioningWarning { .. } | progress::Event::RebootRequired => {}
-            progress::Event::Checkpoint { name, complete } => {
-                if !complete {
-                    self.checkpoint = Some(name);
-                }
-            }
-            progress::Event::OperationWeights {
-                weights,
-                progresses,
-            } => {
+            progress::Event::Checkpoint { name, complete: false } => self.checkpoint = Some(name),
+            progress::Event::Checkpoint { complete: true, .. }
+            | progress::Event::Log(_)
+            | progress::Event::ProvisioningWarning { .. }
+            | progress::Event::RebootRequired => {}
+            progress::Event::OperationWeights { weights, progresses } => {
                 // Weights can arrive after progress, or temporarily omit an
                 // operation. Retain its measured progress across both cases.
                 for operation in self.overall_operations.values_mut() {
@@ -210,11 +201,7 @@ impl Job {
                 }
                 self.update_overall();
             }
-            progress::Event::OperationProgress {
-                operation,
-                progress,
-                ..
-            } => {
+            progress::Event::OperationProgress { operation, progress } => {
                 // Apple's progress accumulator counts -1 as the full weight
                 // of this operation. This is not a successful restore status.
                 let percent = match progress {
@@ -222,27 +209,20 @@ impl Job {
                     0..=100 => progress as u64,
                     _ => return,
                 };
-                self.overall_operations
-                    .entry(operation)
-                    .or_default()
-                    .advance(percent);
+                self.overall_operations.entry(operation).or_default().advance(percent);
                 self.update_overall();
             }
         }
     }
 
     fn update_overall(&mut self) {
-        let total: f64 = self
-            .overall_operations
-            .values()
-            .map(|operation| operation.weight as f64)
-            .sum();
+        let mut total = 0.0;
+        let mut completed = 0.0;
+        for operation in self.overall_operations.values() {
+            total += operation.weight as f64;
+            completed += operation.completed.min(operation.weight) as f64;
+        }
         if total > 0.0 && !self.restore_completed {
-            let completed: f64 = self
-                .overall_operations
-                .values()
-                .map(|operation| operation.completed.min(operation.weight) as f64)
-                .sum();
             // The device advertises weights for selected operations only. Keep
             // this estimate monotonic and reserve 100% for RestoreCompleted.
             let percent = ((completed / total) as f32 * 100.0).trunc().min(99.0);
@@ -259,37 +239,27 @@ impl Job {
         reboot_required: bool,
     ) -> Result<(progress::Context, Arc<Mutex<Completion>>)> {
         let log_journal = journal.clone();
-        let completion = Arc::new(Mutex::new(Completion {
-            reboot_required,
-            ..Completion::default()
-        }));
+        let completion =
+            Arc::new(Mutex::new(Completion { reboot_required, ..Completion::default() }));
         let completion_events = completion.clone();
         let events = tx.clone();
         let repaint = ctx.clone();
-        let context = progress::Context::new(move |event| match event {
-            progress::Event::Log(record) => {
-                let mut journal = log_journal.lock().unwrap_or_else(|e| e.into_inner());
-                let wake = journal.record(record);
-                drop(journal);
-                if wake {
-                    repaint.request_repaint_after(UI_REFRESH_INTERVAL);
+        let context = progress::Context::new(move |event| {
+            if let progress::Event::Log(record) = event {
+                if !lock(&log_journal).record(record) {
+                    return;
                 }
-            }
-            event => {
-                completion_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .observe(&event);
+            } else {
+                lock(&completion_events).observe(&event);
                 let _ = events.send(Event::Worker(id, Output::State(event)));
-                repaint.request_repaint_after(UI_REFRESH_INTERVAL);
             }
+            repaint.request_repaint_after(UI_REFRESH_INTERVAL);
         });
         let journal = journal.clone();
         let repaint = ctx.clone();
         let context = context
             .with_async_logs(move || {
-                let mut journal = journal.lock().unwrap_or_else(|e| e.into_inner());
-                if journal.flush() {
+                if lock(&journal).flush() {
                     repaint.request_repaint_after(UI_REFRESH_INTERVAL);
                 }
             })
@@ -305,29 +275,20 @@ impl Job {
         ctx: &egui::Context,
         reboot_required: bool,
     ) -> Result<(Self, PathBuf)> {
-        let directory = zalivka::storage::log_directory()?;
+        let directory = storage::log_directory()?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let name = format!("{}-{stamp}", action.log_name());
+        let labels = action.labels();
+        let name = format!("{}-{stamp}", labels.log_name);
         let path = directory.join(format!("{name}.log"));
         let transcript = directory.join(format!("{name}.jsonl"));
         setup.validate(action)?;
-        let log = File::options().write(true).create_new(true).open(&path)?;
-        let mut journal = Journal::new(log);
-        let record = Record::new(
-            Level::Info,
-            "session",
-            format!(
-                "Starting {}; version={}{}",
-                action.title(),
-                zalivka::VERSION,
-                if setup.ecid.is_empty() {
-                    String::new()
-                } else {
-                    format!("; ECID={}", setup.ecid)
-                }
-            ),
-        );
-        journal.record(record);
+        let mut journal = Journal::new(storage::create_output(&path)?);
+        let mut message = format!("Starting {}; version={}", labels.title, zalivka::VERSION);
+        if !setup.ecid.is_empty() {
+            message.push_str("; ECID=");
+            message.push_str(&setup.ecid);
+        }
+        journal.record(Record::new(Level::Info, "session", message));
         journal.flush();
         let journal = Arc::new(Mutex::new(journal));
         let (context, completion) = Self::worker_context(id, &journal, tx, ctx, reboot_required)?;
@@ -336,7 +297,7 @@ impl Job {
         let tx = tx.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
-            .name(format!("zalivka-{}", action.log_name()))
+            .name(format!("zalivka-{}", labels.log_name))
             .spawn(move || {
                 let result = context.run(|| {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -357,8 +318,7 @@ impl Job {
                     }
                     result
                 });
-                let mut completion =
-                    std::mem::take(&mut *completion.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut completion = std::mem::take(&mut *lock(&completion));
                 completion.success = result.is_ok();
                 let completion = completion.finish(action, started, &context, &journal);
                 let _ = tx.send(Event::Worker(id, Output::Finished(completion)));
@@ -408,20 +368,17 @@ impl Completion {
             self.journal_error.get_or_insert_with(|| error.to_string());
         }
         self.cancelled = context.cancelled();
-        if let Some(error) = journal.lock().unwrap_or_else(|e| e.into_inner()).error() {
+        if let Some(error) = lock(journal).error() {
             self.journal_error.get_or_insert_with(|| error.clone());
         }
     }
 
     pub(super) fn notice(&self, action: Action) -> Notice {
+        let labels = action.labels();
         let (title, detail, mut tone) = if self.cancelled {
             ("Operation stopped".into(), String::new(), Tone::Neutral)
         } else if !self.success {
-            (
-                format!("{}: error", action.title()),
-                "See the journal for details.".into(),
-                Tone::Error,
-            )
+            (format!("{}: error", labels.title), "See the journal for details.".into(), Tone::Error)
         } else if matches!(action, Action::PrepareWindows | Action::ResetDrivers)
             && self.reboot_required
         {
@@ -433,25 +390,15 @@ impl Completion {
         } else if action.writes_device()
             && let Some(warning) = &self.warning
         {
-            (
-                format!("{}: check activation", action.completed_title()),
-                warning.into(),
-                Tone::Neutral,
-            )
+            (format!("{}: check activation", labels.completed), warning.into(), Tone::Neutral)
         } else {
-            (
-                action.completed_title().into(),
-                if action.writes_device() {
-                    progress::MAC_STARTUP_HINT.into()
-                } else if action == Action::ResetDrivers {
-                    "Reconnect the Mac and enter DFU mode.".into()
-                } else if action == Action::InstallUdev {
-                    "Reconnect the USB cable to apply the new access rules.".into()
-                } else {
-                    String::new()
-                },
-                Tone::Success,
-            )
+            let detail = match action {
+                Action::Restore | Action::Revive => progress::MAC_STARTUP_HINT,
+                Action::ResetDrivers => "Reconnect the Mac and enter DFU mode.",
+                Action::InstallUdev => "Reconnect the USB cable to apply the new access rules.",
+                _ => "",
+            };
+            (labels.completed.into(), detail.into(), Tone::Success)
         };
         if self.journal_error.is_some() && tone == Tone::Success {
             tone = Tone::Neutral;
@@ -461,12 +408,8 @@ impl Completion {
             detail,
             journal_error: self.journal_error.clone(),
             tone,
-            expires_at: if self.journal_error.is_none() && (tone == Tone::Success || self.cancelled)
-            {
-                Some(Instant::now() + super::NOTICE_LIFETIME)
-            } else {
-                None
-            },
+            expires_at: (self.journal_error.is_none() && (tone == Tone::Success || self.cancelled))
+                .then(|| Instant::now() + super::NOTICE_LIFETIME),
         }
     }
 
@@ -503,18 +446,16 @@ mod tests {
                 .with_async_logs(|| panic!("injected log worker failure"))
                 .unwrap();
             let journal = Mutex::new(Journal::new(tempfile::tempfile().unwrap()));
-            let completion = Completion {
-                success,
-                ..Completion::default()
-            }
-            .finish(Action::Verify, Instant::now(), &context, &journal);
+            let completion = Completion { success, ..Completion::default() }.finish(
+                Action::Verify,
+                Instant::now(),
+                &context,
+                &journal,
+            );
             assert_eq!(completion.success, success);
             assert!(completion.journal_error.is_some());
             let notice = completion.notice(Action::Verify);
-            assert_eq!(
-                notice.tone,
-                if success { Tone::Neutral } else { Tone::Error }
-            );
+            assert_eq!(notice.tone, if success { Tone::Neutral } else { Tone::Error });
             assert!(notice.journal_error.is_some());
         }
     }
@@ -522,7 +463,7 @@ mod tests {
     #[test]
     fn polling_gui_logs_does_not_wait_for_the_journal_mutex() {
         let log = tempfile::tempfile().unwrap();
-        let mut job = Job::new(
+        let job = Job::new(
             1,
             Action::Verify,
             progress::Context::new(|_| {}),

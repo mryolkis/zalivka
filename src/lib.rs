@@ -4,13 +4,14 @@ pub mod catalog;
 mod checksum;
 pub mod device;
 pub mod dfu;
-pub mod drivers;
 pub mod fdr;
 pub mod firmware;
 pub mod img4;
 pub mod ipsw;
 pub mod localization;
 pub mod logging;
+#[doc(inline)]
+pub use platform::drivers;
 #[cfg(any(target_os = "macos", test))]
 pub use platform::macos;
 pub mod mux;

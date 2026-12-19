@@ -15,9 +15,7 @@ fn multiplex_prefers_the_active_configuration_in_either_descriptor_order() {
     for buffers in [[&first, &last], [&last, &first]] {
         for active in [1, 5] {
             let selected = select_mux_interface(
-                buffers
-                    .iter()
-                    .map(|b| ConfigurationDescriptor::new(b).unwrap()),
+                buffers.iter().map(|b| ConfigurationDescriptor::new(b).unwrap()),
                 Some(active),
             )
             .unwrap();
@@ -45,9 +43,7 @@ fn multiplex_selection_skips_other_protocols_and_retains_a_fallback() {
     let buffers = [&other, &mux];
     for active in [None, Some(1), Some(2)] {
         let selected = select_mux_interface(
-            buffers
-                .iter()
-                .map(|b| ConfigurationDescriptor::new(b).unwrap()),
+            buffers.iter().map(|b| ConfigurationDescriptor::new(b).unwrap()),
             active,
         )
         .unwrap();
@@ -64,11 +60,8 @@ fn multiplex_selection_skips_other_protocols_and_retains_a_fallback() {
         );
     }
     assert!(
-        select_mux_interface(
-            [ConfigurationDescriptor::new(&other).unwrap()].into_iter(),
-            Some(1)
-        )
-        .is_none()
+        select_mux_interface([ConfigurationDescriptor::new(&other).unwrap()].into_iter(), Some(1))
+            .is_none()
     );
     assert!(select_mux_interface(std::iter::empty(), None).is_none());
 }
@@ -81,9 +74,7 @@ fn multiplex_skips_non_bulk_and_zero_packet_size_endpoints() {
         invalid[offset] = value;
         let descriptors = [&invalid, &valid];
         let selected = select_mux_interface(
-            descriptors
-                .iter()
-                .map(|b| ConfigurationDescriptor::new(b).unwrap()),
+            descriptors.iter().map(|b| ConfigurationDescriptor::new(b).unwrap()),
             Some(1),
         )
         .unwrap();
@@ -103,10 +94,7 @@ fn recovery_selects_its_actual_interface_and_alternate_without_a_zero_fallback()
     let mut bytes = configuration(1, 1);
     bytes[11] = 3;
     bytes[12] = 2;
-    assert_eq!(
-        recovery_interface(ConfigurationDescriptor::new(&bytes).unwrap()).unwrap(),
-        (3, 2)
-    );
+    assert_eq!(recovery_interface(ConfigurationDescriptor::new(&bytes).unwrap()).unwrap(), (3, 2));
     for (offset, value) in [(27, 0x02), (28, 3), (29, 0)] {
         let mut invalid = bytes.clone();
         invalid[offset] = value;

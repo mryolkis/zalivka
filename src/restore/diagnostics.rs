@@ -1,12 +1,13 @@
 //! Read-only restore evidence. Diagnostic failures must never replace a restore error.
-use super::{connection, events::record_message};
+use super::{IBootStep, connection, events::record_message};
 use crate::{
+    device::DeviceInfo,
+    ipsw::Identity,
     logging::{Level, Record},
     mux::MuxStream,
     wire,
 };
 use anyhow::{Context, Result};
-use nusb::MaybeFuture;
 use plist::Value;
 use std::{
     fs::File,
@@ -32,12 +33,7 @@ impl Diagnostics {
     pub(super) fn new(directory: Option<PathBuf>) -> Self {
         let directory = directory.and_then(|path| match std::fs::create_dir(&path) {
             Ok(()) => {
-                crate::log!(
-                    Info,
-                    "diagnostics",
-                    "Evidence directory: {}",
-                    path.display()
-                );
+                crate::log!(Info, "diagnostics", "Evidence directory: {}", path.display());
                 Some(path)
             }
             Err(error) => {
@@ -61,6 +57,19 @@ impl Diagnostics {
         }
     }
 
+    pub(super) fn capture_boot(
+        &mut self,
+        device: &DeviceInfo,
+        identity: &Identity,
+        stages: &[Vec<IBootStep>],
+    ) -> Result<()> {
+        self.host();
+        self.capture("device", &serde_json::to_string(device)?.into(), Level::Debug);
+        self.capture("identity-info", wire::get(&identity.value, &["Info"])?, Level::Debug);
+        self.capture("boot-plan", &serde_json::to_string(stages)?.into(), Level::Debug);
+        Ok(())
+    }
+
     pub(super) fn capture(&mut self, name: &str, value: &Value, level: Level) {
         self.sequence += 1;
         if let Some(directory) = &self.directory {
@@ -78,18 +87,13 @@ impl Diagnostics {
                 .collect();
             let path = directory.join(format!("{:04}-{name}.plist", self.sequence));
             let result = (|| -> Result<()> {
-                let mut file = File::options().write(true).create_new(true).open(&path)?;
+                let mut file = crate::storage::create_output(&path)?;
                 plist::to_writer_xml(&mut file, value)?;
                 file.flush()?;
                 Ok(())
             })();
             if let Err(error) = result {
-                crate::log!(
-                    Warning,
-                    "diagnostics",
-                    "Saving {}: {error:#}",
-                    path.display()
-                );
+                crate::log!(Warning, "diagnostics", "Saving {}: {error:#}", path.display());
             } else {
                 crate::log!(Debug, "diagnostics", "Saved {}", path.display());
             }
@@ -98,6 +102,12 @@ impl Diagnostics {
     }
 
     pub(super) fn host(&mut self) {
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let transport = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            "system usbmuxd"
+        } else {
+            "direct USB mux"
+        };
         let mut fields = plist::Dictionary::from_iter([
             ("Version", Value::from(crate::VERSION)),
             ("HostOS", std::env::consts::OS.into()),
@@ -105,24 +115,9 @@ impl Diagnostics {
             ("Compiler", env!("ZALIVKA_COMPILER").into()),
             ("BuildTarget", env!("ZALIVKA_TARGET").into()),
             ("BuildProfile", env!("ZALIVKA_PROFILE").into()),
-            (
-                "UnixTimeSeconds",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-                    .into(),
-            ),
+            ("UnixTimeSeconds", time.as_secs().into()),
         ]);
-        fields.insert(
-            "RestoreTransport".into(),
-            if cfg!(any(target_os = "linux", target_os = "macos")) {
-                "system usbmuxd"
-            } else {
-                "direct USB mux"
-            }
-            .into(),
-        );
+        fields.insert("RestoreTransport".into(), transport.into());
         #[cfg(target_os = "macos")]
         if let Ok(bytes) = std::fs::read("/System/Library/CoreServices/SystemVersion.plist")
             && let Ok(version) = wire::decode_plist(&bytes)
@@ -151,11 +146,9 @@ impl Diagnostics {
         main: &mut MuxStream,
         transcript: &mut Option<File>,
     ) -> Result<()> {
-        let previous = main.read_timeout();
-        main.set_read_timeout(Duration::from_secs(3));
-        let result = self.query_values(main, transcript);
-        main.set_read_timeout(previous);
-        result
+        main.with_read_timeout(Duration::from_secs(3), |stream| {
+            self.query_values(stream, transcript)
+        })
     }
 
     fn query_values(
@@ -171,9 +164,7 @@ impl Diagnostics {
             if let Some(value) = response.as_dictionary().and_then(|d| d.get(key)) {
                 self.capture(key, value, Level::Debug);
                 if key == "SavedDebugInfo"
-                    && value
-                        .as_dictionary()
-                        .is_some_and(|d| !d.contains_key("PanicLog"))
+                    && value.as_dictionary().is_some_and(|d| !d.contains_key("PanicLog"))
                 {
                     crate::log!(
                         Debug,
@@ -193,20 +184,19 @@ impl Diagnostics {
         Ok(())
     }
 
-    pub(super) fn observe(&mut self, message: &Value) {
+    pub(super) fn observe<'a>(&mut self, message: &'a Value) -> Result<&'a str> {
         self.messages += 1;
         self.last_message = Instant::now();
-        match wire::string(message, &["MsgType"]).unwrap_or("") {
+        let kind = wire::string(message, &["MsgType"])?;
+        match kind {
             "CheckpointMsg" => {
+                let field =
+                    |key| wire::get(message, &[key]).map(|v| format!("{v:?}")).unwrap_or_default();
                 self.checkpoint = Some(format!(
                     "{}; complete={}; result={}",
                     wire::string(message, &["CHECKPOINT_NAME"]).unwrap_or("unknown"),
-                    wire::get(message, &["CHECKPOINT_COMPLETE"])
-                        .map(|v| format!("{v:?}"))
-                        .unwrap_or_default(),
-                    wire::get(message, &["CHECKPOINT_RESULT"])
-                        .map(|v| format!("{v:?}"))
-                        .unwrap_or_default()
+                    field("CHECKPOINT_COMPLETE"),
+                    field("CHECKPOINT_RESULT")
                 ));
             }
             "ProgressMsg" => {
@@ -223,44 +213,24 @@ impl Diagnostics {
                     wire::get(message, &["DataPort"]).ok()
                 ))
             }
-            "PreviousRestoreLogMsg" | "CrashLog" | "RestoredCrash" | "StatusMsg" => {
-                let kind = wire::string(message, &["MsgType"]).unwrap();
-                let level = if matches!(kind, "RestoredCrash" | "CrashLog") {
-                    Level::Warning
-                } else {
-                    Level::Debug
-                };
-                self.capture(kind, message, level);
-            }
+            "PreviousRestoreLogMsg" | "StatusMsg" => self.capture(kind, message, Level::Debug),
+            "CrashLog" | "RestoredCrash" => self.capture(kind, message, Level::Warning),
             _ => {}
         }
+        Ok(kind)
     }
 
     pub(super) fn failure(&mut self, error: &anyhow::Error, removed: Option<bool>) {
         let value = wire::dict([
             ("Error", format!("{error:#}").into()),
             ("MessagesReceived", self.messages.into()),
-            (
-                "SecondsSinceLastMessage",
-                self.last_message.elapsed().as_secs_f64().into(),
-            ),
-            (
-                "LastCheckpoint",
-                self.checkpoint.as_deref().unwrap_or("none").into(),
-            ),
-            (
-                "LastOperation",
-                self.operation.as_deref().unwrap_or("none").into(),
-            ),
-            (
-                "LastDataRequest",
-                self.request.as_deref().unwrap_or("none").into(),
-            ),
+            ("SecondsSinceLastMessage", self.last_message.elapsed().as_secs_f64().into()),
+            ("LastCheckpoint", self.checkpoint.as_deref().unwrap_or("none").into()),
+            ("LastOperation", self.operation.as_deref().unwrap_or("none").into()),
+            ("LastDataRequest", self.request.as_deref().unwrap_or("none").into()),
             (
                 "DeviceRemovalConfirmed",
-                removed
-                    .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
-                    .into(),
+                removed.map_or_else(|| "unknown".to_owned(), |v| v.to_string()).into(),
             ),
         ]);
         self.capture("failure-context", &value, Level::Warning);
@@ -275,10 +245,7 @@ impl Diagnostics {
 
 /// Enumerate cached descriptors only: never open, claim, reset or probe devices.
 pub(super) fn usb_snapshot() -> Result<Value> {
-    let mut devices: Vec<_> = nusb::list_devices()
-        .wait()?
-        .filter(|d| d.vendor_id() == 0x05ac)
-        .collect();
+    let mut devices: Vec<_> = crate::platform::usb::apple_devices()?.collect();
     devices.sort_by(|a, b| {
         (a.bus_id(), a.port_chain(), a.device_address()).cmp(&(
             b.bus_id(),
@@ -294,12 +261,7 @@ pub(super) fn usb_snapshot() -> Result<Value> {
                 ("Bus", d.bus_id().into()),
                 (
                     "PortChain",
-                    Value::Array(
-                        d.port_chain()
-                            .iter()
-                            .map(|p| u64::from(*p).into())
-                            .collect(),
-                    ),
+                    Value::Array(d.port_chain().iter().copied().map(Value::from).collect()),
                 ),
                 ("Address", u64::from(d.device_address()).into()),
                 ("Product", d.product_string().unwrap_or("").into()),
@@ -340,116 +302,34 @@ pub(super) fn usb_snapshot() -> Result<Value> {
     Ok(fields.into())
 }
 
-/// Preserve complete text lines and nested fields, while bounding rendering work.
-/// The original plist is saved separately, including any binary panic payload.
-pub(super) fn describe(name: &str, value: &Value, level: Level, mut output: impl FnMut(Record)) {
-    struct Render<'a, F> {
-        bytes: usize,
-        lines: usize,
-        omitted: bool,
-        level: Level,
-        output: &'a mut F,
-    }
-    impl<F: FnMut(Record)> Render<'_, F> {
-        fn line(&mut self, path: &str, text: &str) {
-            for line in text.split('\n') {
-                let mut rest = line.trim_end_matches('\r');
-                loop {
-                    let end = rest.char_indices().nth(2048).map_or(rest.len(), |(i, _)| i);
-                    let chunk = &rest[..end];
-                    if self.lines >= MAX_LINES
-                        || self.bytes.saturating_add(path.len() + chunk.len()) > TEXT_BUDGET
-                    {
-                        self.omitted = true;
-                        return;
-                    }
-                    (self.output)(Record::new(
-                        self.level,
-                        "diagnostics",
-                        format!("{path}: {chunk}"),
-                    ));
-                    self.lines += 1;
-                    self.bytes += path.len() + chunk.len();
-                    rest = &rest[end..];
-                    if rest.is_empty() {
-                        break;
-                    }
+pub(super) fn debug(name: &str, value: &Value) {
+    describe(name, value, Level::Debug, crate::logging::publish);
+}
+
+/// Preserve complete text lines and nested fields. Stop walking as soon as
+/// either budget is exhausted. The saved plist retains the original payload.
+fn describe(name: &str, value: &Value, level: Level, mut output: impl FnMut(Record)) {
+    let mut bytes = TEXT_BUDGET;
+    let mut lines = MAX_LINES;
+    let mut emit = |path: &str, text: &str| {
+        for line in text.split('\n') {
+            let mut rest = line.trim_end_matches('\r');
+            loop {
+                let end = rest.char_indices().nth(2048).map_or(rest.len(), |(i, _)| i);
+                let (chunk, tail) = rest.split_at(end);
+                lines = lines.checked_sub(1)?;
+                bytes = bytes.checked_sub(path.len() + chunk.len())?;
+                output(Record::new(level, "diagnostics", format!("{path}: {chunk}")));
+                if tail.is_empty() {
+                    break;
                 }
+                rest = tail;
             }
         }
-        fn value(&mut self, path: &str, value: &Value, depth: usize) {
-            if self.omitted {
-                return;
-            }
-            if depth > 16 {
-                self.line(path, "<nesting limit; see saved plist>");
-                return;
-            }
-            match value {
-                Value::Dictionary(d) => {
-                    self.line(path, &format!("dictionary[{}]", d.len()));
-                    for (key, v) in d {
-                        self.value(&format!("{path}.{key}"), v, depth + 1);
-                        if self.omitted {
-                            break;
-                        }
-                    }
-                }
-                Value::Array(a) => {
-                    self.line(path, &format!("array[{}]", a.len()));
-                    for (i, v) in a.iter().enumerate() {
-                        self.value(&format!("{path}[{i}]"), v, depth + 1);
-                        if self.omitted {
-                            break;
-                        }
-                    }
-                }
-                Value::String(s) => self.line(path, s),
-                Value::Data(b) => {
-                    self.line(path, &format!("data[{} B]", b.len()));
-                    if (b.starts_with(b"bplist00") || b.starts_with(b"<?xml"))
-                        && b.len() <= TEXT_BUDGET
-                        && let Ok(v) = wire::decode_plist(b)
-                    {
-                        self.value(path, &v, depth + 1);
-                        return;
-                    }
-                    if b.starts_with(&[0x1f, 0x8b]) {
-                        let mut decoded = Vec::new();
-                        let result = flate2::read::GzDecoder::new(&b[..])
-                            .take((TEXT_BUDGET + 1) as u64)
-                            .read_to_end(&mut decoded);
-                        if result.is_ok() && decoded.len() <= TEXT_BUDGET {
-                            self.value(path, &Value::Data(decoded), depth + 1);
-                            return;
-                        }
-                        self.line(
-                            path,
-                            "<gzip decode failed or exceeded limit; see saved plist>",
-                        );
-                    } else if let Ok(text) = std::str::from_utf8(b) {
-                        self.line(path, text.trim_end_matches('\0'));
-                    } else {
-                        self.line(
-                            path,
-                            "<binary data; use diagnostic plist/transcript for original bytes>",
-                        );
-                    }
-                }
-                _ => self.line(path, &format!("{value:?}")),
-            }
-        }
-    }
-    let mut render = Render {
-        bytes: 0,
-        lines: 0,
-        omitted: false,
-        level,
-        output: &mut output,
+        Some(())
     };
-    render.value(name, value, 0);
-    if render.omitted {
-        (render.output)(Record::new(
+    if render(name, value, 0, &mut emit).is_none() {
+        output(Record::new(
             Level::Warning,
             "diagnostics",
             format!(
@@ -457,6 +337,57 @@ pub(super) fn describe(name: &str, value: &Value, level: Level, mut output: impl
             ),
         ));
     }
+}
+
+fn render(
+    path: &str,
+    value: &Value,
+    depth: usize,
+    line: &mut impl FnMut(&str, &str) -> Option<()>,
+) -> Option<()> {
+    if depth > 16 {
+        return line(path, "<nesting limit; see saved plist>");
+    }
+    match value {
+        Value::Dictionary(fields) => {
+            line(path, &format!("dictionary[{}]", fields.len()))?;
+            for (key, v) in fields {
+                render(&format!("{path}.{key}"), v, depth + 1, line)?;
+            }
+        }
+        Value::Array(values) => {
+            line(path, &format!("array[{}]", values.len()))?;
+            for (i, v) in values.iter().enumerate() {
+                render(&format!("{path}[{i}]"), v, depth + 1, line)?;
+            }
+        }
+        Value::String(s) => line(path, s)?,
+        Value::Data(bytes) => {
+            line(path, &format!("data[{} B]", bytes.len()))?;
+            if (bytes.starts_with(b"bplist00") || bytes.starts_with(b"<?xml"))
+                && bytes.len() <= TEXT_BUDGET
+                && let Ok(v) = wire::decode_plist(bytes)
+            {
+                return render(path, &v, depth + 1, line);
+            }
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                let decoded = crate::storage::read_limited(
+                    flate2::read::GzDecoder::new(bytes.as_slice()),
+                    TEXT_BUDGET as u64,
+                    "gzip diagnostics exceed the text limit",
+                );
+                return match decoded {
+                    Ok(data) => render(path, &Value::Data(data), depth + 1, line),
+                    Err(_) => line(path, "<gzip decode failed or exceeded limit; see saved plist>"),
+                };
+            }
+            let text = std::str::from_utf8(bytes)
+                .unwrap_or("<binary data; use diagnostic plist/transcript for original bytes>");
+            line(path, text.trim_end_matches('\0'))?;
+        }
+        _ => line(path, &format!("{value:?}"))?,
+    }
+    Some(())
 }
 
 /// Read available logs from an already running restore service, without firmware.
@@ -475,11 +406,9 @@ pub fn collect_logs(ecid: u64, output: &Path) -> Result<()> {
     let (_session, mut main, _) =
         connection::wait_restored_ecid(ecid, None, Duration::from_secs(10))
             .inspect_err(|error| diagnostics.failure(error, None))?;
-    let result = diagnostics.query(&mut main, &mut None);
-    if let Err(error) = &result {
-        diagnostics.failure(error, None);
-    }
-    result
+    diagnostics
+        .query(&mut main, &mut None)
+        .inspect_err(|error| diagnostics.failure(error, None))
 }
 
 #[cfg(test)]

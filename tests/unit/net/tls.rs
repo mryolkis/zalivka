@@ -16,15 +16,9 @@ fn native_verifier_rejects_unknown_roots_and_validates_names_with_extra_roots() 
             .is_err()
     );
     let trusted = verifier(Some(crate::test_net::localhost_root())).unwrap();
-    trusted
-        .verify_server_cert(&certificate, &[], &host, &[], now)
-        .unwrap();
+    trusted.verify_server_cert(&certificate, &[], &host, &[], now).unwrap();
     let other = ServerName::try_from("untrusted.example").unwrap();
-    assert!(
-        trusted
-            .verify_server_cert(&certificate, &[], &other, &[], now)
-            .is_err()
-    );
+    assert!(trusted.verify_server_cert(&certificate, &[], &other, &[], now).is_err());
 }
 
 #[test]
@@ -63,12 +57,8 @@ fn native_tls_transport_exchanges_http_data_and_reuses_a_verified_connection() {
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
             let connection = rustls::ServerConnection::new(server_config).unwrap();
             let mut stream = StreamOwned::new(connection, socket);
             for number in 1..=2 {
@@ -85,18 +75,14 @@ fn native_tls_transport_exchanges_http_data_and_reuses_a_verified_connection() {
         let agent = ureq::Agent::with_parts(
             ureq::Agent::config_builder()
                 .proxy(None)
-                .tls_config(crate::net::tls_config(
-                    ureq::tls::RootCerts::PlatformVerifier,
-                ))
+                .tls_config(crate::net::tls_config(ureq::tls::RootCerts::PlatformVerifier))
                 .build(),
             Client(client_config),
             ureq::unversioned::resolver::DefaultResolver::default(),
         );
         for number in 1..=2 {
-            let mut response = agent
-                .get(format!("https://localhost:{port}/{number}"))
-                .call()
-                .unwrap();
+            let mut response =
+                agent.get(format!("https://localhost:{port}/{number}")).call().unwrap();
             assert_eq!(response.body_mut().read_to_string().unwrap(), "OK");
         }
         server.join().unwrap();
@@ -134,9 +120,7 @@ fn tss_tls_validates_apple_chain_hostname_signature_and_expiration() {
     )
     .build()
     .unwrap();
-    chain
-        .verify_server_cert(&leaf, &intermediates, &host, &[], now)
-        .unwrap();
+    chain.verify_server_cert(&leaf, &intermediates, &host, &[], now).unwrap();
     let wrong_host = ServerName::try_from("updates.cdn-apple.com").unwrap();
     assert!(
         chain
@@ -144,11 +128,7 @@ fn tss_tls_validates_apple_chain_hostname_signature_and_expiration() {
             .is_err()
     );
     // webpki builds the chain from the supplied intermediates only.
-    assert!(
-        chain
-            .verify_server_cert(&leaf, &[], &host, &[], now)
-            .is_err()
-    );
+    assert!(chain.verify_server_cert(&leaf, &[], &host, &[], now).is_err());
     let mut tampered = leaf.to_vec();
     *tampered.last_mut().unwrap() ^= 1;
     assert!(
@@ -185,14 +165,10 @@ fn tss_does_not_inherit_a_trusted_https_proxys_certificate() {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let socket = crate::test_net::accept(&listener);
-        let mut proxy = StreamOwned::new(
-            rustls::ServerConnection::new(server_config.clone()).unwrap(),
-            socket,
-        );
+        let mut proxy =
+            StreamOwned::new(rustls::ServerConnection::new(server_config.clone()).unwrap(), socket);
         assert!(crate::test_net::read_header(&mut proxy).starts_with("CONNECT localhost:443 "));
-        proxy
-            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .unwrap();
+        proxy.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
         proxy.flush().unwrap();
         // The proxy is trusted, but its certificate cannot authenticate the origin.
         let mut destination =
@@ -201,12 +177,9 @@ fn tss_does_not_inherit_a_trusted_https_proxys_certificate() {
     });
     let proxy_config = ureq::Agent::config_builder()
         .proxy(None)
-        .tls_config(crate::net::tls_config(
-            ureq::tls::RootCerts::new_with_certs(&[ureq::tls::Certificate::from_der(
-                certificate.as_ref(),
-            )
-            .to_owned()]),
-        ))
+        .tls_config(crate::net::tls_config(ureq::tls::RootCerts::new_with_certs(&[
+            ureq::tls::Certificate::from_der(certificate.as_ref()).to_owned(),
+        ])))
         .build();
     let client = crate::net::configured_agent(
         crate::net::tss_agent().config().clone(),

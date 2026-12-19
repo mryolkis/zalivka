@@ -63,11 +63,7 @@ fn im4p_prefix_uses_canonical_headers_and_stays_inside_the_declared_sequence() {
         vec![0x30, 0x80],
         vec![0x30, 0x81, fields.len() as u8],
         vec![0x30, 0x82, 0, 128],
-        [
-            vec![0x30, 0x80 | size_of::<usize>() as u8],
-            vec![255; size_of::<usize>()],
-        ]
-        .concat(),
+        [vec![0x30, 0x80 | size_of::<usize>() as u8], vec![255; size_of::<usize>()]].concat(),
     ] {
         let malformed = [header, fields.to_vec()].concat();
         assert_eq!(img4::type_offset(&malformed), None, "{malformed:?}");
@@ -119,14 +115,7 @@ fn img4_metadata_matches_the_existing_envelope_at_der_length_boundaries() {
                 "SEP".into(),
                 wire::dict([("Info", wire::dict([("Img4PayloadType", "sepi".into())]))]),
             );
-            let info = id
-                .value
-                .as_dictionary_mut()
-                .unwrap()
-                .get_mut("Info")
-                .unwrap()
-                .as_dictionary_mut()
-                .unwrap();
+            let info = info_mut(&mut id.value);
             info.insert("RequiresNonceSlot".into(), metadata.into());
             info.insert("SepNonceSlotID".into(), 128u64.into());
             let mut tss = wire::dict([("ApImg4Ticket", Value::Data(ticket()))]);
@@ -152,11 +141,7 @@ fn img4_metadata_matches_the_existing_envelope_at_der_length_boundaries() {
                 expected.extend(info);
             }
             let actual = img4::personalize_with_metadata("SEP", &payload, &tss, &id.value).unwrap();
-            assert_eq!(
-                actual,
-                img4::element(0x30, &expected),
-                "size {size}, IM4R {metadata}"
-            );
+            assert_eq!(actual, img4::element(0x30, &expected), "size {size}, IM4R {metadata}");
         }
     }
 }
@@ -223,30 +208,13 @@ fn local_policy_and_im4r_nonce_slot_tbm_are_encoded() {
         "SEP".into(),
         wire::dict([("Info", wire::dict([("Img4PayloadType", "sepi".into())]))]),
     );
-    id.value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("SepNonceSlotID".into(), 2u64.into());
-    id.value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("RequiresNonceSlot".into(), true.into());
+    info_mut(&mut id.value).insert("SepNonceSlotID".into(), 2u64.into());
+    info_mut(&mut id.value).insert("RequiresNonceSlot".into(), true.into());
     let tss = wire::dict([
         ("ApImg4Ticket", Value::Data(ticket())),
         (
             "SEP-TBM",
-            wire::dict([
-                ("ucon", Value::Data(vec![1, 2])),
-                ("ucer", Value::Data(vec![3, 4])),
-            ]),
+            wire::dict([("ucon", Value::Data(vec![1, 2])), ("ucer", Value::Data(vec![3, 4]))]),
         ),
     ]);
     let info = img4::restore_info(&tss, "SEP", &id.value, Some(*b"sepi"))

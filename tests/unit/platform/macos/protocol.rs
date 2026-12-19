@@ -36,12 +36,7 @@ fn command(name: &[u8; 4], args: &[u8]) -> Step {
 }
 fn vdm() -> Step {
     // Independent little-endian encoding of Apple's DFU VDM, matching the reference.
-    command(
-        b"VDMs",
-        &[
-            0x33, 0x12, 0x80, 0xac, 0x05, 0x06, 0x01, 0, 0, 0, 0, 0x01, 0x80,
-        ],
-    )
+    command(b"VDMs", &[0x33, 0x12, 0x80, 0xac, 0x05, 0x06, 0x01, 0, 0, 0, 0, 0x01, 0x80])
 }
 fn script(steps: Vec<Step>, expected: Option<&str>) {
     let mut script = Script(steps.into());
@@ -129,9 +124,7 @@ fn failed_or_uncertain_dfu_commands_are_never_replayed_and_still_leave_debug_mod
     steps.extend([
         Step::Command(
             *b"VDMs",
-            vec![
-                0x33, 0x12, 0x80, 0xac, 0x05, 0x06, 0x01, 0, 0, 0, 0, 0x01, 0x80,
-            ],
+            vec![0x33, 0x12, 0x80, 0xac, 0x05, 0x06, 0x01, 0, 0, 0, 0, 0x01, 0x80],
             Err("uncertain write"),
         ),
         command(b"DBMa", &[0]),
@@ -191,10 +184,7 @@ fn controller_stays_in_debug_mode_until_dfu_detection_and_cleans_up_on_timeout()
         }
         fn command(&mut self, name: [u8; 4], args: &[u8]) -> Result<u8> {
             if name == *b"DBMa" && args == [0] {
-                assert!(
-                    self.waited.get(),
-                    "controller mode restored before DFU detection"
-                );
+                assert!(self.waited.get(), "controller mode restored before DFU detection");
             }
             self.script.command(name, args)
         }
@@ -202,11 +192,7 @@ fn controller_stays_in_debug_mode_until_dfu_detection_and_cleans_up_on_timeout()
     for detected in [true, false] {
         let waited = Cell::new(false);
         let mut steps = setup();
-        steps.extend([
-            vdm(),
-            read(0x4d, &[8, 0x52, 0x80, 0xac, 5]),
-            command(b"DBMa", &[0]),
-        ]);
+        steps.extend([vdm(), read(0x4d, &[8, 0x52, 0x80, 0xac, 5]), command(b"DBMa", &[0])]);
         let mut controller = Waiting {
             script: Script(steps.into()),
             waited: &waited,

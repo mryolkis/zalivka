@@ -48,10 +48,7 @@ impl Portal {
     fn write32(&mut self, index: u16, value: u32) -> Result<()> {
         let reply = self.exchange(index, &[value], &[], 1, 20)?;
         check_reply(&reply)?;
-        ensure!(
-            u32_at(&reply, 12)? == 4,
-            "KIS register write was not acknowledged"
-        );
+        ensure!(u32_at(&reply, 12)? == 4, "KIS register write was not acknowledged");
         Ok(())
     }
 }
@@ -77,10 +74,8 @@ impl Kis {
             }
         };
         let _ = info;
-        let mut portals = Box::new([
-            Portal::open(&interface, 1, 1)?,
-            Portal::open(&interface, 0x10, 3)?,
-        ]);
+        let mut portals =
+            Box::new([Portal::open(&interface, 1, 1)?, Portal::open(&interface, 0x10, 3)?]);
         for (index, value) in [(0x0a, 0x21u32), (0x14, 1)] {
             portals[0].write32(index, value)?;
         }
@@ -98,10 +93,7 @@ impl Kis {
     }
 
     pub(crate) fn upload(&mut self, data: &[u8], finish: bool) -> Result<()> {
-        ensure!(
-            !data.is_empty() && u32::try_from(data.len()).is_ok(),
-            "invalid KIS image size"
-        );
+        ensure!(!data.is_empty() && u32::try_from(data.len()).is_ok(), "invalid KIS image size");
         let mut progress =
             crate::progress::Progress::new("USB KIS transfer", Some(data.len() as u64), 0);
         for (i, chunk) in data.chunks(0x4000).enumerate() {
@@ -161,20 +153,13 @@ fn packet(portal: u8, index: u16, args: &[u32], data: &[u8], words: u16) -> Resu
 
 fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
-        bytes
-            .get(offset..offset + 4)
-            .context("truncated KIS field")?
-            .try_into()?,
+        bytes.get(offset..offset + 4).context("truncated KIS field")?.try_into()?,
     ))
 }
 
 fn check_reply(reply: &[u8]) -> Result<()> {
     ensure!(reply.len() == 20, "invalid KIS acknowledgement length");
-    ensure!(
-        u32_at(reply, 16)? == 0,
-        "KIS request rejected with status {:#x}",
-        u32_at(reply, 16)?
-    );
+    ensure!(u32_at(reply, 16)? == 0, "KIS request rejected with status {:#x}", u32_at(reply, 16)?);
     Ok(())
 }
 
@@ -188,10 +173,7 @@ fn device_info(reply: &[u8]) -> Result<DeviceInfo> {
     );
     let pid = u16::from_le_bytes([body[74], body[75]]);
     let mode = Mode::from_pid(pid).context("KIS reported an unknown device mode")?;
-    ensure!(
-        mode == Mode::Dfu,
-        "KIS firmware upload requires ROM DFU mode"
-    );
+    ensure!(mode == Mode::Dfu, "KIS firmware upload requires ROM DFU mode");
     let serial = string(body, usize::from(body[80]))?;
     let nonces = string(body, u32_at(body, 24)? as usize)?;
     let mut info = DeviceInfo::parse(&serial, mode)?;
@@ -200,30 +182,16 @@ fn device_info(reply: &[u8]) -> Result<DeviceInfo> {
 }
 
 fn string(body: &[u8], word_offset: usize) -> Result<String> {
-    let offset = word_offset
-        .checked_mul(4)
-        .context("KIS string offset overflow")?;
-    let prefix = body
-        .get(offset..offset + 2)
-        .context("KIS string outside device info")?;
+    let offset = word_offset.checked_mul(4).context("KIS string offset overflow")?;
+    let prefix = body.get(offset..offset + 2).context("KIS string outside device info")?;
     // KIS lengths count the UTF-16 bytes following the two-byte header.
     let length = usize::from(prefix[0]);
     ensure!(
         prefix[1] == 3 && length > 0 && length.is_multiple_of(2),
         "invalid KIS string descriptor"
     );
-    let bytes = body
-        .get(offset + 2..offset + 2 + length)
-        .context("truncated KIS string")?;
-    String::from_utf16(
-        &bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| u16::from_le_bytes(*b))
-            .collect::<Vec<_>>(),
-    )
-    .context("invalid KIS UTF-16")
+    let bytes = body.get(offset + 2..offset + 2 + length).context("truncated KIS string")?;
+    String::from_utf16(&crate::platform::utf16_le(bytes)).context("invalid KIS UTF-16")
 }
 
 #[cfg(test)]

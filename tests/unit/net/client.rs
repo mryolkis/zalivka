@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_net::accept;
+use crate::test_support::data_field;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
@@ -35,18 +36,10 @@ fn cloned_asset_clients_reuse_connections_and_consume_each_response() {
     let client = AssetClient::default();
     for (client, path) in [(client.clone(), "first"), (client, "second")] {
         // Only the fixture bypasses Apple URL validation and host proxy settings.
-        let request = Request::get(format!("http://{address}/{path}"))
-            .body(Vec::new())
-            .unwrap();
+        let request = Request::get(format!("http://{address}/{path}")).body(Vec::new()).unwrap();
         let response = crate::net::send_http_via(&client.agent, &request, None).unwrap();
         let reply = asset_reply(response, false).unwrap();
-        assert_eq!(
-            wire::get(&reply, &["ResponseBody"])
-                .unwrap()
-                .as_data()
-                .unwrap(),
-            path.as_bytes()
-        );
+        assert_eq!(data_field(&reply, &["ResponseBody"]), path.as_bytes());
     }
     server.join().unwrap();
 }

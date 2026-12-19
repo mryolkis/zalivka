@@ -10,8 +10,17 @@ use sha2::{Digest, Sha256};
 mod verify;
 pub use verify::{Options, Verification, verify};
 
+const MAX_KEY_SIZE: usize = 64 * 1024;
 const MAX_AUTH: usize = 1024 * 1024;
-pub const MAX_PREFIX: usize = 12 + MAX_AUTH + 144;
+// Profile 1 places a 32-byte salt and a 112-byte root after the metadata.
+const PREFIX_TAIL: usize = 32 + 112;
+pub const MAX_PREFIX: usize = 12 + MAX_AUTH + PREFIX_TAIL;
+
+fn metadata_end(header: &[u8]) -> Result<usize> {
+    let length = u32::from_le_bytes(header[8..12].try_into()?) as usize;
+    ensure!(length <= MAX_AUTH, "AEA authentication metadata exceeds 1 MiB");
+    Ok(12 + length)
+}
 
 pub enum Prefix {
     Incomplete,
@@ -39,13 +48,8 @@ impl PublicFcs {
         if &bytes[..4] != b"AEA1" || u32::from_le_bytes(bytes[4..8].try_into()?) != 1 {
             return Ok(Prefix::Unsupported);
         }
-        let length = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
-        ensure!(
-            length <= MAX_AUTH,
-            "AEA authentication metadata exceeds 1 MiB"
-        );
-        let end = 12 + length;
-        if bytes.len() < end + 144 {
+        let end = metadata_end(bytes)?;
+        if bytes.len() < end + PREFIX_TAIL {
             return Ok(Prefix::Incomplete);
         }
         let mut fields = std::collections::HashMap::new();
@@ -53,10 +57,7 @@ impl PublicFcs {
         while !remaining.is_empty() {
             let size = remaining.get(..4).context("truncated AEA metadata field")?;
             let size = u32::from_le_bytes(size.try_into()?) as usize;
-            ensure!(
-                size >= 5 && size <= remaining.len(),
-                "invalid AEA metadata field size"
-            );
+            ensure!(size >= 5 && size <= remaining.len(), "invalid AEA metadata field size");
             let field = &remaining[4..size];
             let separator = field
                 .iter()
@@ -70,15 +71,12 @@ impl PublicFcs {
             );
             remaining = &remaining[size..];
         }
-        let (Some(url), Some(response)) = (
-            fields.get("com.apple.wkms.fcs-key-url"),
-            fields.get("com.apple.wkms.fcs-response"),
-        ) else {
+        let (Some(url), Some(response)) =
+            (fields.get("com.apple.wkms.fcs-key-url"), fields.get("com.apple.wkms.fcs-response"))
+        else {
             return Ok(Prefix::Unsupported);
         };
-        let url = std::str::from_utf8(url)
-            .context("invalid FCS URL")?
-            .to_owned();
+        let url = std::str::from_utf8(url).context("invalid FCS URL")?.to_owned();
         let uri = crate::net::apple_url(&url)?;
         ensure!(
             uri.host() == Some("wkms-public.apple.com") && uri.query().is_none(),
@@ -89,10 +87,7 @@ impl PublicFcs {
             .strip_prefix("/fcs-keys/")
             .context("invalid public FCS path")?
             .to_owned();
-        ensure!(
-            URL_SAFE.decode(&fingerprint)?.len() == 32,
-            "invalid FCS key fingerprint"
-        );
+        ensure!(URL_SAFE.decode(&fingerprint)?.len() == 32, "invalid FCS key fingerprint");
         #[derive(serde::Deserialize)]
         struct Response {
             #[serde(rename = "enc-request")]
@@ -102,12 +97,8 @@ impl PublicFcs {
         }
         let response: Response =
             serde_json::from_slice(response).context("invalid FCS response metadata")?;
-        let sender = STANDARD
-            .decode(response.enc)
-            .context("invalid FCS encapsulated key")?;
-        let wrapped = STANDARD
-            .decode(response.wrapped)
-            .context("invalid FCS wrapped key")?;
+        let sender = STANDARD.decode(response.enc).context("invalid FCS encapsulated key")?;
+        let wrapped = STANDARD.decode(response.wrapped).context("invalid FCS wrapped key")?;
         ensure!(
             sender.len() == 65 && sender[0] == 4 && wrapped.len() == 48,
             "unsupported FCS key lengths"
@@ -119,21 +110,21 @@ impl PublicFcs {
             wrapped,
             auth: bytes[12..end].to_vec(),
             salt: bytes[end..end + 32].try_into()?,
-            root: bytes[end + 32..end + 144].try_into()?,
+            root: bytes[end + 32..end + PREFIX_TAIL].try_into()?,
         })))
     }
 
     pub fn fetch_key(&self) -> Result<[u8; 32]> {
         let pem = crate::storage::read_limited(
             crate::net::get(&self.url)?.body_mut().as_reader(),
-            65536,
+            MAX_KEY_SIZE as u64,
             "public FCS key response exceeds 64 KiB",
         )?;
         self.unwrap_key(&pem)
     }
 
     pub fn unwrap_key(&self, pem: &[u8]) -> Result<[u8; 32]> {
-        ensure!(pem.len() <= 65536, "public FCS key response exceeds 64 KiB");
+        ensure!(pem.len() <= MAX_KEY_SIZE, "public FCS key response exceeds 64 KiB");
         let pem = std::str::from_utf8(pem).context("FCS key is not UTF-8 PEM")?;
         let secret = SecretKey::from_pkcs8_pem(pem).context("FCS key is not PKCS#8 P-256")?;
         let recipient = secret.public_key().to_sec1_point(false);

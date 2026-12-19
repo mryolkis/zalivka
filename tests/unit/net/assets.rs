@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{boolean, data_field, number_field};
 
 #[test]
 fn get_and_post_forward_headers_binary_body_and_http_error_responses() {
@@ -40,10 +41,7 @@ fn get_and_post_forward_headers_binary_body_and_http_error_responses() {
         let mut args = wire::dict([
             ("RequestMethod", method.into()),
             ("RequestURL", "https://gs.apple.com/asset".into()),
-            (
-                "RequestAdditionalHeaders",
-                wire::dict([("Range", "bytes=0-3".into())]),
-            ),
+            ("RequestAdditionalHeaders", wire::dict([("Range", "bytes=0-3".into())])),
             ("RequestBody", Value::Data(vec![0, 1, 2, 255])),
         ]);
         if serialized != 0 {
@@ -72,22 +70,10 @@ fn get_and_post_forward_headers_binary_body_and_http_error_responses() {
         *request.uri_mut() = format!("http://{address}/asset").parse().unwrap();
         let reply = asset_reply(send_http(&agent(), &request).unwrap(), false).unwrap();
         server.join().unwrap();
-        assert_eq!(
-            wire::number(wire::get(&reply, &["ResponseStatus"]).unwrap()).unwrap(),
-            status
-        );
-        assert_eq!(
-            wire::get(&reply, &["ResponseBody"])
-                .unwrap()
-                .as_data()
-                .unwrap(),
-            b"denied"
-        );
-        assert!(crate::test_support::boolean(&reply, &["ResponseBodyDone"]));
-        assert_eq!(
-            wire::string(&reply, &["ResponseHeaders", "x-fixture"]).unwrap(),
-            "yes"
-        );
+        assert_eq!(number_field(&reply, &["ResponseStatus"]), status);
+        assert_eq!(data_field(&reply, &["ResponseBody"]), b"denied");
+        assert!(boolean(&reply, &["ResponseBodyDone"]));
+        assert_eq!(wire::string(&reply, &["ResponseHeaders", "x-fixture"]).unwrap(), "yes");
     }
 }
 
@@ -106,9 +92,7 @@ fn wkms_authorization_is_host_scoped_and_preserves_explicit_device_credentials()
         ("gs.apple.com", true, None),
         ("wkms.sd.apple.com", false, None),
     ] {
-        let mut request = Request::post(format!("https://{host}/key"))
-            .body(vec![1])
-            .unwrap();
+        let mut request = Request::post(format!("https://{host}/key")).body(vec![1]).unwrap();
         client.clone().authorize(&mut request, wrapped).unwrap();
         let header = request.headers().get("authorization");
         assert_eq!(header.map(|h| h.to_str().unwrap()), expected);
@@ -123,16 +107,10 @@ fn wkms_authorization_is_host_scoped_and_preserves_explicit_device_credentials()
         .unwrap();
     client.authorize(&mut request, true).unwrap();
     assert_eq!(request.headers()["authorization"], "Bearer device-token");
-    redirect_request(
-        &mut request,
-        StatusCode::TEMPORARY_REDIRECT,
-        "https://other.apple.com/key",
-    )
-    .unwrap();
-    assert!(!request.headers().contains_key("authorization"));
-    request = Request::post("https://evil.example/key")
-        .body(vec![])
+    redirect_request(&mut request, StatusCode::TEMPORARY_REDIRECT, "https://other.apple.com/key")
         .unwrap();
+    assert!(!request.headers().contains_key("authorization"));
+    request = Request::post("https://evil.example/key").body(vec![]).unwrap();
     assert!(client.authorize(&mut request, true).is_err());
 }
 
@@ -171,10 +149,7 @@ fn wkms_sends_imported_authorization_with_the_original_binary_post() {
     *request.uri_mut() = format!("http://{address}/key").parse().unwrap();
     let response = asset_reply(send_http(&agent(), &request).unwrap(), true).unwrap();
     server.join().unwrap();
-    assert_eq!(
-        wire::get(&response, &["KeyData"]).unwrap().as_data(),
-        Some(&[0, 255, 3][..])
-    );
+    assert_eq!(wire::get(&response, &["KeyData"]).unwrap().as_data(), Some(&[0, 255, 3][..]));
     assert_eq!(wire::string(&response, &["KeySource"]).unwrap(), "Remote");
 }
 
@@ -192,9 +167,7 @@ fn invalid_authorization_files_fail_without_exposing_token_contents() {
     ] {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         value.to_writer_xml(&mut file).unwrap();
-        let error = AssetClient::from_files(Some(file.path()), None)
-            .err()
-            .unwrap();
+        let error = AssetClient::from_files(Some(file.path()), None).err().unwrap();
         assert!(!format!("{error:#}").contains("secret-token"));
     }
     let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -206,11 +179,7 @@ fn invalid_authorization_files_fail_without_exposing_token_contents() {
 
 #[test]
 fn wkms_contract_is_selected_by_the_device_request() {
-    for envelope in [
-        "DataRequestMsg",
-        "AsyncDataRequestMsg",
-        "StreamedImageDecryptionKey",
-    ] {
+    for envelope in ["DataRequestMsg", "AsyncDataRequestMsg", "StreamedImageDecryptionKey"] {
         let mut message = wire::dict([
             ("MsgType", envelope.into()),
             ("DataType", "StreamedImageDecryptionKey".into()),
@@ -261,11 +230,9 @@ fn wkms_contract_is_selected_by_the_device_request() {
 
 #[test]
 fn wkms_forwards_opaque_wrapped_key_and_rejects_http_errors_and_empty_keys() {
-    for (status, body) in [
-        (200, &b"\0opaque-wrapped-key\xff"[..]),
-        (503, &b"denied"[..]),
-        (200, &b""[..]),
-    ] {
+    for (status, body) in
+        [(200, &b"\0opaque-wrapped-key\xff"[..]), (503, &b"denied"[..]), (200, &b""[..])]
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -299,10 +266,7 @@ fn wkms_forwards_opaque_wrapped_key_and_rejects_http_errors_and_empty_keys() {
         let mut frame = Vec::new();
         wire::send_binary(&mut frame, &reply).unwrap();
         let reply = wire::receive(&mut std::io::Cursor::new(frame)).unwrap();
-        assert_eq!(
-            wire::get(&reply, &["KeyData"]).unwrap().as_data().unwrap(),
-            body
-        );
+        assert_eq!(data_field(&reply, &["KeyData"]), body);
         assert_eq!(wire::string(&reply, &["KeySource"]).unwrap(), "Remote");
         assert_eq!(wire::dictionary(&reply).unwrap().len(), 2);
     }
@@ -311,16 +275,10 @@ fn wkms_forwards_opaque_wrapped_key_and_rejects_http_errors_and_empty_keys() {
 #[test]
 fn wkms_key_reply_does_not_decode_unused_http_headers() {
     let response = Response::builder()
-        .header(
-            "x-opaque",
-            ureq::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
-        )
+        .header("x-opaque", ureq::http::HeaderValue::from_bytes(&[0xff]).unwrap())
         .body(ureq::Body::builder().data(b"opaque-wrapped-key"))
         .unwrap();
     let reply = asset_reply(response, true).unwrap();
     assert_eq!(wire::string(&reply, &["KeySource"]).unwrap(), "Remote");
-    assert_eq!(
-        wire::get(&reply, &["KeyData"]).unwrap().as_data().unwrap(),
-        b"opaque-wrapped-key"
-    );
+    assert_eq!(data_field(&reply, &["KeyData"]), b"opaque-wrapped-key");
 }

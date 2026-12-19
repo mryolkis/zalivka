@@ -1,5 +1,5 @@
 //! IM4M measurements. Reading these does not authenticate Apple's signature.
-use super::{Der, parse};
+use super::{Der, im4m_body, parse, sequence};
 use anyhow::{Context, Result, ensure};
 use asn1_rs::{Class, FromDer, ToDer};
 use std::collections::BTreeMap;
@@ -21,16 +21,8 @@ fn properties(mut bytes: &[u8]) -> Result<BTreeMap<[u8; 4], Der<'_>>> {
         property.header.write_der_header(&mut header)?;
         ensure!(bytes.starts_with(&header), "noncanonical IM4M property");
         let name = property.tag().0.to_be_bytes();
-        let (sequence, trailing) = parse(property.data)?;
-        ensure!(
-            sequence.tag == 0x30 && trailing.is_empty(),
-            "invalid IM4M property sequence"
-        );
-        let (key, value) = parse(sequence.content)?;
-        ensure!(
-            key.tag == 0x16 && key.content == name,
-            "IM4M property name mismatch"
-        );
+        let (key, value) = parse(sequence(property.data, "invalid IM4M property sequence")?)?;
+        ensure!(key.tag == 0x16 && key.content == name, "IM4M property name mismatch");
         let (value, trailing) = parse(value)?;
         ensure!(trailing.is_empty(), "trailing IM4M property data");
         ensure!(
@@ -63,21 +55,8 @@ impl<'a> Manifest<'a> {
     }
 
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        let (sequence, trailing) = parse(bytes)?;
-        ensure!(
-            sequence.tag == 0x30 && trailing.is_empty(),
-            "invalid IM4M sequence"
-        );
-        let (magic, rest) = parse(sequence.content)?;
-        ensure!(
-            magic.tag == 0x16 && magic.content == b"IM4M",
-            "ticket is not IM4M"
-        );
-        let (version, rest) = parse(rest)?;
-        ensure!(
-            version.tag == 0x02 && version.content == [0],
-            "unsupported IM4M version"
-        );
+        let (version, rest) = parse(im4m_body(bytes)?)?;
+        ensure!(version.tag == 0x02 && version.content == [0], "unsupported IM4M version");
         let (body, mut rest) = parse(rest)?;
         ensure!(body.tag == 0x31, "invalid IM4M body");
         // Signature and certificates are optional for measurement fixtures. If
@@ -87,10 +66,7 @@ impl<'a> Manifest<'a> {
                 break;
             }
             let (field, trailing) = parse(rest)?;
-            ensure!(
-                field.tag == tag,
-                "invalid IM4M signature or certificate envelope"
-            );
+            ensure!(field.tag == tag, "invalid IM4M signature or certificate envelope");
             rest = trailing;
         }
         ensure!(rest.is_empty(), "trailing IM4M fields");

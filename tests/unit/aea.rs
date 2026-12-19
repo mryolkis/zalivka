@@ -38,15 +38,9 @@ fn hpke_matches_the_independent_cfrg_p256_sha256_aes256_vector() {
 fn public_fcs_unwraps_and_authenticates_an_independently_generated_image() {
     let (prefix, pem, expected) = fixture();
     for end in 0..prefix.len() {
-        assert!(matches!(
-            PublicFcs::from_prefix(&prefix[..end]).unwrap(),
-            Prefix::Incomplete
-        ));
+        assert!(matches!(PublicFcs::from_prefix(&prefix[..end]).unwrap(), Prefix::Incomplete));
     }
-    assert_eq!(
-        parse(&prefix).unwrap_key(&pem).unwrap().as_slice(),
-        expected
-    );
+    assert_eq!(parse(&prefix).unwrap_key(&pem).unwrap().as_slice(), expected);
 }
 
 #[test]
@@ -89,8 +83,5 @@ fn fcs_prefix_rejects_oversized_duplicate_and_truncated_metadata_fields() {
     assert!(PublicFcs::from_prefix(&duplicate).is_err());
     let mut unsupported = prefix;
     unsupported[4] = 2;
-    assert!(matches!(
-        PublicFcs::from_prefix(&unsupported).unwrap(),
-        Prefix::Unsupported
-    ));
+    assert!(matches!(PublicFcs::from_prefix(&unsupported).unwrap(), Prefix::Unsupported));
 }

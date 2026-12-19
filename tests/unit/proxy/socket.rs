@@ -15,18 +15,10 @@ fn empty_tls_read_does_not_start_a_handshake_or_touch_the_socket() {
         ServerName::try_from("localhost").unwrap(),
     )
     .unwrap();
-    let mut stream = Stream::Tls(Box::new(StreamOwned::new(
-        connection,
-        Socket {
-            tcp: socket,
-            deadline: None,
-        },
-    )));
+    let mut stream =
+        Stream::Tls(Box::new(StreamOwned::new(connection, Socket { tcp: socket, deadline: None })));
     assert_eq!(stream.read(&mut []).unwrap(), 0);
-    assert_eq!(
-        peer.read(&mut [0]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
 fn listener() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").unwrap()
@@ -60,11 +52,7 @@ fn read_bytes(stream: &mut Stream, count: usize) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut bytes = vec![];
     while bytes.len() < count {
-        assert!(
-            Instant::now() < deadline,
-            "proxy read timed out: {} bytes",
-            bytes.len()
-        );
+        assert!(Instant::now() < deadline, "proxy read timed out: {} bytes", bytes.len());
         let mut out = vec![0; count - bytes.len()];
         match stream.read(&mut out) {
             Ok(0) => panic!("unexpected tunnel EOF"),
@@ -87,11 +75,8 @@ fn read_bytes(stream: &mut Stream, count: usize) -> Vec<u8> {
 #[test]
 fn http_tunnel_preserves_buffered_data_and_large_payload() {
     let proxy_listener = listener();
-    let proxy = Proxy::new(&format!(
-        "http://user:pass@{}",
-        proxy_listener.local_addr().unwrap()
-    ))
-    .unwrap();
+    let proxy =
+        Proxy::new(&format!("http://user:pass@{}", proxy_listener.local_addr().unwrap())).unwrap();
     let payload: Vec<_> = (0..262144).map(|n| (n % 251) as u8).collect();
     let expected = payload.clone();
     let server = thread::spawn(move || {
@@ -99,8 +84,7 @@ fn http_tunnel_preserves_buffered_data_and_large_payload() {
         let h = read_header(&mut s);
         assert!(h.starts_with("CONNECT does-not-resolve.invalid:443 HTTP/1.1\r\n"));
         assert!(h.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
-        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nhello")
-            .unwrap();
+        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nhello").unwrap();
         let mut bytes = vec![0; expected.len()];
         s.read_exact(&mut bytes).unwrap();
         assert!(bytes == expected);
@@ -132,19 +116,11 @@ fn refused_proxy_never_connects_to_the_target_directly() {
     let server = thread::spawn(move || {
         let mut s = accept(&proxy_listener);
         let _ = read_header(&mut s);
-        s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
-            .unwrap();
+        s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").unwrap();
     });
-    let result = connect_blocking(
-        "127.0.0.1",
-        target.local_addr().unwrap().port(),
-        Some(proxy),
-    );
+    let result = connect_blocking("127.0.0.1", target.local_addr().unwrap().port(), Some(proxy));
     assert!(result.err().unwrap().to_string().contains("407"));
-    assert_eq!(
-        target.accept().unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    assert_eq!(target.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     server.join().unwrap();
 }
 #[test]
@@ -175,11 +151,9 @@ fn http_tunnels_reject_malformed_headers_and_bytes_after_an_early_terminator() {
 #[test]
 fn socks5h_authenticates_and_sends_the_unresolved_domain() {
     let proxy_listener = listener();
-    let proxy = Proxy::new(&format!(
-        "socks5h://user:pass@{}",
-        proxy_listener.local_addr().unwrap()
-    ))
-    .unwrap();
+    let proxy =
+        Proxy::new(&format!("socks5h://user:pass@{}", proxy_listener.local_addr().unwrap()))
+            .unwrap();
     let server = thread::spawn(move || {
         let mut s = accept(&proxy_listener);
         let mut greeting = [0; 3];
@@ -209,11 +183,8 @@ fn socks5h_authenticates_and_sends_the_unresolved_domain() {
 #[test]
 fn socks4a_preserves_the_domain_and_user_id() {
     let proxy_listener = listener();
-    let proxy = Proxy::new(&format!(
-        "socks4a://user@{}",
-        proxy_listener.local_addr().unwrap()
-    ))
-    .unwrap();
+    let proxy =
+        Proxy::new(&format!("socks4a://user@{}", proxy_listener.local_addr().unwrap())).unwrap();
     let server = thread::spawn(move || {
         let mut s = accept(&proxy_listener);
         let mut request = [0; 8];
@@ -270,28 +241,20 @@ fn https_proxy_verifies_the_certificate_and_preserves_target_bytes() {
             }
             if success {
                 assert!(read_header(&mut tls).starts_with("CONNECT does-not-resolve.invalid:443"));
-                tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n\x16\x03\x03\x00\x02")
-                    .unwrap();
+                tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n\x16\x03\x03\x00\x02").unwrap();
                 tls.flush().unwrap();
             }
         });
+        let deadline = Instant::now() + Duration::from_secs(5);
         let transport = tls_transport(
-            tcp_connect("127.0.0.1", address.port(), Duration::from_secs(5)).unwrap(),
+            tcp_connect("127.0.0.1", address.port(), deadline).unwrap(),
             host,
             config,
-            Instant::now() + Duration::from_secs(5),
         );
         if success {
             let mut stream = transport.unwrap();
             let proxy = Proxy::new("https://localhost:443").unwrap();
-            http_connect(
-                &mut stream,
-                "does-not-resolve.invalid",
-                443,
-                &proxy,
-                Duration::from_secs(5),
-            )
-            .unwrap();
+            http_connect(&mut stream, "does-not-resolve.invalid", 443, &proxy, deadline).unwrap();
             assert_eq!(read_bytes(&mut stream, 5), [0x16, 3, 3, 0, 2]);
         } else {
             assert!(transport.is_err());
@@ -321,11 +284,8 @@ fn every_successful_connect_status_starts_an_opaque_tunnel() {
 fn socks_handshake_reads_share_one_connection_deadline() {
     for greeting_delay in [150, 300] {
         let proxy_listener = listener();
-        let proxy = Proxy::new(&format!(
-            "socks5h://{}",
-            proxy_listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let proxy =
+            Proxy::new(&format!("socks5h://{}", proxy_listener.local_addr().unwrap())).unwrap();
         let server = thread::spawn(move || -> io::Result<()> {
             let mut socket = accept(&proxy_listener);
             let mut greeting = [0; 3];
@@ -376,14 +336,11 @@ fn fragmented_tls_handshake_reads_share_the_connection_deadline() {
     });
     let deadline = Instant::now() + Duration::from_millis(220);
     let result = tls_transport(
-        tcp_connect("127.0.0.1", address.port(), Duration::from_secs(5)).unwrap(),
+        tcp_connect("127.0.0.1", address.port(), deadline).unwrap(),
         "localhost",
         crate::net::tls::config(None).unwrap(),
-        deadline,
     );
-    let error = result
-        .err()
-        .expect("TLS handshake exceeded its total deadline");
+    let error = result.err().expect("TLS handshake exceeded its total deadline");
     assert!(matches!(
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock

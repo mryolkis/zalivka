@@ -25,14 +25,8 @@ fn system_manual_proxy_uses_connect_and_honors_exception_lists() {
         ("HTTPSEnable", CFNumber::from(1).as_CFType()),
         ("HTTPSProxy", CFString::new("proxy.example").as_CFType()),
         ("HTTPSPort", CFNumber::from(3128).as_CFType()),
-        (
-            "ExceptionsList",
-            CFArray::from_CFTypes(&[CFString::new("*.internal")]).as_CFType(),
-        ),
-        (
-            "ExcludeSimpleHostnames",
-            CFBoolean::true_value().as_CFType(),
-        ),
+        ("ExceptionsList", CFArray::from_CFTypes(&[CFString::new("*.internal")]).as_CFType()),
+        ("ExcludeSimpleHostnames", CFBoolean::true_value().as_CFType()),
     ]);
     let routes = proxies_for_settings(&url("https://gs.apple.com/").unwrap(), &settings).unwrap();
     assert_eq!(routes.len(), 1);
@@ -85,16 +79,7 @@ fn native_pac_returns_ordered_proxies_and_explicit_direct_without_a_browser() {
         "function FindProxyForURL(url, host) { return 'PROXY one.example:3128; PROXY two.example:8080; DIRECT'; }",
     );
     let target = url("https://gs.apple.com/").unwrap();
-    let result = execute_pac(|callback, context| unsafe {
-        CFNetworkExecuteProxyAutoConfigurationScript(
-            script.as_concrete_TypeRef(),
-            target.as_concrete_TypeRef(),
-            callback,
-            context,
-        )
-    })
-    .unwrap();
-    let routes = resolve(&result, &target, 0).unwrap();
+    let routes = script_routes(&script, &target, 0).unwrap();
     assert_eq!(routes.len(), 3);
     assert_eq!(routes[0].as_ref().unwrap().host(), "one.example");
     assert_eq!(routes[1].as_ref().unwrap().host(), "two.example");
@@ -106,15 +91,7 @@ fn invalid_native_pac_is_an_error_and_does_not_become_direct() {
     let _pac = pac_lock();
     let script = CFString::new("this is invalid javascript {{{");
     let target = url("https://gs.apple.com/").unwrap();
-    let result = execute_pac(|callback, context| unsafe {
-        CFNetworkExecuteProxyAutoConfigurationScript(
-            script.as_concrete_TypeRef(),
-            target.as_concrete_TypeRef(),
-            callback,
-            context,
-        )
-    });
-    assert!(result.is_err());
+    assert!(execute_pac(&script, &target).is_err());
 }
 
 #[test]
@@ -162,14 +139,7 @@ fn failed_pac_uses_only_fallback_routes_supplied_by_the_system() {
             url("file:///nonexistent/proxy.pac").unwrap().as_CFType(),
         ),
     ]);
-    assert!(
-        resolve(
-            &CFArray::from_CFTypes(std::slice::from_ref(&pac)),
-            &target,
-            0
-        )
-        .is_err()
-    );
+    assert!(resolve(&CFArray::from_CFTypes(std::slice::from_ref(&pac)), &target, 0).is_err());
     let direct = Dictionary::from_CFType_pairs(&[(
         unsafe { CFString::wrap_under_get_rule(kCFProxyTypeKey) },
         unsafe { CFString::wrap_under_get_rule(kCFProxyTypeNone) }.as_CFType(),

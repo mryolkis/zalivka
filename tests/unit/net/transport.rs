@@ -47,10 +47,7 @@ fn pac_routes_fail_over_before_sending_a_post_and_do_not_replay_a_sent_post() {
             assert_eq!(response.unwrap().body_mut().read_to_string().unwrap(), "OK");
         }
         server.join().unwrap();
-        assert_eq!(
-            guard.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        assert_eq!(guard.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }
 
@@ -71,14 +68,7 @@ fn destination_tls_and_connection_reuse_work_through_every_proxy_route() {
         }
     }
 
-    for route in [
-        "direct",
-        "http",
-        "https",
-        "socks5h",
-        "http-bypass",
-        "socks-bypass",
-    ] {
+    for route in ["direct", "http", "https", "socks5h", "http-bypass", "socks-bypass"] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let destination = format!("localhost:{}", address.port());
@@ -146,11 +136,7 @@ fn destination_tls_and_connection_reuse_work_through_every_proxy_route() {
                 .unwrap();
             let mut response = send_http_via(&client, &request, proxy.clone())
                 .unwrap_or_else(|error| panic!("{route}: {error:#}"));
-            assert_eq!(
-                response.body_mut().read_to_string().unwrap(),
-                "OK",
-                "{route}"
-            );
+            assert_eq!(response.body_mut().read_to_string().unwrap(), "OK", "{route}");
         }
         server.join().unwrap();
     }
@@ -207,17 +193,12 @@ fn cancellation_interrupts_proxy_and_tls_handshakes_for_public_and_tss_clients()
                         )
                     };
                     let request = Request::get(url).body(Vec::new()).unwrap();
-                    completed
-                        .send(send_http_via(&client, &request, proxy).is_err())
-                        .unwrap();
+                    completed.send(send_http_via(&client, &request, proxy).is_err()).unwrap();
                 });
             });
             receiving.recv_timeout(Duration::from_secs(5)).unwrap();
             context.cancel();
-            assert!(
-                finishing.recv_timeout(Duration::from_secs(2)).unwrap(),
-                "{route}; TSS={tss}"
-            );
+            assert!(finishing.recv_timeout(Duration::from_secs(2)).unwrap(), "{route}; TSS={tss}");
             worker.join().unwrap();
             server.join().unwrap();
         }
@@ -227,10 +208,7 @@ fn cancellation_interrupts_proxy_and_tls_handshakes_for_public_and_tss_clients()
 #[test]
 fn firmware_body_has_an_inactivity_timeout_and_retains_no_total_deadline() {
     let client = agent_with_body_timeout(None);
-    assert_eq!(
-        client.config().timeout_per_read(),
-        Some(Duration::from_secs(120))
-    );
+    assert_eq!(client.config().timeout_per_read(), Some(Duration::from_secs(120)));
     assert_eq!(client.config().timeouts().recv_body, None);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -242,19 +220,13 @@ fn firmware_body_has_an_inactivity_timeout_and_retains_no_total_deadline() {
             .unwrap();
         let _ = stream.read(&mut [0]);
     });
-    let request = Request::get(format!("http://{address}/firmware"))
-        .body(())
-        .unwrap();
+    let request = Request::get(format!("http://{address}/firmware")).body(()).unwrap();
     let request = client
         .configure_request(request)
         .timeout_per_read(Some(Duration::from_millis(50)))
         .build();
     let mut response = client.run(request).unwrap();
-    let error = response
-        .body_mut()
-        .as_reader()
-        .read_to_end(&mut Vec::new())
-        .unwrap_err();
+    let error = response.body_mut().as_reader().read_to_end(&mut Vec::new()).unwrap_err();
     assert!(retryable_download(&error.into()));
     drop(response);
     client.shutdown();
@@ -309,9 +281,7 @@ fn http_requests_automatically_answer_negotiate_using_the_current_windows_user()
     let proxy = ureq::Proxy::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let first = read_header(&mut stream);
         assert!(first.starts_with("CONNECT apple.example:80 "));
         assert!(!first.to_lowercase().contains("proxy-authorization"));
@@ -319,9 +289,7 @@ fn http_requests_automatically_answer_negotiate_using_the_current_windows_user()
         let retry = read_header(&mut stream);
         assert!(retry.contains("Proxy-Authorization: Negotiate "));
         assert!(!retry.contains("Proxy-Authorization: Basic"));
-        stream
-            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .unwrap();
+        stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
         let request = read_header(&mut stream);
         assert!(request.starts_with("GET /asset HTTP/1.1"));
         assert!(!request.to_lowercase().contains("proxy-authorization"));
@@ -329,9 +297,7 @@ fn http_requests_automatically_answer_negotiate_using_the_current_windows_user()
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
             .unwrap();
     });
-    let request = Request::get("http://apple.example/asset")
-        .body(Vec::new())
-        .unwrap();
+    let request = Request::get("http://apple.example/asset").body(Vec::new()).unwrap();
     let mut reply = send_http_via(&agent(), &request, Some(proxy)).unwrap();
     assert_eq!(reply.body_mut().read_to_string().unwrap(), "OK");
     server.join().unwrap();
@@ -350,9 +316,7 @@ fn https_proxy_uses_its_own_roots_with_tss_destination_trust() {
         for expected in ["CONNECT does-not-resolve.invalid:80 ", "POST /sign "] {
             assert!(read_header(&mut stream).starts_with(expected));
             if expected.starts_with("CONNECT") {
-                stream
-                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    .unwrap();
+                stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
                 stream.flush().unwrap();
             }
         }
@@ -365,15 +329,13 @@ fn https_proxy_uses_its_own_roots_with_tss_destination_trust() {
         stream.flush().unwrap();
     });
     let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::new_with_certs(&[
-            ureq::tls::Certificate::from_der(certificate.as_ref()).to_owned(),
-        ]))
+        .root_certs(ureq::tls::RootCerts::new_with_certs(&[ureq::tls::Certificate::from_der(
+            certificate.as_ref(),
+        )
+        .to_owned()]))
         .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
         .build();
-    let proxy_config = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .proxy(None)
-        .build();
+    let proxy_config = ureq::Agent::config_builder().tls_config(tls).proxy(None).build();
     let client = ureq::Agent::with_parts(
         tss_agent().config().clone(),
         crate::proxy::HttpConnector::new(proxy_config),
@@ -401,9 +363,7 @@ fn http_proxy_tunnels_get_post_and_range_requests() {
                     .to_ascii_lowercase()
                     .starts_with("connect does-not-resolve.invalid:80 http/1.1\r\n")
             );
-            stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .unwrap();
+            stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
             let headers = read_header(&mut stream).to_ascii_lowercase();
             assert!(headers.starts_with(
                 &format!("{expected_method} /asset HTTP/1.1\r\n").to_ascii_lowercase()
@@ -444,10 +404,7 @@ fn live_tss_https_uses_verified_apple_private_pki() {
         .body(vec![])
         .unwrap();
     let response = super::send_http(&tss_agent(), &request).unwrap();
-    println!(
-        "Apple TSS TLS certificate and hostname verified; HTTP {}",
-        response.status()
-    );
+    println!("Apple TSS TLS certificate and hostname verified; HTTP {}", response.status());
 }
 
 #[test]
@@ -455,10 +412,7 @@ fn redirects_resolve_relative_paths_queries_and_only_allow_apple_https() {
     let base = "https://updates.cdn-apple.com/a/b/file?old=1";
     for (location, expected) in [
         ("next", "https://updates.cdn-apple.com/a/b/next"),
-        (
-            "../next?new=1",
-            "https://updates.cdn-apple.com/a/next?new=1",
-        ),
+        ("../next?new=1", "https://updates.cdn-apple.com/a/next?new=1"),
         ("../../../../next", "https://updates.cdn-apple.com/next"),
         ("./", "https://updates.cdn-apple.com/a/b/"),
         (".", "https://updates.cdn-apple.com/a/b/"),
@@ -466,40 +420,18 @@ fn redirects_resolve_relative_paths_queries_and_only_allow_apple_https() {
         ("", base),
         ("../../../..", "https://updates.cdn-apple.com/"),
         ("/a//b/../c", "https://updates.cdn-apple.com/a//c"),
-        (
-            "/a/%2e%2e/%2F?x=%23",
-            "https://updates.cdn-apple.com/a/%2e%2e/%2F?x=%23",
-        ),
-        (
-            "/absolute/./path/../file",
-            "https://updates.cdn-apple.com/absolute/file",
-        ),
-        (
-            "?new=2#fragment",
-            "https://updates.cdn-apple.com/a/b/file?new=2",
-        ),
+        ("/a/%2e%2e/%2F?x=%23", "https://updates.cdn-apple.com/a/%2e%2e/%2F?x=%23"),
+        ("/absolute/./path/../file", "https://updates.cdn-apple.com/absolute/file"),
+        ("?new=2#fragment", "https://updates.cdn-apple.com/a/b/file?new=2"),
         ("#fragment", base),
         ("//gs.apple.com/key", "https://gs.apple.com/key"),
         ("https://gs.apple.com/key", "https://gs.apple.com/key"),
-        (
-            "%2e%2e/next",
-            "https://updates.cdn-apple.com/a/b/%2e%2e/next",
-        ),
-        (
-            ".%2E/next?x=%2f",
-            "https://updates.cdn-apple.com/a/b/.%2E/next?x=%2f",
-        ),
+        ("%2e%2e/next", "https://updates.cdn-apple.com/a/b/%2e%2e/next"),
+        (".%2E/next?x=%2f", "https://updates.cdn-apple.com/a/b/.%2E/next?x=%2f"),
         ("%2E./next", "https://updates.cdn-apple.com/a/b/%2E./next"),
-        (
-            "https://gs.apple.com/a/../key?x=%23",
-            "https://gs.apple.com/key?x=%23",
-        ),
+        ("https://gs.apple.com/a/../key?x=%23", "https://gs.apple.com/key?x=%23"),
     ] {
-        assert_eq!(
-            redirect_url(base, location).unwrap(),
-            expected,
-            "{location}"
-        );
+        assert_eq!(redirect_url(base, location).unwrap(), expected, "{location}");
     }
     for location in [
         "http://gs.apple.com/key",
@@ -533,12 +465,8 @@ fn post_redirects_preserve_307_payload_and_drop_credentials_on_host_change() {
     assert!(request.headers().contains_key("authorization"));
     assert_eq!(request.headers()["content-length"], "3");
     assert_eq!(request.headers()["content-encoding"], "gzip");
-    redirect_request(
-        &mut request,
-        StatusCode::TEMPORARY_REDIRECT,
-        "https://GS.APPLE.COM:443/next",
-    )
-    .unwrap();
+    redirect_request(&mut request, StatusCode::TEMPORARY_REDIRECT, "https://GS.APPLE.COM:443/next")
+        .unwrap();
     assert!(request.headers().contains_key("authorization"));
     redirect_request(
         &mut request,
@@ -550,11 +478,7 @@ fn post_redirects_preserve_307_payload_and_drop_credentials_on_host_change() {
     assert_eq!(request.body(), original.body());
     assert!(!request.headers().contains_key("authorization"));
     assert!(!request.headers().contains_key("cookie"));
-    for status in [
-        StatusCode::MOVED_PERMANENTLY,
-        StatusCode::FOUND,
-        StatusCode::SEE_OTHER,
-    ] {
+    for status in [StatusCode::MOVED_PERMANENTLY, StatusCode::FOUND, StatusCode::SEE_OTHER] {
         let mut request = original.clone();
         redirect_request(&mut request, status, "/result").unwrap();
         assert_eq!(request.method(), Method::GET);
@@ -567,17 +491,8 @@ fn post_redirects_preserve_307_payload_and_drop_credentials_on_host_change() {
 }
 #[test]
 fn apple_hostnames_require_valid_dns_labels() {
-    for host in [
-        ".apple.com",
-        "x..apple.com",
-        "-x.apple.com",
-        "x-.apple.com",
-        "_.apple.com",
-    ] {
-        assert!(
-            super::validate_apple_url(&format!("https://{host}/")).is_err(),
-            "{host}"
-        );
+    for host in [".apple.com", "x..apple.com", "-x.apple.com", "x-.apple.com", "_.apple.com"] {
+        assert!(super::validate_apple_url(&format!("https://{host}/")).is_err(), "{host}");
     }
     assert!(super::validate_apple_url(&format!("https://{}.apple.com/", "a".repeat(64))).is_err());
     for host in ["apple.com", "a-b.apple.com", "updates.cdn-apple.com"] {

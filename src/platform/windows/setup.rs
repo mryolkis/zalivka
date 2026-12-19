@@ -1,18 +1,17 @@
 //! Windows host preparation. The embedded Apple CABs are unmodified signed packages.
-use super::package::{DRIVERS, Driver};
-use super::{wide, windows_directory};
 mod cleanup;
 mod log;
 mod token;
-use crate::{
-    device::Mode,
-    platform::{
-        drivers::{HostStatus, UsbDiagnostic},
-        usb::{APPLE_VENDOR, MUX_INTERFACE},
-    },
+use super::{
+    check_win32,
+    package::{DRIVERS, Driver},
+    wide, windows_directory,
+};
+use crate::platform::{
+    drivers::{HostStatus, UsbDiagnostic},
+    usb,
 };
 use anyhow::{Context, Result, bail, ensure};
-use nusb::MaybeFuture;
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     time::{Duration, Instant},
@@ -101,11 +100,7 @@ impl Outcome {
     fn finish(self) -> Result<bool> {
         if self.reboot {
             crate::progress::Event::RebootRequired.emit();
-            crate::log!(
-                Warning,
-                "drivers",
-                "Restart Windows before restoring the Mac."
-            );
+            crate::log!(Warning, "drivers", "Restart Windows before restoring the Mac.");
         }
         self.result?;
         Ok(self.reboot)
@@ -115,11 +110,10 @@ impl Outcome {
 fn architecture() -> Result<&'static str> {
     let mut process = 0;
     let mut native = 0;
-    ensure!(
+    check_win32(
         unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) } != 0,
-        "Could not determine Windows architecture: {}",
-        std::io::Error::last_os_error()
-    );
+        "Could not determine Windows architecture",
+    )?;
     match native {
         IMAGE_FILE_MACHINE_AMD64 => Ok("amd64"),
         IMAGE_FILE_MACHINE_ARM64 => Ok("arm64"),
@@ -156,14 +150,9 @@ pub(crate) fn status() -> Result<HostStatus> {
         .transpose()?
         .is_some_and(|s| s != ServiceState::Stopped);
     // A working WinUSB binding remains supported even without Apple's package.
-    let compatible_usb_driver = nusb::list_devices().wait()?.any(|d| {
-        d.vendor_id() == APPLE_VENDOR
-            && (Mode::from_pid(d.product_id()).is_some()
-                || d.product_id() == 0x1881
-                || d.interfaces()
-                    .any(|i| (i.class(), i.subclass(), i.protocol()) == MUX_INTERFACE))
-            && d.driver()
-                .is_some_and(|name| name.eq_ignore_ascii_case("winusb"))
+    let compatible_usb_driver = usb::apple_devices()?.any(|d| {
+        (usb::recovery_mode(d.product_id()).is_some() || usb::mux_interfaces(&d).next().is_some())
+            && d.driver().is_some_and(|name| name.eq_ignore_ascii_case("winusb"))
     });
     let installed = super::package::installed()?;
     Ok(HostStatus {
@@ -225,33 +214,20 @@ fn prepare_elevated(reboot: &mut bool) -> Result<()> {
     );
     crate::log!(Debug, "drivers:auth", "IsUserAnAdmin={admin}");
     if let Err(error) = token::log() {
-        crate::log!(
-            Warning,
-            "drivers",
-            "Could not read all token information: {error:#}"
-        );
+        crate::log!(Warning, "drivers", "Could not read all token information: {error:#}");
     }
     ensure!(
         admin,
         "Administrator membership required (IsUserAnAdmin=false). Run setup with a local administrator account."
     );
     let arch = architecture().context("Determining architecture before driver installation")?;
-    crate::log!(
-        Debug,
-        "drivers:host",
-        "{arch}; Windows={}",
-        windows_directory()?.display()
-    );
+    crate::log!(Debug, "drivers:host", "{arch}; Windows={}", windows_directory()?.display());
     // Check the service first; don't replace the driver if stopping the conflict fails.
     stop_service().context("Windows setup: stopping Apple service")?;
     let installed = super::package::installed()?;
     for driver in DRIVERS {
         if installed.contains(&driver) {
-            crate::log!(
-                Info,
-                "drivers",
-                "Apple {driver:?} package already installed"
-            );
+            crate::log!(Info, "drivers", "Apple {driver:?} package already installed");
             continue;
         }
         let directory = tempfile::Builder::new()
@@ -272,13 +248,7 @@ fn prepare_elevated(reboot: &mut bool) -> Result<()> {
             super::package::install(&inf).context("Windows setup: installing Apple driver")?;
     }
     crate::log!(Info, "drivers", "Checking installation");
-    let host = status()?;
-    crate::log!(
-        Debug,
-        "drivers:status",
-        "After installation: {}",
-        serde_json::to_string(&host)?
-    );
+    let host = logged_status("After installation")?;
     ensure!(
         !host.apple_service_running,
         "Apple Mobile Device Service restarted. Close iTunes / Apple Devices or uninstall Apple Mobile Device Support in Windows apps."
@@ -296,55 +266,38 @@ fn prepare_elevated(reboot: &mut bool) -> Result<()> {
     Ok(())
 }
 
+fn logged_status(stage: &str) -> Result<HostStatus> {
+    let host = status()?;
+    crate::log!(Debug, "drivers:status", "{stage}: {}", serde_json::to_string(&host)?);
+    Ok(host)
+}
+
 pub(crate) fn run(action: Action) -> Result<bool> {
     let admin = unsafe { IsUserAnAdmin() } != 0;
-    crate::log!(
-        Debug,
-        "drivers:auth",
-        "PID={}; IsUserAnAdmin={}",
-        std::process::id(),
-        admin
-    );
-    if action == Action::Prepare {
-        let host = status()?;
-        crate::log!(
-            Debug,
-            "drivers:status",
-            "Before installation: {}",
-            serde_json::to_string(&host)?
-        );
-        if !host.needs_preparation() {
-            crate::log!(Info, "drivers", "Driver already installed");
-            verify_connected_devices(false)?;
-            return Ok(false);
-        }
-    }
-
-    let outcome = if admin {
-        action.elevated()
+    crate::log!(Debug, "drivers:auth", "PID={}; IsUserAnAdmin={}", std::process::id(), admin);
+    let prepare = action == Action::Prepare;
+    let reboot = if prepare && !logged_status("Before installation")?.needs_preparation() {
+        crate::log!(Info, "drivers", "Driver already installed");
+        false
+    } else if admin {
+        action.elevated().finish()?
     } else {
         crate::log!(Info, "drivers:uac", "Approve the administrator prompt");
-        Outcome::from_exit_code(action, run_elevated(action)?)
-    };
-    // Publish the restart requirement before any error or caller-side checks.
-    // The elevated account may differ from the account that owns this process.
-    let reboot = outcome.finish()?;
-    if action == Action::Prepare {
-        if !admin {
-            let host = status()?;
-            crate::log!(
-                Debug,
-                "drivers:status",
-                "After UAC: {}",
-                serde_json::to_string(&host)?
-            );
+        // Publish the restart requirement before checking the caller's account.
+        let reboot = Outcome::from_exit_code(action, run_elevated(action)?).finish()?;
+        if prepare {
             ensure!(
-                !host.needs_preparation(),
+                !logged_status("After UAC")?.needs_preparation(),
                 "Windows setup could not be confirmed. Open USB diagnostics."
             );
         }
+        reboot
+    };
+    if prepare {
         verify_connected_devices(reboot)?;
     }
+    let operation = if prepare { "Setup" } else { "Reset" };
+    crate::log!(Info, "drivers", "{operation} complete; reboot={reboot}");
     Ok(reboot)
 }
 
@@ -360,12 +313,7 @@ fn verify_connected_devices(reboot: bool) -> Result<()> {
 
 fn verify_device_access(devices: &[UsbDiagnostic]) -> Result<()> {
     for device in devices {
-        crate::log!(
-            Debug,
-            "drivers:usb",
-            "After setup: {}",
-            serde_json::to_string(device)?
-        );
+        crate::log!(Debug, "drivers:usb", "After setup: {}", serde_json::to_string(device)?);
     }
     if devices.is_empty() {
         crate::log!(Info, "drivers:usb", "No Mac connected; access not checked");
@@ -378,10 +326,7 @@ fn verify_device_access(devices: &[UsbDiagnostic]) -> Result<()> {
                     "{} (driver: {}): {}",
                     device.instance_id,
                     device.driver.as_deref().unwrap_or("not assigned"),
-                    device
-                        .error
-                        .as_deref()
-                        .unwrap_or("USB interface unavailable")
+                    device.error.as_deref().unwrap_or("USB interface unavailable")
                 )
             })
             .collect();
@@ -395,7 +340,7 @@ fn verify_device_access(devices: &[UsbDiagnostic]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn open_installed_apps() -> Result<()> {
+pub fn open_installed_apps() -> Result<()> {
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -406,11 +351,7 @@ pub(crate) fn open_installed_apps() -> Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    ensure!(
-        result as isize > 32,
-        "Could not open Windows apps ({})",
-        result as isize
-    );
+    ensure!(result as isize > 32, "Could not open Windows apps ({})", result as isize);
     Ok(())
 }
 
@@ -421,13 +362,9 @@ fn run_elevated(action: Action) -> Result<u32> {
     let action = action.name();
     let parameters = format!("--driver-helper {action} {}", pipe.id);
     let mut pipe = Some(pipe);
-    crate::log!(
-        Debug,
-        "drivers:uac",
-        "Launching {}: {action}",
-        std::env::current_exe()?.display()
-    );
-    let executable = wide(std::env::current_exe()?);
+    let executable = std::env::current_exe()?;
+    crate::log!(Debug, "drivers:uac", "Launching {}: {action}", executable.display());
+    let executable = wide(executable);
     let verb = wide("runas");
     let arguments = wide(parameters);
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -437,26 +374,16 @@ fn run_elevated(action: Action) -> Result<u32> {
     info.lpFile = executable.as_ptr();
     info.lpParameters = arguments.as_ptr();
     info.nShow = SW_HIDE;
-    ensure!(
+    check_win32(
         unsafe { ShellExecuteExW(&mut info) } != 0,
-        "Windows setup did not start (the administrator prompt may have been cancelled): {}",
-        std::io::Error::last_os_error()
-    );
-    ensure!(
-        !info.hProcess.is_null(),
-        "Windows did not return an installer process"
-    );
+        "Windows setup did not start (the administrator prompt may have been cancelled)",
+    )?;
+    ensure!(!info.hProcess.is_null(), "Windows did not return an installer process");
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-    crate::log!(Debug, "drivers:uac", "PID={}", unsafe {
-        GetProcessId(process.as_raw_handle())
-    });
+    crate::log!(Debug, "drivers:uac", "PID={}", unsafe { GetProcessId(process.as_raw_handle()) });
     loop {
         let state = unsafe { WaitForSingleObject(process.as_raw_handle(), 100) };
-        ensure!(
-            state == WAIT_OBJECT_0 || state == WAIT_TIMEOUT,
-            "Waiting for Windows setup: {}",
-            std::io::Error::last_os_error()
-        );
+        check_win32(state == WAIT_OBJECT_0 || state == WAIT_TIMEOUT, "Waiting for Windows setup")?;
         if let Some(reader) = &mut pipe
             && let Err(error) = reader.drain(|record| {
                 crate::logging::publish(crate::logging::Record::new(
@@ -482,11 +409,10 @@ fn run_elevated(action: Action) -> Result<u32> {
         }
     }
     let mut code = 0;
-    ensure!(
+    check_win32(
         unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0,
-        "Windows setup result: {}",
-        std::io::Error::last_os_error()
-    );
+        "Windows setup result",
+    )?;
     crate::log!(
         Debug,
         "drivers:uac",
@@ -498,7 +424,7 @@ fn run_elevated(action: Action) -> Result<u32> {
 
 /// Private UAC entry point, handled before CLI parsing. Only fixed driver
 /// actions and a local pipe UUID are accepted; no command or output path.
-pub(crate) fn run_helper() -> Option<u32> {
+pub fn run_helper() -> Option<u32> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--driver-helper")) {
         return None;

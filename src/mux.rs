@@ -30,12 +30,8 @@ impl Session {
 
     pub(crate) fn candidates() -> Result<Vec<Result<Self>>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return daemon::candidates().map(|sessions| {
-            sessions
-                .into_iter()
-                .map(|s| Ok(Self::from_system(s)))
-                .collect()
-        });
+        return daemon::candidates()
+            .map(|sessions| sessions.into_iter().map(|s| Ok(Self::from_system(s))).collect());
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         crate::usb::MuxUsb::candidates().map(|devices| {
             devices
@@ -118,57 +114,62 @@ enum Stream {
 }
 
 macro_rules! dispatch {
-    ($self:ident, $stream:ident => $call:expr) => {
-        match &mut $self.0 {
-            Stream::Direct($stream) => $call,
+    ($stream:expr, $method:ident($($arg:expr),*)) => {
+        match $stream {
+            Stream::Direct(s) => s.$method($($arg),*),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Stream::System($stream) => $call,
+            Stream::System(s) => s.$method($($arg),*),
         }
     };
 }
 
 impl MuxStream {
     pub fn has_pending_input(&self) -> Result<bool> {
-        match &self.0 {
-            Stream::Direct(s) => s.has_pending_input(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Stream::System(s) => s.has_pending_input(),
-        }
+        dispatch!(&self.0, has_pending_input())
     }
 
     pub fn set_read_timeout(&mut self, timeout: Duration) {
-        dispatch!(self, s => s.set_read_timeout(timeout))
+        dispatch!(&mut self.0, set_read_timeout(timeout))
     }
 
     pub fn read_timeout(&self) -> Duration {
-        match &self.0 {
-            Stream::Direct(s) => s.read_timeout(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Stream::System(s) => s.read_timeout(),
-        }
+        dispatch!(&self.0, read_timeout())
+    }
+
+    /// Restore the service timeout even when a short exchange fails.
+    pub(crate) fn with_read_timeout<T>(
+        &mut self,
+        timeout: Duration,
+        exchange: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.read_timeout();
+        self.set_read_timeout(timeout);
+        let result = exchange(self);
+        self.set_read_timeout(previous);
+        result
     }
 
     pub(crate) fn write_until_input(&mut self, data: &[u8]) -> io::Result<Option<usize>> {
-        dispatch!(self, s => s.write_until_input(data))
+        dispatch!(&mut self.0, write_until_input(data))
     }
 }
 
 impl Read for MuxStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        dispatch!(self, s => s.read(out))
+        dispatch!(&mut self.0, read(out))
     }
 }
 
 impl Write for MuxStream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        dispatch!(self, s => s.write(data))
+        dispatch!(&mut self.0, write(data))
     }
 
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        dispatch!(self, s => s.write_all(data))
+        dispatch!(&mut self.0, write_all(data))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        dispatch!(self, s => s.flush())
+        dispatch!(&mut self.0, flush())
     }
 }

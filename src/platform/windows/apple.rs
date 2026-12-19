@@ -1,6 +1,7 @@
 //! AppleUsbFilter exposes its MUX1 interface through Apple IOCTLs, not WinUSB.
 //! Wire layouts were checked against AppleUsbFilter 538.0.0.0. No Apple code is linked.
-use super::Ioctl;
+use super::{Ioctl, check_win32};
+use crate::platform::usb::KIS_PID;
 use anyhow::{Context, Result, bail, ensure};
 use nusb::transfer::{ControlIn, ControlOut};
 use std::{
@@ -49,9 +50,15 @@ const PIPE_INFO: u32 = 0x2200a4;
 const INTERFACE_INFO: u32 = 0x2200a8;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+fn timeout_ms(timeout: Duration) -> u32 {
+    // Win32 reserves u32::MAX for INFINITE.
+    timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32
+}
+
 #[derive(Clone)]
 pub(crate) struct AppleUsb {
     handle: Arc<OwnedHandle>,
+    submit: Ioctl,
 }
 
 /// Keep submission on a persistent thread: Windows cancels IRPs when their
@@ -66,17 +73,13 @@ pub(crate) struct BulkReader {
 
 impl BulkReader {
     pub(crate) fn new(device: AppleUsb, pipe: u8) -> Result<Self> {
-        Self::new_using(device, pipe, DeviceIoControl)
-    }
-
-    fn new_using(device: AppleUsb, pipe: u8, submit: Ioctl) -> Result<Self> {
-        pipe_ioctl(pipe, true)?;
+        let code = pipe_ioctl(pipe, true)?;
         let (requests, incoming) = mpsc::sync_channel(1);
         let (finished, completed) = mpsc::sync_channel(1);
         let worker = thread::Builder::new().name("zalivka-usb-in".into()).spawn(
             crate::progress::inherit(move || {
                 while incoming.recv().is_ok() {
-                    let result = device.read_using(pipe, 65536, submit);
+                    let result = IoctlRequest::begin(&device, code, &[], 65536);
                     if finished.send(result).is_err() {
                         break;
                     }
@@ -97,11 +100,8 @@ impl BulkReader {
             .context("Apple USB reader closed")?
             .send(())
             .map_err(|_| anyhow::anyhow!("Apple USB reader stopped"))?;
-        self.pending = Some(
-            self.completed
-                .recv()
-                .context("waiting for Apple USB read submission")??,
-        );
+        self.pending =
+            Some(self.completed.recv().context("waiting for Apple USB read submission")??);
         Ok(())
     }
 
@@ -154,22 +154,12 @@ struct IoctlRequest<'a> {
 unsafe impl Send for IoctlRequest<'_> {}
 
 impl<'a> IoctlRequest<'a> {
-    fn begin(
-        device: &AppleUsb,
-        code: u32,
-        input: &'a [u8],
-        output_len: usize,
-        submit: Ioctl,
-    ) -> Result<Self> {
+    fn begin(device: &AppleUsb, code: u32, input: &'a [u8], output_len: usize) -> Result<Self> {
         let input_len = u32::try_from(input.len()).context("Apple USB input too large")?;
         let output_size = u32::try_from(output_len).context("Apple USB output too large")?;
         // SAFETY: unnamed manual-reset event, no borrowed security attributes.
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-        ensure!(
-            !event.is_null(),
-            "creating Apple USB event: {}",
-            io::Error::last_os_error()
-        );
+        check_win32(!event.is_null(), "creating Apple USB event")?;
         // SAFETY: newly created owned event.
         let event = unsafe { OwnedHandle::from_raw_handle(event) };
         let overlapped = Box::new(UnsafeCell::new(OVERLAPPED {
@@ -180,12 +170,7 @@ impl<'a> IoctlRequest<'a> {
         // gets a new event; notification clones retain it until all waits end.
         let ready = crate::mux::InputReady::new(move |timeout| {
             // SAFETY: the closure owns the event for the entire bounded wait.
-            match unsafe {
-                WaitForSingleObject(
-                    event.as_raw_handle(),
-                    timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32,
-                )
-            } {
+            match unsafe { WaitForSingleObject(event.as_raw_handle(), timeout_ms(timeout)) } {
                 WAIT_OBJECT_0 => Ok(true),
                 WAIT_TIMEOUT => Ok(false),
                 _ => Err(io::Error::last_os_error()).context("waiting for Apple USB event"),
@@ -203,7 +188,7 @@ impl<'a> IoctlRequest<'a> {
         // SAFETY: the request retains input, output, count, OVERLAPPED and
         // event until completion/drain, including after a move to another thread.
         let ok = unsafe {
-            submit(
+            (device.submit)(
                 request.handle.as_raw_handle(),
                 code,
                 if request.input.is_empty() {
@@ -246,7 +231,7 @@ impl<'a> IoctlRequest<'a> {
                 self.handle.as_raw_handle(),
                 self.overlapped.get(),
                 self.transferred.get(),
-                timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+                timeout_ms(timeout),
                 0,
             )
         };
@@ -273,10 +258,7 @@ impl<'a> IoctlRequest<'a> {
     fn take_output(&mut self) -> Result<Vec<u8>> {
         // SAFETY: wait/cancel has retired the request before output is read.
         let transferred = unsafe { *self.transferred.get() } as usize;
-        ensure!(
-            transferred <= self.output.len(),
-            "Apple USB returned an invalid transfer length"
-        );
+        ensure!(transferred <= self.output.len(), "Apple USB returned an invalid transfer length");
         self.output.truncate(transferred);
         Ok(std::mem::take(&mut self.output))
     }
@@ -284,41 +266,31 @@ impl<'a> IoctlRequest<'a> {
     fn poll(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
         // Idle reads stay pending. Cancelling a partial USB packet on each
         // short mux poll could silently discard bytes from the device stream.
-        if !self
-            .wait(timeout)
-            .context("receiving Apple USB IN completion")?
-        {
+        if !self.wait(timeout).context("receiving Apple USB IN completion")? {
             return Ok(None);
         }
         self.take_output().map(Some)
     }
 
     fn finish(mut self, timeout: Duration) -> Result<Vec<u8>> {
-        let waited = self.wait(timeout);
-        if let Err(error) = waited {
-            // Drain the request before releasing its buffers, while keeping
-            // the completion failure as the cause even if cancellation fails.
-            return match self.cancel() {
-                Ok(()) => Err(error.into()),
-                Err(cancel_error) => Err(anyhow::Error::from(error)).context(format!(
-                    "cancelling Apple USB request also failed: {cancel_error}"
-                )),
-            };
-        }
-        if !matches!(waited, Ok(true)) {
-            let timed_out = matches!(waited, Ok(false));
-            if let Err(error) = self.cancel() {
-                if timed_out && error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Apple USB transfer timed out",
-                    )
-                    .into());
+        let completed = self.wait(timeout).map_err(|error| {
+            // Drain the request, preserving the completion error as the cause.
+            let error = anyhow::Error::from(error);
+            match self.cancel() {
+                Ok(()) => error,
+                Err(other) => {
+                    error.context(format!("cancelling Apple USB request also failed: {other}"))
                 }
-                return Err(error.into());
             }
-            // Completion may win the race with cancellation. Preserve those
-            // successfully transferred bytes, as the former synchronous path did.
+        })?;
+        // Completion can win the race with cancellation. Keep those bytes.
+        if !completed && let Err(error) = self.cancel() {
+            if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+                let timeout =
+                    io::Error::new(io::ErrorKind::TimedOut, "Apple USB transfer timed out");
+                return Err(timeout.into());
+            }
+            return Err(error.into());
         }
         self.take_output()
     }
@@ -354,9 +326,7 @@ impl Drop for IoctlRequest<'_> {
 fn interface_number(instance: &str) -> Option<u8> {
     let hardware = instance.split('\\').nth(1)?.to_ascii_uppercase();
     let (_, number) = hardware.rsplit_once("&MI_")?;
-    (number.len() == 2)
-        .then(|| u8::from_str_radix(number, 16).ok())
-        .flatten()
+    (number.len() == 2).then(|| u8::from_str_radix(number, 16).ok()).flatten()
 }
 
 fn path_instance(path: &[u16]) -> Result<Vec<u16>> {
@@ -442,11 +412,12 @@ impl AppleUsb {
     }
 
     pub(crate) fn open_kis(info: &nusb::DeviceInfo) -> Result<Option<Self>> {
-        ensure!(info.product_id() == 0x1881, "expected Apple Debug USB");
+        ensure!(info.product_id() == KIS_PID, "expected Apple Debug USB");
         Self::open_interface(info, 0, &KIS)
     }
 
     fn open_interface(info: &nusb::DeviceInfo, number: u8, guid: &GUID) -> Result<Option<Self>> {
+        let is_kis = info.product_id() == KIS_PID;
         let wanted = info.instance_id().to_string_lossy();
         for path in super::interface_paths(guid, None, 1024 * 1024)? {
             let instance = path_instance(&path)?;
@@ -454,7 +425,7 @@ impl AppleUsb {
             let parent = parent_instance(&instance);
             // RSM is a child of the selected KIS bus, without a USB MI number.
             // Matching its actual parent also keeps neighbouring Macs separate.
-            let matches = if info.product_id() == 0x1881 {
+            let matches = if is_kis {
                 matches_kis_instance(&actual, parent.as_deref(), &wanted)
             } else {
                 matches_instance(&actual, parent.as_deref(), &wanted, number)
@@ -480,8 +451,9 @@ impl AppleUsb {
             // SAFETY: CreateFileW returned a new owned, valid handle.
             let device = Self {
                 handle: Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) }),
+                submit: DeviceIoControl,
             };
-            if info.product_id() == 0x1881 {
+            if is_kis {
                 // KIS's driver exposes device info through its own IOCTL;
                 // AppleUsbFilter's CONTROL IOCTL is a different protocol.
                 device.kis_info()?;
@@ -520,7 +492,9 @@ impl AppleUsb {
         output_len: usize,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        self.ioctl_using(code, input, output_len, timeout, DeviceIoControl)
+        IoctlRequest::begin(self, code, input, output_len)?
+            .finish(timeout)
+            .with_context(|| format!("Apple USB IOCTL {code:#x}"))
     }
 
     pub(crate) fn kis_info(&self) -> Result<crate::device::DeviceInfo> {
@@ -529,10 +503,7 @@ impl AppleUsb {
     }
 
     pub(crate) fn kis_upload_chunk(&self, address: u64, data: &[u8]) -> Result<()> {
-        ensure!(
-            !data.is_empty() && data.len() <= 0x4000,
-            "invalid Apple KIS upload chunk"
-        );
+        ensure!(!data.is_empty() && data.len() <= 0x4000, "invalid Apple KIS upload chunk");
         let mut bytes = vec![0; 0x4010];
         bytes[..data.len()].copy_from_slice(data);
         bytes[0x4000..0x4004].copy_from_slice(&(data.len() as u32).to_le_bytes());
@@ -546,28 +517,10 @@ impl AppleUsb {
         Ok(())
     }
 
-    fn ioctl_using(
-        &self,
-        code: u32,
-        input: &[u8],
-        output_len: usize,
-        timeout: Duration,
-        submit: Ioctl,
-    ) -> Result<Vec<u8>> {
-        IoctlRequest::begin(self, code, input, output_len, submit)?
-            .finish(timeout)
-            .with_context(|| format!("Apple USB IOCTL {code:#x}"))
-    }
-
     /// AppleUsbFilter forwards this device reset to WinUSB; no hub port cycle.
     pub(crate) fn reset(&self) -> Result<()> {
-        self.ioctl(RESET, &[], 0, TIMEOUT)
-            .context("resetting Apple USB device")?;
+        self.ioctl(RESET, &[], 0, TIMEOUT).context("resetting Apple USB device")?;
         Ok(())
-    }
-
-    fn read_using(&self, pipe: u8, length: usize, submit: Ioctl) -> Result<IoctlRequest<'static>> {
-        IoctlRequest::begin(self, pipe_ioctl(pipe, true)?, &[], length, submit)
     }
 
     pub(crate) fn control_in(&self, request: ControlIn, timeout: Duration) -> Result<Vec<u8>> {
@@ -596,10 +549,7 @@ impl AppleUsb {
             request.data,
         );
         let response = self.ioctl(CONTROL, &packet, packet.len(), timeout)?;
-        ensure!(
-            response.len() == packet.len(),
-            "short Apple USB control write"
-        );
+        ensure!(response.len() == packet.len(), "short Apple USB control write");
         Ok(())
     }
 
@@ -651,10 +601,7 @@ fn control_packet(
 
 fn kis_info(bytes: &[u8]) -> Result<crate::device::DeviceInfo> {
     use crate::device::{DeviceInfo, Mode};
-    ensure!(
-        bytes.len() == 1028 && bytes[..2] == [0xac, 5],
-        "invalid Apple KIS device info"
-    );
+    ensure!(bytes.len() == 1028 && bytes[..2] == [0xac, 5], "invalid Apple KIS device info");
     let pid = u16::from_le_bytes([bytes[2], bytes[3]]);
     ensure!(
         Mode::from_pid(pid) == Some(Mode::Dfu),

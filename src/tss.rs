@@ -56,15 +56,10 @@ fn validate_measurements<'a>(
         let tag = if name == "Ap,LocalPolicy" {
             Some(*b"lpol")
         } else {
-            let explicit = identity
-                .map(|id| id.measurement_type(name))
-                .transpose()?
-                .flatten();
+            let explicit = identity.map(|id| id.measurement_type(name)).transpose()?.flatten();
             explicit.or_else(|| {
                 (name.len() == 4
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
+                    && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
                 .then(|| name.as_bytes().try_into().expect("four ASCII bytes"))
             })
         };
@@ -100,11 +95,7 @@ pub fn send_raw(request: &Value) -> Result<Value> {
         .body(body)?;
     let mut response =
         net::send_http(&net::tss_agent(), &request).context("Apple TSS request failed")?;
-    ensure!(
-        response.status().is_success(),
-        "Apple TSS returned {}",
-        response.status()
-    );
+    ensure!(response.status().is_success(), "Apple TSS returned {}", response.status());
     let data = crate::storage::read_limited(
         response.body_mut().as_reader(),
         16 * 1024 * 1024,
@@ -118,9 +109,7 @@ pub fn parse_response(data: &[u8]) -> Result<Value> {
     let text = std::str::from_utf8(data).context("TSS response is not UTF-8")?;
     let response = text.split_once("&REQUEST_STRING=");
     let header = response.map_or(text, |(header, _)| header);
-    let mut status = header
-        .split('&')
-        .filter_map(|field| field.strip_prefix("STATUS="));
+    let mut status = header.split('&').filter_map(|field| field.strip_prefix("STATUS="));
     ensure!(
         status.next() == Some("0") && status.next().is_none(),
         "Apple refused personalization: {header}"

@@ -59,15 +59,9 @@ impl UsbInterface {
 
     pub(crate) fn transport(&self) -> &'static str {
         match self {
-            Self::Native(_) => {
-                if cfg!(windows) {
-                    "winusb"
-                } else if cfg!(target_os = "macos") {
-                    "iokit"
-                } else {
-                    "usbfs"
-                }
-            }
+            Self::Native(_) if cfg!(windows) => "winusb",
+            Self::Native(_) if cfg!(target_os = "macos") => "iokit",
+            Self::Native(_) => "usbfs",
             #[cfg(windows)]
             Self::Apple(_) => "apple_usb",
         }
@@ -130,10 +124,7 @@ impl UsbInterface {
                 ready: Arc::new(CompletionReady::default()),
             }),
             #[cfg(windows)]
-            Self::Apple(i) => Ok(BulkInput::Apple(BulkReader::new(
-                i.clone(),
-                i.pipe(address)?,
-            )?)),
+            Self::Apple(i) => Ok(BulkInput::Apple(BulkReader::new(i.clone(), i.pipe(address)?)?)),
         }
     }
 }
@@ -153,6 +144,13 @@ impl BulkOutput {
         packets: &[&[u8]],
         cancelled: Option<&AtomicBool>,
     ) -> Result<()> {
+        let check_cancelled = || -> Result<()> {
+            ensure!(
+                !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)),
+                "USB mux session cancelled"
+            );
+            Ok(())
+        };
         match self {
             Self::Native { endpoint, buffers } => {
                 let result = (|| {
@@ -160,19 +158,13 @@ impl BulkOutput {
                     // Bound both outstanding requests and retained allocations.
                     for burst in packets.chunks(8) {
                         for packet in burst {
-                            ensure!(
-                                !cancelled.is_some_and(|c| c.load(Ordering::Acquire)),
-                                "USB mux session cancelled"
-                            );
+                            check_cancelled()?;
                             let buffer =
                                 fill_buffer(buffers.pop(), packet, |len| endpoint.allocate(len));
                             endpoint.submit(buffer);
                         }
                         for packet in burst {
-                            ensure!(
-                                !cancelled.is_some_and(|c| c.load(Ordering::Acquire)),
-                                "USB mux session cancelled"
-                            );
+                            check_cancelled()?;
                             let sent = endpoint
                                 .wait_next_complete(
                                     deadline.saturating_duration_since(Instant::now()),
@@ -199,10 +191,7 @@ impl BulkOutput {
                 // WinUSB sees them. Complete each request before the next;
                 // the shared mux batch and ready-ACK processing still apply.
                 for packet in packets {
-                    ensure!(
-                        !cancelled.is_some_and(|c| c.load(Ordering::Acquire)),
-                        "USB mux session cancelled"
-                    );
+                    check_cancelled()?;
                     device.bulk_out(*pipe, packet, TIMEOUT)?;
                 }
                 Ok(())
@@ -227,9 +216,7 @@ impl BulkInput {
         match self {
             Self::Native { ready, .. } => {
                 let ready = ready.clone();
-                Some(crate::mux::InputReady::new(move |timeout| {
-                    Ok(ready.wait(timeout))
-                }))
+                Some(crate::mux::InputReady::new(move |timeout| Ok(ready.wait(timeout))))
             }
             #[cfg(windows)]
             Self::Apple(reader) => reader.input_ready(),

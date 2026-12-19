@@ -15,10 +15,7 @@ fn host_readiness_requires_stopped_service_and_a_driver() {
                             compatible_usb_driver: winusb,
                         };
                         assert_eq!(host.needs_preparation(), running || !apple || !kis);
-                        assert_eq!(
-                            host.blocking_reason().is_none(),
-                            !running && (apple || winusb)
-                        );
+                        assert_eq!(host.blocking_reason().is_none(), !running && (apple || winusb));
                         if running {
                             assert!(
                                 host.blocking_reason()

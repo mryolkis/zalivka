@@ -181,10 +181,7 @@ impl Controller for Hpm {
             },
             "reading Apple USB-C register",
         )?;
-        ensure!(
-            (1..=64).contains(&length),
-            "invalid Apple USB-C register length {length}"
-        );
+        ensure!((1..=64).contains(&length), "invalid Apple USB-C register length {length}");
         Ok(bytes[..length as usize].to_vec())
     }
 
@@ -226,10 +223,7 @@ fn unlock_key() -> Result<[u8; 4]> {
         "reading the host Mac model",
     )?;
     let model = CStr::from_bytes_until_nul(&name).context("invalid host Mac model name")?;
-    ensure!(
-        model.to_bytes().len() >= 4,
-        "host Mac model name is too short"
-    );
+    ensure!(model.to_bytes().len() >= 4, "host Mac model name is too short");
     crate::log!(Debug, "dfu", "Host model: {}", model.to_string_lossy());
     // macvdmtool forms a big-endian model word, then sends it little-endian.
     Ok([name[3], name[2], name[1], name[0]])

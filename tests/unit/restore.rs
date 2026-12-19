@@ -1,4 +1,4 @@
-use super::boot::{IBootStep, iboot_stage, reconnect_after_ibss};
+use super::boot::{IBootStep, iboot_stages, reconnect_after_ibss};
 use super::connection::confirm_restore_service;
 use super::events::{log_checkpoint, log_progress, operation_weights, record_message};
 use super::file_data::{FILE_DATA_BATCH, FileDataWriter, send_file_data};
@@ -8,6 +8,7 @@ use super::session::{acknowledge_final_status, finish_final_status, wait_for_res
 #[path = "restore/session.rs"]
 mod session_tests;
 use super::*;
+use crate::test_support::{boolean, data_field, info_mut, manifest_mut, number_field};
 
 #[test]
 fn reconnection_rechecks_hardware_and_security_before_sending_firmware() {
@@ -28,7 +29,7 @@ fn reconnection_rechecks_hardware_and_security_before_sending_firmware() {
 use crate::dfu;
 use crate::mux::Session;
 use crate::mux::{self, PacketTransport};
-use crate::test_mux::{self, version_packet};
+use crate::test_mux::{self, syn_ack, version_packet};
 use crate::test_support::{Scripted as Usb, payloads as bytes_on};
 use std::collections::{HashSet, VecDeque};
 use std::io::Cursor;
@@ -62,7 +63,7 @@ fn late_aea_key_requests_resume_a_blocked_image_without_replaying_file_bytes() {
             let port = u16::from_be_bytes(header[2..4].try_into()?);
             let seq = u32::from_be_bytes(header[4..8].try_into()?);
             if header[13] == 2 {
-                let mut reply = tcp_on(port, local, 0, 0x12, &[]);
+                let mut reply = syn_ack(port, local);
                 reply[30..32].copy_from_slice(&256u16.to_be_bytes());
                 self.input.push_back(reply);
             } else if header.len() > 20 && port == 1234 {
@@ -140,10 +141,7 @@ fn late_aea_key_requests_resume_a_blocked_image_without_replaying_file_bytes() {
             else {
                 panic!()
             };
-            writer.prefix = ImagePrefix::Public {
-                fcs,
-                key: Some(key),
-            };
+            writer.prefix = ImagePrefix::Public { fcs, key: Some(key) };
             writer.write_all(&vec![7; 512 * 1024])?;
             writer.finish()
         })();
@@ -152,16 +150,11 @@ fn late_aea_key_requests_resume_a_blocked_image_without_replaying_file_bytes() {
     let result = completed.recv_timeout(Duration::from_secs(5));
     session.cancel();
     worker.join().unwrap();
-    result
-        .expect("late key request stalled the image writer")
-        .unwrap();
+    result.expect("late key request stalled the image writer").unwrap();
     verify_file_data(&output, &[b"AE".as_slice(), &vec![7; 512 * 1024]].concat());
     let key = wire::receive(&mut bytes_on(&output, 23456).as_slice()).unwrap();
     let (_, expected_key) = public_fcs_fixture();
-    assert_eq!(
-        wire::get(&key, &["KeyData"]).unwrap().as_data().unwrap(),
-        expected_key
-    );
+    assert_eq!(data_field(&key, &["KeyData"]), expected_key);
 }
 
 #[test]
@@ -183,11 +176,7 @@ fn inline_key_replies_follow_the_complete_pending_file_frame() {
     let session = Session::new(usb).unwrap();
     let mut stream = session.connect(1234).unwrap();
     let mut data = Vec::new();
-    wire::send_binary(
-        &mut data,
-        &wire::dict([("FileData", Value::Data(vec![7; 123]))]),
-    )
-    .unwrap();
+    wire::send_binary(&mut data, &wire::dict([("FileData", Value::Data(vec![7; 123]))])).unwrap();
     stream.write_all(&data[..17]).unwrap();
     key_exchange(
         &mut stream,
@@ -249,10 +238,7 @@ fn transcript_write_or_flush_failure_does_not_block_final_status_acknowledgement
         let mut output = Vec::new();
         finish_final_status(&mut output, &status, || Ok(())).unwrap();
         let ack = wire::receive(&mut output.as_slice()).unwrap();
-        assert_eq!(
-            wire::string(&ack, &["MsgType"]).unwrap(),
-            "ReceivedFinalStatusMsg"
-        );
+        assert_eq!(wire::string(&ack, &["MsgType"]).unwrap(), "ReceivedFinalStatusMsg");
     }
     let mut log = Some(Vec::new());
     for _ in 0..2 {
@@ -268,24 +254,11 @@ fn transcript_write_or_flush_failure_does_not_block_final_status_acknowledgement
 #[test]
 fn data_ports_require_explicit_asr_ports_and_keep_all_bounds() {
     use super::data_type::DataType;
-    for kind in [
-        DataType::Asr,
-        DataType::RecoveryAsr,
-        DataType::Asset,
-        DataType::BuildIdentity,
-    ] {
-        for port in [
-            None,
-            Some(0u64.into()),
-            Some(23456u64.into()),
-            Some(65535u64.into()),
-        ] {
+    for kind in [DataType::Asr, DataType::RecoveryAsr, DataType::Asset, DataType::BuildIdentity] {
+        for port in [None, Some(0u64.into()), Some(23456u64.into()), Some(65535u64.into())] {
             let mut message = wire::dict([] as [(&str, Value); 0]);
             if let Some(port) = port {
-                message
-                    .as_dictionary_mut()
-                    .unwrap()
-                    .insert("DataPort".into(), port);
+                message.as_dictionary_mut().unwrap().insert("DataPort".into(), port);
             }
             let explicit = wire::data_port(&message, 0).unwrap();
             let required = matches!(kind, DataType::Asr | DataType::RecoveryAsr);
@@ -296,12 +269,7 @@ fn data_ports_require_explicit_asr_ports_and_keep_all_bounds() {
             }
             assert_eq!(kind.data_port(&message, true).is_ok(), explicit != 0);
         }
-        for port in [
-            (-1i64).into(),
-            65536u64.into(),
-            true.into(),
-            "invalid".into(),
-        ] {
+        for port in [(-1i64).into(), 65536u64.into(), true.into(), "invalid".into()] {
             let message = wire::dict([("DataPort", port)]);
             for asynchronous in [false, true] {
                 assert!(
@@ -311,11 +279,8 @@ fn data_ports_require_explicit_asr_ports_and_keep_all_bounds() {
             }
         }
         assert!(
-            kind.data_port(
-                &wire::dict([("DataPort", u64::from(RESTORED_PORT).into())]),
-                true
-            )
-            .is_err()
+            kind.data_port(&wire::dict([("DataPort", u64::from(RESTORED_PORT).into())]), true)
+                .is_err()
         );
     }
 }
@@ -330,7 +295,7 @@ fn round_trip(message: &Value, binary: bool) -> Value {
     wire::receive(&mut framed.as_slice()).unwrap()
 }
 
-fn j313_identity() -> Identity {
+pub(super) fn j313_identity() -> Identity {
     Identity::new(
         3,
         serde_json::from_str(include_str!("../fixtures/j313-26A434-iboot.json")).unwrap(),
@@ -338,8 +303,8 @@ fn j313_identity() -> Identity {
 }
 
 fn stage_transcript(id: &Identity, stage1: bool) -> Vec<String> {
-    iboot_stage(id, stage1)
-        .unwrap()
+    let [first, second] = iboot_stages(id).unwrap();
+    (if stage1 { first } else { second })
         .into_iter()
         .map(|step| match step {
             IBootStep::Component(name) => format!("upload {name}"),
@@ -439,11 +404,7 @@ fn j313_bootstrap_order_matches_macos_host_on_both_stages() {
         let steps = stage_transcript(&id, stage1);
         let names: Vec<_> = steps.iter().filter(|s| s.starts_with("upload ")).collect();
         let unique: HashSet<_> = names.iter().collect();
-        assert_eq!(
-            names.len(),
-            unique.len(),
-            "a priority component was sent twice"
-        );
+        assert_eq!(names.len(), unique.len(), "a priority component was sent twice");
         assert!(
             !steps
                 .iter()
@@ -456,14 +417,7 @@ fn j313_bootstrap_order_matches_macos_host_on_both_stages() {
 fn iboot_steps_depend_on_declared_types_instead_of_component_names() {
     let mut id = j313_identity();
     let before = [stage_transcript(&id, true), stage_transcript(&id, false)];
-    let entries = id
-        .value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Manifest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap();
+    let entries = manifest_mut(&mut id);
     let names = entries.keys().cloned().collect::<Vec<_>>();
     let mut renamed = std::collections::BTreeMap::new();
     for (index, name) in names.into_iter().enumerate() {
@@ -483,42 +437,18 @@ fn iboot_steps_depend_on_declared_types_instead_of_component_names() {
             .collect::<Vec<_>>();
         assert_eq!(stage_transcript(&id, stage1), expected);
     }
-    let entries = id
-        .value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Manifest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap();
-    let dcp = renamed["RestoreDCP"].clone();
-    entries
-        .get_mut(&dcp)
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("Img4PayloadType");
-    assert!(iboot_stage(&id, true).is_err());
+    let entries = manifest_mut(&mut id);
+    info_mut(entries.get_mut(&renamed["RestoreDCP"]).unwrap()).remove("Img4PayloadType");
+    assert!(iboot_stages(&id).is_err());
 }
 
 #[test]
 fn update_boot_args_are_repeated_without_enabling_reformat() {
     let mut id = j313_identity();
-    id.value.as_dictionary_mut().unwrap()["Info"]
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("RestoreBehavior".into(), "Update".into());
+    info_mut(&mut id.value).insert("RestoreBehavior".into(), "Update".into());
     for stage1 in [true, false] {
         let steps = stage_transcript(&id, stage1);
-        assert!(
-            steps
-                .iter()
-                .any(|s| s == "setenvnp boot-args rd=md0 -progress -restore")
-        );
+        assert!(steps.iter().any(|s| s == "setenvnp boot-args rd=md0 -progress -restore"));
         assert!(!steps.iter().any(|s| s.contains("reformat")));
     }
 }
@@ -527,10 +457,7 @@ fn update_boot_args_are_repeated_without_enabling_reformat() {
 fn restore_options_reject_unknown_or_malformed_behaviors() {
     let mut id = j313_identity();
     for value in ["".into(), "Unknown".into(), true.into()] {
-        id.value.as_dictionary_mut().unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap()
-            .insert("RestoreBehavior".into(), value);
+        info_mut(&mut id.value).insert("RestoreBehavior".into(), value);
         assert!(id.behavior().is_err());
         assert!(options(&id).is_err());
         assert!(boot_arguments(&id).is_err());
@@ -540,13 +467,9 @@ fn restore_options_reject_unknown_or_malformed_behaviors() {
 #[test]
 fn bootstrap_respects_stage_flags_and_defers_logo_until_present_dcp() {
     let mut id = j313_identity();
-    let manifest = id.value.as_dictionary_mut().unwrap()["Manifest"]
-        .as_dictionary_mut()
-        .unwrap();
+    let manifest = manifest_mut(&mut id);
     for name in ["RestoreANS", "RestoreDCP"] {
-        let info = manifest[name].as_dictionary_mut().unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap();
+        let info = info_mut(&mut manifest[name]);
         info.insert("IsLoadedByiBootStage1".into(), false.into());
         info.insert("IsLoadedByiBoot".into(), true.into());
     }
@@ -573,17 +496,10 @@ fn bootstrap_respects_stage_flags_and_defers_logo_until_present_dcp() {
             "bgcolor 0 0 0",
         ]
     );
-    id.value.as_dictionary_mut().unwrap()["Manifest"]
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("RestoreLogo");
-    assert!(
-        !stage_transcript(&id, false)
-            .iter()
-            .any(|s| s.contains("RestoreLogo")
-                || s.starts_with("setpicture")
-                || s.starts_with("bgcolor"))
-    );
+    manifest_mut(&mut id).remove("RestoreLogo");
+    assert!(!stage_transcript(&id, false).iter().any(|s| s.contains("RestoreLogo")
+        || s.starts_with("setpicture")
+        || s.starts_with("bgcolor")));
 }
 
 #[test]
@@ -603,10 +519,7 @@ fn signed_progress_survives_xml_and_binary_plist_framing() {
             assert!(output[0].message.contains("28"));
             assert_eq!(
                 event,
-                crate::progress::Event::OperationProgress {
-                    operation: 28,
-                    progress
-                }
+                crate::progress::Event::OperationProgress { operation: 28, progress }
             );
             assert!(validate_final_status(&received).is_err());
         }
@@ -658,21 +571,12 @@ fn optional_operation_weights_preserve_the_device_ids_without_blocking_restore()
         );
     }
     let mut missing = message.clone();
-    missing
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("OperationWeights");
+    missing.as_dictionary_mut().unwrap().remove("OperationWeights");
     assert!(operation_weights(&missing).is_none());
     assert!(log_progress(&missing, |_| {}).is_ok());
     for invalid in [true.into(), (-1i64).into(), "invalid".into()] {
         let mut malformed = message.clone();
-        malformed
-            .as_dictionary_mut()
-            .unwrap()
-            .get_mut("OperationWeights")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
+        crate::test_support::dictionary_field_mut(&mut malformed, "OperationWeights")
             .get_mut("operation_weights")
             .unwrap()
             .as_dictionary_mut()
@@ -687,13 +591,10 @@ fn optional_operation_weights_preserve_the_device_ids_without_blocking_restore()
 fn operation_weight_snapshots_preserve_completed_units_and_cap_them_to_the_weight() {
     let mut message: Value =
         serde_json::from_str(include_str!("../fixtures/restored-operation-weights.json")).unwrap();
-    message.as_dictionary_mut().unwrap()["OperationWeights"]
-        .as_dictionary_mut()
-        .unwrap()
-        .insert(
-            "operation_progresses".into(),
-            wire::dict([("id_13", 450u64.into()), ("id_18", 999u64.into())]),
-        );
+    crate::test_support::dictionary_field_mut(&mut message, "OperationWeights").insert(
+        "operation_progresses".into(),
+        wire::dict([("id_13", 450u64.into()), ("id_18", 999u64.into())]),
+    );
     for binary in [false, true] {
         let received = round_trip(&message, binary);
         let Some(crate::progress::Event::OperationWeights { progresses, .. }) =
@@ -709,9 +610,7 @@ fn operation_weight_snapshots_preserve_completed_units_and_cap_them_to_the_weigh
         wire::dict([("unknown_id", 1u64.into())]),
     ] {
         let mut malformed = message.clone();
-        malformed.as_dictionary_mut().unwrap()["OperationWeights"]
-            .as_dictionary_mut()
-            .unwrap()
+        crate::test_support::dictionary_field_mut(&mut malformed, "OperationWeights")
             .insert("operation_progresses".into(), value);
         assert!(operation_weights(&malformed).is_none());
         assert!(log_progress(&malformed, |_| {}).is_ok());
@@ -745,27 +644,16 @@ fn checkpoint_results_do_not_replace_final_restore_status() {
             let (event, _) = log_checkpoint(&checkpoint, |record| output.push(record)).unwrap();
             assert_eq!(
                 event,
-                crate::progress::Event::Checkpoint {
-                    name: "unknown".into(),
-                    complete,
-                }
+                crate::progress::Event::Checkpoint { name: "unknown".into(), complete }
             );
-            let output = output
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let output = output.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
             assert!(output.contains(if complete { "completed" } else { "started" }));
             assert!(output.contains(&format!("result={result}")));
             assert!(validate_final_status(&checkpoint).is_err());
         }
     }
-    let status = |code| {
-        wire::dict([
-            ("MsgType", "StatusMsg".into()),
-            ("Status", Value::Integer(code)),
-        ])
-    };
+    let status =
+        |code| wire::dict([("MsgType", "StatusMsg".into()), ("Status", Value::Integer(code))]);
     validate_final_status(&status(0u64.into())).unwrap();
     assert!(validate_final_status(&status(10u64.into())).is_err());
 }
@@ -790,11 +678,7 @@ fn checkpoint_log_preserves_step_and_device_diagnostics() {
             crate::logging::Level::Error
         ]
     );
-    let output = output
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let output = output.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
     for expected in [
         "test_step: completed; id=0x123, result=10",
         "test_step (0x123): test warning",
@@ -812,18 +696,12 @@ fn device_warnings_keep_their_text_and_level_for_every_checkpoint() {
         ("CHECKPOINT_NAME", "update_fdr_ean".into()),
         ("CHECKPOINT_RESULT", 0i64.into()),
         ("CHECKPOINT_COMPLETE", true.into()),
-        (
-            "CHECKPOINT_WARNING",
-            "update_fdr_ean missing data for eCfg.".into(),
-        ),
+        ("CHECKPOINT_WARNING", "update_fdr_ean missing data for eCfg.".into()),
     ]);
     let mut output = Vec::new();
     log_checkpoint(&checkpoint, |record| output.push(record)).unwrap();
     assert_eq!(output[1].level, Level::Warning);
-    assert_eq!(
-        output[1].message,
-        "update_fdr_ean (0x1504): update_fdr_ean missing data for eCfg."
-    );
+    assert_eq!(output[1].message, "update_fdr_ean (0x1504): update_fdr_ean missing data for eCfg.");
 
     for (key, value) in [
         ("CHECKPOINT_ID", 0x131au64.into()),
@@ -831,17 +709,11 @@ fn device_warnings_keep_their_text_and_level_for_every_checkpoint() {
         ("CHECKPOINT_RESULT", (-1i64).into()),
         ("CHECKPOINT_COMPLETE", false.into()),
         ("CHECKPOINT_ERROR", "FDR validation failed".into()),
-        (
-            "CHECKPOINT_WARNING",
-            "update_fdr_ean missing data for trst.".into(),
-        ),
+        ("CHECKPOINT_WARNING", "update_fdr_ean missing data for trst.".into()),
         ("CHECKPOINT_WARNING", "unrecognized FDR warning".into()),
     ] {
         let mut message = checkpoint.clone();
-        message
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(key.into(), value);
+        message.as_dictionary_mut().unwrap().insert(key.into(), value);
         let mut output = Vec::new();
         log_checkpoint(&message, |record| output.push(record)).unwrap();
         assert_eq!(output[1].level, Level::Warning, "{message:?}");
@@ -850,7 +722,7 @@ fn device_warnings_keep_their_text_and_level_for_every_checkpoint() {
             format!(
                 "{} (0x{:x}): {}",
                 wire::string(&message, &["CHECKPOINT_NAME"]).unwrap(),
-                wire::number(wire::get(&message, &["CHECKPOINT_ID"]).unwrap()).unwrap(),
+                number_field(&message, &["CHECKPOINT_ID"]),
                 wire::string(&message, &["CHECKPOINT_WARNING"]).unwrap(),
             )
         );
@@ -869,9 +741,7 @@ fn offline_ucrt_warns_even_when_checkpoints_and_final_status_report_success() {
     for checkpoint in &messages[..2] {
         assert!(log_checkpoint(checkpoint, |_| {}).unwrap().1);
         assert_eq!(
-            wire::get(checkpoint, &["CHECKPOINT_RESULT"])
-                .unwrap()
-                .as_signed_integer(),
+            wire::get(checkpoint, &["CHECKPOINT_RESULT"]).unwrap().as_signed_integer(),
             Some(0)
         );
     }
@@ -879,11 +749,7 @@ fn offline_ucrt_warns_even_when_checkpoints_and_final_status_report_success() {
     let mut output = Vec::new();
     finish_final_status(&mut output, status, || Ok(())).unwrap();
     assert_eq!(
-        wire::string(
-            &wire::receive(&mut output.as_slice()).unwrap(),
-            &["MsgType"]
-        )
-        .unwrap(),
+        wire::string(&wire::receive(&mut output.as_slice()).unwrap(), &["MsgType"]).unwrap(),
         "ReceivedFinalStatusMsg"
     );
 
@@ -895,15 +761,8 @@ fn offline_ucrt_warns_even_when_checkpoints_and_final_status_report_success() {
         ("CHECKPOINT_RESULT", (-1i64).into(), true),
     ] {
         let mut checkpoint = original.clone();
-        checkpoint
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(key.into(), value);
-        assert_eq!(
-            log_checkpoint(&checkpoint, |_| {}).unwrap().1,
-            expected,
-            "{checkpoint:?}"
-        );
+        checkpoint.as_dictionary_mut().unwrap().insert(key.into(), value);
+        assert_eq!(log_checkpoint(&checkpoint, |_| {}).unwrap().1, expected, "{checkpoint:?}");
     }
     let healthy = wire::dict([
         ("CHECKPOINT_ID", 1u64.into()),
@@ -922,19 +781,14 @@ fn offline_ucrt_warns_even_when_checkpoints_and_final_status_report_success() {
 
 #[test]
 fn malformed_checkpoints_are_still_rejected() {
-    let checkpoint = wire::dict([
-        ("CHECKPOINT_ID", 0x123u64.into()),
-        ("CHECKPOINT_RESULT", 10i64.into()),
-    ]);
+    let checkpoint =
+        wire::dict([("CHECKPOINT_ID", 0x123u64.into()), ("CHECKPOINT_RESULT", 10i64.into())]);
     for key in ["CHECKPOINT_ID", "CHECKPOINT_RESULT"] {
         let mut missing = checkpoint.clone();
         missing.as_dictionary_mut().unwrap().remove(key);
         assert!(log_checkpoint(&missing, |_| {}).is_err());
         let mut malformed = checkpoint.clone();
-        malformed
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(key.into(), true.into());
+        malformed.as_dictionary_mut().unwrap().insert(key.into(), true.into());
         assert!(log_checkpoint(&malformed, |_| {}).is_err());
     }
 }
@@ -966,17 +820,10 @@ fn bootx_failure_preserves_the_usb_error_if_the_service_is_missing_or_wrong() {
         "restore service chip mismatch",
         "restore service board mismatch",
     ] {
-        let error = confirm_restore_service(Some(bootx_error()), || {
-            Err::<(), _>(anyhow::anyhow!(failure))
-        })
-        .unwrap_err();
-        assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .raw_os_error(),
-            Some(2)
-        );
+        let error =
+            confirm_restore_service(Some(bootx_error()), || Err::<(), _>(anyhow::anyhow!(failure)))
+                .unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(2));
         let message = format!("{error:#}");
         for text in [failure, "bootx", "0x2200a0", "re-enter DFU"] {
             assert!(message.contains(text), "{message}");
@@ -1024,20 +871,9 @@ fn ibss_missing_recovery_preserves_the_reset_failure() {
     })
     .unwrap_err();
     assert!(error.is::<dfu::ResetFailure>());
-    assert_eq!(
-        error
-            .downcast_ref::<std::io::Error>()
-            .unwrap()
-            .raw_os_error(),
-        Some(2)
-    );
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(2));
     let message = format!("{error:#}");
-    for text in [
-        "re-enter DFU",
-        "did not reconnect",
-        "uploading iBSS",
-        "0x22000c",
-    ] {
+    for text in ["re-enter DFU", "did not reconnect", "uploading iBSS", "0x22000c"] {
         assert!(message.contains(text), "{message}");
     }
 }
@@ -1062,10 +898,9 @@ fn ibss_success_preserves_the_expected_mode_and_connection_error() {
         })
         .unwrap();
     }
-    let error = reconnect_after_ibss(Ok(()), None, |_| {
-        Err::<(), _>(anyhow::anyhow!("connection failed"))
-    })
-    .unwrap_err();
+    let error =
+        reconnect_after_ibss(Ok(()), None, |_| Err::<(), _>(anyhow::anyhow!("connection failed")))
+            .unwrap_err();
     assert_eq!(error.to_string(), "connection failed");
     assert!(!error.is::<dfu::ResetFailure>());
 }
@@ -1097,13 +932,10 @@ impl PacketTransport for FileDataUsb {
         let port = u16::from_be_bytes(tcp[2..4].try_into()?);
         let seq = u32::from_be_bytes(tcp[4..8].try_into()?);
         if tcp[13] == 2 {
-            self.input.push_back(tcp_on(port, local, 0, 0x12, &[]));
+            self.input.push_back(syn_ack(port, local));
         } else if tcp.len() > 20 {
             self.data_packets += 1;
-            ensure!(
-                self.fail_at != Some(self.data_packets),
-                "simulated USB failure"
-            );
+            ensure!(self.fail_at != Some(self.data_packets), "simulated USB failure");
             if !self.delay.is_zero() {
                 thread::sleep(self.delay);
             }
@@ -1142,13 +974,10 @@ fn verify_file_data(output: &Arc<Mutex<Vec<Vec<u8>>>>, image: &[u8]) -> usize {
     let mut frames = 0;
     loop {
         let message = wire::receive(&mut input).unwrap();
-        if crate::test_support::boolean(&message, &["FileDataDone"]) {
+        if boolean(&message, &["FileDataDone"]) {
             break;
         }
-        let data = wire::get(&message, &["FileData"])
-            .unwrap()
-            .as_data()
-            .unwrap();
+        let data = data_field(&message, &["FileData"]);
         assert!(!data.is_empty() && data.len() <= 8192);
         assert_eq!(data, &image[offset..offset + data.len()]);
         offset += data.len();
@@ -1186,26 +1015,16 @@ fn file_data_batches_preserve_frames_flush_tails_and_finish_once() {
 
 #[test]
 fn file_data_coalesces_batch_tails_without_changing_frames_or_progress_total() {
-    let image: Vec<u8> = (0..2 * 1024 * 1024 + 123)
-        .map(|i| (i % 251) as u8)
-        .collect();
+    let image: Vec<u8> = (0..2 * 1024 * 1024 + 123).map(|i| (i % 251) as u8).collect();
     let (session, output) = file_data_session(Duration::ZERO, None);
     let mut stream = session.connect(1234).unwrap();
     let assets = net::AssetClient::default();
-    let mut writer = FileDataWriter::new(
-        &mut stream,
-        &session,
-        &assets,
-        "test",
-        Some(image.len() as u64),
-    );
+    let mut writer =
+        FileDataWriter::new(&mut stream, &session, &assets, "test", Some(image.len() as u64));
     writer.write_all(&image).unwrap();
     assert!(!writer.pending.is_empty());
     assert!(writer.pending.len() < FILE_DATA_BATCH);
-    assert_eq!(
-        writer.progress.completed() + writer.pending_payload,
-        image.len() as u64
-    );
+    assert_eq!(writer.progress.completed() + writer.pending_payload, image.len() as u64);
     assert!(writer.pending_payload <= writer.pending.len() as u64);
     writer.flush().unwrap();
     assert!(writer.pending.is_empty());
@@ -1234,18 +1053,8 @@ fn file_data_coalesces_batch_tails_without_changing_frames_or_progress_total() {
     }
     // Only the immediately delivered prefix, the final tail and FileDataDone
     // may be short. Intermediate buffer boundaries create no extra USB calls.
-    assert_eq!(
-        packets
-            .iter()
-            .filter(|&&n| n < crate::mux::MAX_PAYLOAD)
-            .count(),
-        3
-    );
-    assert!(
-        packets[1..packets.len() - 2]
-            .iter()
-            .all(|&n| n == crate::mux::MAX_PAYLOAD)
-    );
+    assert_eq!(packets.iter().filter(|&&n| n < crate::mux::MAX_PAYLOAD).count(), 3);
+    assert!(packets[1..packets.len() - 2].iter().all(|&n| n == crate::mux::MAX_PAYLOAD));
 }
 
 #[test]
@@ -1260,13 +1069,7 @@ fn aea_key_request_flushes_retained_plist_tail_before_reading_request() {
     request_packet[30..32].copy_from_slice(&u16::MAX.to_be_bytes());
     let output = Arc::new(Mutex::new(Vec::new()));
     let session = Session::new(Usb {
-        input: vec![
-            version_packet(),
-            handshake,
-            request_packet,
-            tcp_on(23456, 2, 0, 0x12, &[]),
-        ]
-        .into(),
+        input: vec![version_packet(), handshake, request_packet, syn_ack(23456, 2)].into(),
         output: output.clone(),
     })
     .unwrap();
@@ -1284,20 +1087,13 @@ fn aea_key_request_flushes_retained_plist_tail_before_reading_request() {
     // Reject an unrelated request after flushing, so the test observes exactly
     // where a real key exchange starts without mocking the asset client.
     let error = writer.write_all(b"tail").unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("unexpected AEA data type StatusMsg")
-    );
+    assert!(error.to_string().contains("unexpected AEA data type StatusMsg"));
     assert!(writer.pending.is_empty());
     assert_eq!(writer.progress.completed(), image.len() as u64 + 4);
     let mut expected = Vec::new();
     for block in image.chunks(8192).chain([b"tail".as_slice()]) {
-        wire::send_binary(
-            &mut expected,
-            &wire::dict([("FileData", Value::Data(block.to_vec()))]),
-        )
-        .unwrap();
+        wire::send_binary(&mut expected, &wire::dict([("FileData", Value::Data(block.to_vec()))]))
+            .unwrap();
     }
     assert_eq!(bytes_on(&output, 1234), expected);
     let count = output.lock().unwrap().len();
@@ -1324,11 +1120,7 @@ fn file_data_failed_batch_is_not_replayed_or_followed_by_done() {
         assert!(writer.finish().is_err());
         assert_eq!(output.lock().unwrap().len(), count);
         let bytes = bytes_on(&output, 1234);
-        assert!(
-            !bytes
-                .windows(b"FileDataDone".len())
-                .any(|part| part == b"FileDataDone")
-        );
+        assert!(!bytes.windows(b"FileDataDone".len()).any(|part| part == b"FileDataDone"));
     }
 }
 
@@ -1399,14 +1191,13 @@ fn file_data_throughput() {
 
 #[test]
 fn recorded_final_status_does_not_advertise_socket_eof_on_raw_usb_mux() {
-    let captured: Value = serde_json::from_str(include_str!(
-        "../fixtures/restored-final-status-26A434.json"
-    ))
-    .unwrap();
+    let captured: Value =
+        serde_json::from_str(include_str!("../fixtures/restored-final-status-26A434.json"))
+            .unwrap();
     validate_final_status(&captured).unwrap();
     let output = Arc::new(Mutex::new(vec![]));
     let session = Session::new(Usb {
-        input: vec![version_packet(), tcp_on(RESTORED_PORT, 1, 0, 0x12, &[])].into(),
+        input: vec![version_packet(), syn_ack(RESTORED_PORT, 1)].into(),
         output: output.clone(),
     })
     .unwrap();
@@ -1481,12 +1272,8 @@ fn successful_final_status_requires_workers_and_acknowledgement() {
         wire::dict([("MsgType", "ReceivedFinalStatusMsg".into())])
     );
     assert!(
-        finish_final_status(
-            &mut std::io::Cursor::new(&mut [0u8; 0][..]),
-            &status,
-            || Ok(())
-        )
-        .is_err()
+        finish_final_status(&mut std::io::Cursor::new(&mut [0u8; 0][..]), &status, || Ok(()))
+            .is_err()
     );
 }
 
@@ -1496,7 +1283,7 @@ fn final_ack_waits_for_peer_close_and_drains_trailing_bytes_without_fin() {
     let session = Session::new(Usb {
         input: vec![
             version_packet(),
-            tcp_on(RESTORED_PORT, 1, 0, 0x12, &[]),
+            syn_ack(RESTORED_PORT, 1),
             tcp_on(RESTORED_PORT, 1, 1, 0x10, b"tail"),
             tcp_on(RESTORED_PORT, 1, 5, 0x04, &[]),
         ]
@@ -1540,7 +1327,7 @@ fn restore_close_requires_peer_close_or_physical_usb_removal() {
     }
     for removed in [false, true] {
         let session = Session::new(ClosingUsb {
-            input: vec![version_packet(), tcp_on(RESTORED_PORT, 1, 0, 0x12, &[])].into(),
+            input: vec![version_packet(), syn_ack(RESTORED_PORT, 1)].into(),
             removed,
         })
         .unwrap();
@@ -1580,10 +1367,7 @@ fn aea_fragmented_prefix_collects_metadata_before_caching_a_key() {
     for chunk in prefix[2..].chunks(7) {
         writer.write_all(chunk).unwrap();
     }
-    assert!(matches!(
-        writer.prefix,
-        ImagePrefix::Public { key: None, .. }
-    ));
+    assert!(matches!(writer.prefix, ImagePrefix::Public { key: None, .. }));
     assert_eq!(writer.key_requests, 0);
     writer.finish().unwrap();
     verify_file_data(&output, &prefix);
@@ -1628,8 +1412,8 @@ fn aea_public_key_reply_is_bound_to_one_image_transfer() {
             version_packet(),
             tcp(0, 0x12, &[]),
             tcp(1, 0x10, &frames),
-            tcp_on(23457, 2, 0, 0x12, &[]),
-            tcp_on(23456, 3, 0, 0x12, &[]),
+            syn_ack(23457, 2),
+            syn_ack(23456, 3),
         ]
         .into(),
         output: output.clone(),
@@ -1646,18 +1430,12 @@ fn aea_public_key_reply_is_bound_to_one_image_transfer() {
     else {
         panic!("fixture has no public FCS metadata")
     };
-    writer.prefix = ImagePrefix::Public {
-        fcs,
-        key: Some(key),
-    };
+    writer.prefix = ImagePrefix::Public { fcs, key: Some(key) };
     // A second channel receives the queued requests while the file continues.
     let _other = session.connect(23457).unwrap();
     writer.write_all(&prefix[2..]).unwrap();
     assert_eq!(writer.key_requests, 2);
-    assert!(matches!(
-        writer.prefix,
-        ImagePrefix::Public { key: Some(_), .. }
-    ));
+    assert!(matches!(writer.prefix, ImagePrefix::Public { key: Some(_), .. }));
     let mut input = Cursor::new(bytes_on(&output, 1234));
     assert_eq!(
         wire::get(&wire::receive(&mut input).unwrap(), &["FileData"])
@@ -1675,14 +1453,8 @@ fn aea_public_key_reply_is_bound_to_one_image_transfer() {
     );
     for input in [&mut input, &mut Cursor::new(bytes_on(&output, 23456))] {
         let reply = wire::receive(&mut *input).unwrap();
-        assert_eq!(
-            wire::string(&reply, &["KeySource"]).unwrap(),
-            "LocalUnwrapped"
-        );
-        assert_eq!(
-            wire::get(&reply, &["KeyData"]).unwrap().as_data().unwrap(),
-            key
-        );
+        assert_eq!(wire::string(&reply, &["KeySource"]).unwrap(), "LocalUnwrapped");
+        assert_eq!(data_field(&reply, &["KeyData"]), key);
         assert_eq!(input.position(), input.get_ref().len() as u64);
     }
     let next_image = FileDataWriter::new(&mut stream, &session, &assets, "test", None);
@@ -1692,10 +1464,7 @@ fn aea_public_key_reply_is_bound_to_one_image_transfer() {
 #[test]
 fn aea_async_asset_replies_use_the_requested_ports_and_image_transfer_continues() {
     let mut frames = Vec::new();
-    for (kind, port) in [
-        ("URLAsset", 23456u64),
-        ("StreamedImageDecryptionKey", 23457),
-    ] {
+    for (kind, port) in [("URLAsset", 23456u64), ("StreamedImageDecryptionKey", 23457)] {
         wire::send_binary(
             &mut frames,
             &wire::dict([
@@ -1712,8 +1481,8 @@ fn aea_async_asset_replies_use_the_requested_ports_and_image_transfer_continues(
             version_packet(),
             tcp(0, 0x12, &[]),
             tcp(1, 0x10, &frames),
-            tcp_on(23456, 2, 0, 0x12, &[]),
-            tcp_on(23457, 3, 0, 0x12, &[]),
+            syn_ack(23456, 2),
+            syn_ack(23457, 3),
         ]
         .into(),
         output: output.clone(),
@@ -1724,11 +1493,8 @@ fn aea_async_asset_replies_use_the_requested_ports_and_image_transfer_continues(
     let mut writer = FileDataWriter::new(&mut stream, &session, &assets, "test", None);
     // The AEA prefix has already been sent when these requests arrive.
     let prefix = b"AEA1already transferred prefix";
-    wire::send_binary(
-        writer.stream,
-        &wire::dict([("FileData", Value::Data(prefix.to_vec()))]),
-    )
-    .unwrap();
+    wire::send_binary(writer.stream, &wire::dict([("FileData", Value::Data(prefix.to_vec()))]))
+        .unwrap();
     writer.prefix = ImagePrefix::Aea;
     writer.progress.advance(prefix.len() as u64);
     let responses = [
@@ -1736,10 +1502,7 @@ fn aea_async_asset_replies_use_the_requested_ports_and_image_transfer_continues(
             ("ResponseStatus", 200u64.into()),
             ("ResponseBody", Value::Data(vec![1, 2, 3])),
         ]),
-        wire::dict([
-            ("KeySource", "Remote".into()),
-            ("KeyData", Value::Data(vec![4, 5, 6])),
-        ]),
+        wire::dict([("KeySource", "Remote".into()), ("KeyData", Value::Data(vec![4, 5, 6]))]),
     ];
     let mut count = 0;
     key_exchange(
@@ -1775,18 +1538,9 @@ fn aea_async_asset_replies_use_the_requested_ports_and_image_transfer_continues(
     let mut input = Cursor::new(bytes_on(&output, 1234));
     for expected in [prefix.as_slice(), b"remaining archive bytes"] {
         let message = wire::receive(&mut input).unwrap();
-        assert_eq!(
-            wire::get(&message, &["FileData"])
-                .unwrap()
-                .as_data()
-                .unwrap(),
-            expected
-        );
+        assert_eq!(data_field(&message, &["FileData"]), expected);
     }
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut input).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert!(boolean(&wire::receive(&mut input).unwrap(), &["FileDataDone"]));
     assert_eq!(input.position(), input.get_ref().len() as u64);
 }
 
@@ -1800,15 +1554,10 @@ fn aea_rejects_unrelated_or_invalid_async_requests_before_replying() {
         ("StreamedImageDecryptionKey", Some(65536u64.into())),
         ("StreamedImageDecryptionKey", Some(true.into())),
     ] {
-        let mut request = wire::dict([
-            ("MsgType", "AsyncDataRequestMsg".into()),
-            ("DataType", kind.into()),
-        ]);
+        let mut request =
+            wire::dict([("MsgType", "AsyncDataRequestMsg".into()), ("DataType", kind.into())]);
         if let Some(port) = port {
-            request
-                .as_dictionary_mut()
-                .unwrap()
-                .insert("DataPort".into(), port);
+            request.as_dictionary_mut().unwrap().insert("DataPort".into(), port);
         }
         let mut frame = Vec::new();
         wire::send(&mut frame, &request).unwrap();

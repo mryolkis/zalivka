@@ -1,4 +1,5 @@
 //! One-way UTF-8 log forwarding from a UAC helper to its original caller.
+use super::super::check_win32;
 use crate::logging::Record;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -38,11 +39,7 @@ impl LogPipe {
                 ptr::null(),
             )
         };
-        ensure!(
-            handle != INVALID_HANDLE_VALUE,
-            "Creating UAC log pipe: {}",
-            io::Error::last_os_error()
-        );
+        check_win32(handle != INVALID_HANDLE_VALUE, "Creating UAC log pipe")?;
         let pipe = unsafe { File::from_raw_handle(handle) };
         if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), ptr::null_mut()) } == 0 {
             let error = io::Error::last_os_error();
@@ -76,19 +73,21 @@ impl LogPipe {
                 }
                 Err(error) => return Err(error).context("Reading UAC journal"),
             };
-            self.pending.extend_from_slice(&buffer[..size]);
-            while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<_> = self.pending.drain(..=end).collect();
-                ensure!(line.len() <= 65536, "UAC log record too long");
-                let line =
-                    std::str::from_utf8(&line).context("UAC journal contains invalid UTF-8")?;
-                // Only records are accepted; helper output cannot change worker state.
+            for part in buffer[..size].split_inclusive(|&byte| byte == b'\n') {
+                self.pending.extend_from_slice(part);
+                ensure!(self.pending.len() <= 65536, "UAC log record too long");
+                if !part.ends_with(b"\n") {
+                    continue;
+                }
+                let line = std::str::from_utf8(&self.pending)
+                    .context("UAC journal contains invalid UTF-8")?;
+                // Only records are accepted. Helper output cannot change worker state.
                 let record =
                     Record::parse_json(line.trim_end()).context("Invalid UAC log record")?;
+                self.pending.clear();
                 self.received = true;
                 publish(record);
             }
-            ensure!(self.pending.len() <= 65536, "UAC log record too long");
         }
         Ok(())
     }

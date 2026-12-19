@@ -15,9 +15,7 @@ pub(crate) fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
 }
 
 fn absolute_env(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+    std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
 fn base_directory(xdg: &str, fallback: &str) -> Option<PathBuf> {
@@ -31,10 +29,8 @@ fn base_directory(xdg: &str, fallback: &str) -> Option<PathBuf> {
 
 /// Root shared by firmware cache, diagnostic logs and USB driver backups.
 pub fn app_directory() -> Result<PathBuf> {
-    let root = base_directory("XDG_CACHE_HOME", ".cache").map_or_else(
-        || std::env::current_dir().map(|path| path.join(".cache")),
-        Ok,
-    )?;
+    let root = base_directory("XDG_CACHE_HOME", ".cache")
+        .map_or_else(|| std::env::current_dir().map(|path| path.join(".cache")), Ok)?;
     Ok(root.join("zalivka"))
 }
 

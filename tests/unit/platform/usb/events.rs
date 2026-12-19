@@ -41,10 +41,7 @@ fn device_changes_are_drained_and_the_next_notification_wakes_the_caller() {
     assert!(!poll_changes(&mut events, &waker));
     events.pending.push_back(());
     events.waker.take().unwrap().wake();
-    assert_eq!(
-        notifications.0.load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(notifications.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(poll_changes(&mut events, &waker));
 }
 
@@ -58,10 +55,7 @@ fn device_event_storms_yield_and_schedule_the_remaining_events() {
     };
     assert!(poll_changes(&mut events, &waker));
     assert_eq!(events.pending.len(), 36);
-    assert_eq!(
-        notifications.0.load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(notifications.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(poll_changes(&mut events, &waker));
     assert!(events.pending.is_empty());
 }

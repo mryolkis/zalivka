@@ -13,26 +13,17 @@ pub(crate) struct Negotiate {
 
 impl Negotiate {
     pub(crate) fn new(scheme: &str, proxy_host: &str) -> Result<Self> {
-        ensure!(
-            matches!(scheme, "Negotiate" | "NTLM"),
-            "unsupported GSSAPI proxy scheme"
-        );
-        let target = Name::new(
-            format!("HTTP@{proxy_host}").as_bytes(),
-            Some(GSS_NT_HOSTBASED_SERVICE),
-        )
-        .context("creating GSSAPI proxy service name")?;
+        ensure!(matches!(scheme, "Negotiate" | "NTLM"), "unsupported GSSAPI proxy scheme");
+        let target =
+            Name::new(format!("HTTP@{proxy_host}").as_bytes(), Some(GSS_NT_HOSTBASED_SERVICE))
+                .context("creating GSSAPI proxy service name")?;
         let mechanism = if scheme == "NTLM" {
             // GSS-NTLMSSP, if installed, provides the standard NTLM mechanism.
             Oid::from_slice(b"\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a")
         } else {
             GSS_MECH_SPNEGO
         };
-        crate::log!(
-            Debug,
-            "proxy:auth",
-            "GSSAPI {scheme}; SPN=HTTP/{proxy_host}; current user"
-        );
+        crate::log!(Debug, "proxy:auth", "GSSAPI {scheme}; SPN=HTTP/{proxy_host}; current user");
         Ok(Self {
             context: ClientCtx::new(None, target, CtxFlags::GSS_C_MUTUAL_FLAG, Some(mechanism)),
         })

@@ -10,7 +10,8 @@ use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::{
     Win32::Devices::DeviceAndDriverInstallation::{
         CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
-        CM_Get_Device_Interface_ListW, CR_BUFFER_SMALL, CR_SUCCESS,
+        CM_Get_Device_Interface_ListW, CR_BUFFER_SMALL, CR_SUCCESS, HDEVINFO,
+        SetupDiDestroyDeviceInfoList,
     },
     Win32::{Foundation::HANDLE, System::IO::OVERLAPPED},
     core::GUID,
@@ -28,17 +29,36 @@ type Ioctl = unsafe extern "system" fn(
     *mut OVERLAPPED,
 ) -> i32;
 
+/// Simulate a failed DeviceIoControl call without touching a device.
+#[cfg(test)]
+unsafe extern "system" fn failed_ioctl<const ERROR: u32>(
+    _: HANDLE,
+    _: u32,
+    _: *const c_void,
+    _: u32,
+    _: *mut c_void,
+    _: u32,
+    _: *mut u32,
+    _: *mut OVERLAPPED,
+) -> i32 {
+    // SAFETY: this sets the error code on the calling thread only.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(ERROR) };
+    0
+}
+
+/// Capture the thread's last error before another Windows call can overwrite it.
+fn check_win32(success: bool, operation: &str) -> Result<()> {
+    ensure!(success, "{operation}: {}", std::io::Error::last_os_error());
+    Ok(())
+}
+
 /// Own a SetupAPI set, including its associated device and driver information.
-struct DeviceInfoSet(windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+struct DeviceInfoSet(HDEVINFO);
 
 impl Drop for DeviceInfoSet {
     fn drop(&mut self) {
         // SAFETY: this wrapper owns the set returned by SetupAPI.
-        unsafe {
-            windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupDiDestroyDeviceInfoList(
-                self.0,
-            )
-        };
+        unsafe { SetupDiDestroyDeviceInfoList(self.0) };
     }
 }
 
@@ -80,11 +100,7 @@ pub(crate) fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
 pub(crate) fn windows_directory() -> Result<PathBuf> {
     let mut buffer = [0u16; 32768];
     let len = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    ensure!(
-        len > 0 && len < buffer.len(),
-        "Could not locate the Windows directory: {}",
-        std::io::Error::last_os_error()
-    );
+    check_win32(len > 0 && len < buffer.len(), "Could not locate the Windows directory")?;
     Ok(OsString::from_wide(&buffer[..len]).into())
 }
 
@@ -94,15 +110,11 @@ fn interface_paths(
     instance: Option<&OsStr>,
     max_length: u32,
 ) -> Result<Vec<Vec<u16>>> {
-    let instance = instance.map(|s| s.encode_wide().collect::<Vec<_>>());
+    let instance = instance.map(wide);
     ensure!(
-        instance.as_ref().is_none_or(|s| !s.contains(&0)),
+        instance.as_ref().is_none_or(|s| !s[..s.len() - 1].contains(&0)),
         "invalid USB instance ID"
     );
-    let instance = instance.map(|mut s| {
-        s.push(0);
-        s
-    });
     let instance = instance.as_ref().map_or(ptr::null(), |s| s.as_ptr());
     for _ in 0..3 {
         let mut len = 0;
@@ -133,10 +145,7 @@ fn interface_paths(
         if status == CR_BUFFER_SMALL {
             continue;
         }
-        ensure!(
-            status == CR_SUCCESS,
-            "reading USB paths (CONFIGRET {status:#x})"
-        );
+        ensure!(status == CR_SUCCESS, "reading USB paths (CONFIGRET {status:#x})");
         ensure!(buffer.last() == Some(&0), "unterminated USB path list");
         return Ok(buffer
             .split(|c| *c == 0)

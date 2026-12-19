@@ -19,25 +19,46 @@ fn options(value: &serde_json::Value) -> Options {
 }
 
 #[test]
+fn stored_segments_borrow_input_without_allocating_a_decode_buffer() {
+    let stored = b"uncompressed";
+    let mut output = Vec::new();
+    let bytes = decompress(b'e', stored, stored.len(), &mut output).unwrap().unwrap();
+    assert!(std::ptr::eq(bytes, stored.as_slice()));
+    assert_eq!(output.capacity(), 0);
+}
+
+#[test]
+fn local_key_inputs_are_exclusive_and_bounded_before_verification() {
+    let key = "aB".repeat(32);
+    let options = Options::from_inputs(Some(&key), None, false).unwrap();
+    assert_eq!(options.key, Some([0xab; 32]));
+    assert!(!options.online);
+    assert!(Options::from_inputs(Some("ab"), None, false).is_err());
+    assert!(Options::from_inputs(Some("gg"), None, false).is_err());
+
+    let pem = tempfile::NamedTempFile::new().unwrap();
+    let path = Some(pem.path());
+    assert!(Options::from_inputs(Some(&key), path, true).is_err());
+    pem.as_file().set_len(64 * 1024).unwrap();
+    let options = Options::from_inputs(None, path, true).unwrap();
+    assert_eq!(options.private_key.unwrap().len(), 64 * 1024);
+    assert!(options.online);
+    pem.as_file().set_len(64 * 1024 + 1).unwrap();
+    let error = Options::from_inputs(None, path, false).err().unwrap();
+    assert_eq!(error.to_string(), "AEA private key exceeds 64 KiB");
+}
+
+#[test]
 fn independent_c_codec_and_python_crypto_vectors_verify_across_clusters() {
     let value = vectors();
-    let expected = STANDARD
-        .decode(value["plaintext"].as_str().unwrap())
-        .unwrap();
+    let expected = STANDARD.decode(value["plaintext"].as_str().unwrap()).unwrap();
     for vector in value["vectors"].as_array().unwrap() {
-        let bytes = STANDARD
-            .decode(vector["archive"].as_str().unwrap())
-            .unwrap();
+        let bytes = STANDARD.decode(vector["archive"].as_str().unwrap()).unwrap();
         let mut output = Vec::new();
-        let report = verify(
-            &mut bytes.as_slice(),
-            bytes.len() as u64,
-            &options(&value),
-            |data| {
-                output.extend_from_slice(data);
-                Ok(())
-            },
-        )
+        let report = verify(&mut bytes.as_slice(), bytes.len() as u64, &options(&value), |data| {
+            output.extend_from_slice(data);
+            Ok(())
+        })
         .unwrap();
         assert!(report.integrity_verified, "{vector}");
         assert_eq!(report.plaintext_bytes, expected.len() as u64);
@@ -56,80 +77,42 @@ fn independent_c_codec_and_python_crypto_vectors_verify_across_clusters() {
 #[test]
 fn every_aea_authentication_layer_and_plaintext_checksum_are_enforced() {
     let value = vectors();
-    let bytes = STANDARD
-        .decode(value["vectors"][1]["archive"].as_str().unwrap())
-        .unwrap();
+    let bytes = STANDARD.decode(value["vectors"][1]["archive"].as_str().unwrap()).unwrap();
     for offset in [12, 44, 76, 124, 156, 236, 268, 300, bytes.len() - 1] {
         let mut corrupt = bytes.clone();
         corrupt[offset] ^= 1;
         assert!(
-            verify(
-                &mut corrupt.as_slice(),
-                corrupt.len() as u64,
-                &options(&value),
-                |_| Ok(())
-            )
-            .is_err(),
+            verify(&mut corrupt.as_slice(), corrupt.len() as u64, &options(&value), |_| Ok(()))
+                .is_err(),
             "offset {offset}"
         );
     }
     let mut wrong_key = options(&value);
     wrong_key.key.as_mut().unwrap()[0] ^= 1;
-    assert!(
-        verify(
-            &mut bytes.as_slice(),
-            bytes.len() as u64,
-            &wrong_key,
-            |_| Ok(())
-        )
-        .is_err()
-    );
-    let bad = STANDARD
-        .decode(value["bad_checksum"].as_str().unwrap())
-        .unwrap();
-    let error = verify(
-        &mut bad.as_slice(),
-        bad.len() as u64,
-        &options(&value),
-        |_| Ok(()),
-    )
-    .unwrap_err();
+    assert!(verify(&mut bytes.as_slice(), bytes.len() as u64, &wrong_key, |_| Ok(())).is_err());
+    let bad = STANDARD.decode(value["bad_checksum"].as_str().unwrap()).unwrap();
+    let error =
+        verify(&mut bad.as_slice(), bad.len() as u64, &options(&value), |_| Ok(())).unwrap_err();
     assert!(format!("{error:#}").contains("checksum mismatch"));
     for size in [0, 4, 11, 155, 156, 200, bytes.len() - 1] {
         assert!(
-            verify(
-                &mut &bytes[..size],
-                bytes.len() as u64,
-                &options(&value),
-                |_| Ok(())
-            )
-            .is_err(),
+            verify(&mut &bytes[..size], bytes.len() as u64, &options(&value), |_| Ok(())).is_err(),
             "size {size}"
         );
     }
     assert!(
-        verify(
-            &mut bytes.as_slice(),
-            bytes.len() as u64 + 1,
-            &options(&value),
-            |_| Ok(())
-        )
-        .is_err()
+        verify(&mut bytes.as_slice(), bytes.len() as u64 + 1, &options(&value), |_| Ok(()))
+            .is_err()
     );
 }
 
 #[test]
 fn offline_mode_reports_missing_keys_without_claiming_authenticated_content() {
     let value = vectors();
-    let bytes = STANDARD
-        .decode(value["vectors"][0]["archive"].as_str().unwrap())
-        .unwrap();
-    let report = verify(
-        &mut bytes.as_slice(),
-        bytes.len() as u64,
-        &Options::default(),
-        |_| panic!("no key means no plaintext"),
-    )
+    let bytes = STANDARD.decode(value["vectors"][0]["archive"].as_str().unwrap()).unwrap();
+    let report = verify(&mut bytes.as_slice(), bytes.len() as u64, &Options::default(), |_| {
+        panic!("no key means no plaintext")
+    })
     .unwrap();
     assert!(!report.integrity_verified && !report.content_verified);
     assert!(report.skipped_reason.unwrap().contains("offline"));
@@ -145,26 +128,16 @@ fn fragmented_reads_and_callback_failures_preserve_errors() {
         }
     }
     let value = vectors();
-    let bytes = STANDARD
-        .decode(value["vectors"][1]["archive"].as_str().unwrap())
-        .unwrap();
+    let bytes = STANDARD.decode(value["vectors"][1]["archive"].as_str().unwrap()).unwrap();
     let mut reader = Fragmented(Cursor::new(bytes.clone()));
     assert!(
-        verify(
-            &mut reader,
-            bytes.len() as u64,
-            &options(&value),
-            |_| Ok(())
-        )
-        .unwrap()
-        .content_verified
+        verify(&mut reader, bytes.len() as u64, &options(&value), |_| Ok(()))
+            .unwrap()
+            .content_verified
     );
-    let error = verify(
-        &mut bytes.as_slice(),
-        bytes.len() as u64,
-        &options(&value),
-        |_| anyhow::bail!("consumer failed"),
-    )
+    let error = verify(&mut bytes.as_slice(), bytes.len() as u64, &options(&value), |_| {
+        anyhow::bail!("consumer failed")
+    })
     .unwrap_err();
     assert!(error.to_string().contains("consumer failed"));
 }
@@ -204,14 +177,8 @@ fn real_apple_fcs_and_first_lzfse_segment_match_the_reference_tools() {
     );
     assert!(result.is_err());
     assert_eq!(outputs.len(), 1);
-    assert_eq!(
-        outputs[0].0,
-        expected["plaintext_segment_bytes"].as_u64().unwrap() as usize
-    );
-    assert_eq!(
-        outputs[0].1,
-        expected["plaintext_segment_sha256"].as_str().unwrap()
-    );
+    assert_eq!(outputs[0].0, expected["plaintext_segment_bytes"].as_u64().unwrap() as usize);
+    assert_eq!(outputs[0].1, expected["plaintext_segment_sha256"].as_str().unwrap());
 }
 
 #[test]
@@ -229,9 +196,7 @@ fn murmur_64_bit_seed_matches_go_reference_for_blocks_and_every_tail_length() {
 #[test]
 fn authenticated_aea_headers_cannot_request_unbounded_allocations() {
     let value = vectors();
-    let bytes = STANDARD
-        .decode(value["vectors"][0]["archive"].as_str().unwrap())
-        .unwrap();
+    let bytes = STANDARD.decode(value["vectors"][0]["archive"].as_str().unwrap()).unwrap();
     let opts = options(&value);
     for (offset, number, expected) in [
         (16, 0u32, "segment size"),

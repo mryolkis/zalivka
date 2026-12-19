@@ -1,5 +1,8 @@
 use super::*;
-use crate::{img4, test_support::Ftab};
+use crate::{
+    img4,
+    test_support::{ftab, uarp},
+};
 use sha2::{Digest, Sha256, Sha384};
 use std::io::{self, Cursor};
 
@@ -16,10 +19,7 @@ fn bundle_digests_survive_fragmented_streaming_and_reject_corrupted_payloads() {
         ("Digest", plist::Value::Data(digest.clone())),
     ]);
     let requirements = EntryDigests {
-        components: HashSet::from([ComponentDigest {
-            tag: None,
-            expected: digest,
-        }]),
+        components: HashSet::from([ComponentDigest { tag: None, expected: digest }]),
     };
     for corrupt in [false, true] {
         let mut value = bundle.clone();
@@ -39,6 +39,7 @@ fn bundle_digests_survive_fragmented_streaming_and_reject_corrupted_payloads() {
             "arbitrary.plist",
             bytes.len() as u64,
             &mut [0; 64],
+            &aea::Options::default(),
         );
         assert_eq!(result.is_ok(), !corrupt);
     }
@@ -59,16 +60,14 @@ fn a_valid_outer_digest_does_not_hide_a_corrupt_bundle_payload() {
         let bytes = wire::xml(&value).unwrap();
         let expected = Sha256::digest(&bytes).to_vec();
         let requirements = EntryDigests {
-            components: HashSet::from([ComponentDigest {
-                tag: None,
-                expected,
-            }]),
+            components: HashSet::from([ComponentDigest { tag: None, expected }]),
         };
         let result = requirements.verify(
             &mut bytes.as_slice(),
             "bundle.plist",
             bytes.len() as u64,
             &mut [0; 64],
+            &aea::Options::default(),
         );
         let prepared = firmware::verify_plist_bundle(&bytes);
         assert_eq!(result.is_ok(), prepared.is_ok(), "corrupt={corrupt}");
@@ -96,19 +95,15 @@ impl Seek for Fragmented<'_> {
 #[test]
 fn fragmented_reads_and_interrupts_preserve_container_and_retagged_digests() {
     let payload = vec![0x35; 8193];
-    let mut header = [0; 48];
-    header[32..36].copy_from_slice(b"rkos");
-    header[36..40].copy_from_slice(b"ftab");
-    let ftab = Ftab {
-        header,
-        entries: vec![(*b"rkos", payload.clone(), 0)],
-    }
-    .encode();
+    let ftab = ftab(b"rkos", &[(*b"rkos", &payload, 0)]);
     let mut fields = img4::element(0x16, b"IM4P");
     fields.extend(img4::element(0x16, b"krnl"));
     fields.extend(img4::element(0x16, b"test"));
     fields.extend(img4::element(4, &payload));
     let kernel = img4::element(0x30, &fields);
+    let actual = img4::payload_type(&kernel);
+    assert_eq!(DigestInput::file_inputs(actual, actual).count(), 1);
+    assert_eq!(DigestInput::file_inputs(actual, Some(*b"rkrn")).count(), 2);
     let mut retagged = kernel.clone();
     let offset = img4::type_offset(&kernel).unwrap();
     retagged[offset..offset + 4].copy_from_slice(b"rkrn");
@@ -119,10 +114,7 @@ fn fragmented_reads_and_interrupts_preserve_container_and_retagged_digests() {
     ] {
         let requirements = EntryDigests {
             components: HashSet::from([
-                ComponentDigest {
-                    tag,
-                    expected: digest,
-                },
+                ComponentDigest { tag, expected: digest },
                 ComponentDigest {
                     tag: None,
                     expected: Sha384::digest(bytes).to_vec(),
@@ -134,7 +126,13 @@ fn fragmented_reads_and_interrupts_preserve_container_and_retagged_digests() {
             interrupted: false,
         };
         let result = requirements
-            .verify(&mut reader, "image", bytes.len() as u64, &mut [0; 1024])
+            .verify(
+                &mut reader,
+                "image",
+                bytes.len() as u64,
+                &mut [0; 1024],
+                &aea::Options::default(),
+            )
             .unwrap();
         assert_eq!(reader.data.position(), bytes.len() as u64);
         assert_eq!(result.digests, 2);
@@ -146,63 +144,32 @@ fn fragmented_reads_and_interrupts_preserve_container_and_retagged_digests() {
 fn truncated_entries_and_read_failures_keep_the_entry_name_and_io_cause() {
     let requirements = EntryDigests::default();
     let error = requirements
-        .verify(&mut b"short".as_slice(), "missing.dmg", 10, &mut [0; 64])
+        .verify(&mut b"short".as_slice(), "missing.dmg", 10, &mut [0; 64], &aea::Options::default())
         .err()
         .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("truncated ZIP entry missing.dmg")
-    );
+    assert!(error.to_string().contains("truncated ZIP entry missing.dmg"));
 
     struct Failed;
     impl Read for Failed {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "read denied",
-            ))
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "read denied"))
         }
     }
     let error = requirements
-        .verify(&mut Failed, "blocked.dmg", 10, &mut [0; 64])
+        .verify(&mut Failed, "blocked.dmg", 10, &mut [0; 64], &aea::Options::default())
         .err()
         .unwrap();
     assert!(error.to_string().contains("blocked.dmg"));
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
-    );
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
 }
 
 #[test]
 fn streamed_verification_matches_full_verification_for_nested_late_ftab() {
     let payload = vec![0x35; 1024];
-    let mut header = [0; 48];
-    header[36..40].copy_from_slice(b"ftab");
-    let inner = Ftab {
-        header,
-        entries: vec![(*b"rkos", payload.clone(), 0)],
-    }
-    .encode();
-    let bytes = Ftab {
-        header,
-        entries: vec![
-            (*b"PAD0", vec![7; 3 * 1024 * 1024], 0),
-            (*b"FIRM", inner.clone(), 0),
-        ],
-    }
-    .encode();
-    let offset = 84 + 3 * 1024 * 1024;
-    let mut uarp = vec![0; offset + inner.len()];
-    uarp[..4].copy_from_slice(&3u32.to_be_bytes());
-    uarp[4..8].copy_from_slice(&44u32.to_be_bytes());
-    uarp[36..40].copy_from_slice(&44u32.to_be_bytes());
-    uarp[40..44].copy_from_slice(&40u32.to_be_bytes());
-    uarp[44..48].copy_from_slice(&40u32.to_be_bytes());
-    uarp[76..80].copy_from_slice(&(offset as u32).to_be_bytes());
-    uarp[80..84].copy_from_slice(&(inner.len() as u32).to_be_bytes());
-    uarp[offset..].copy_from_slice(&inner);
+    let inner = ftab(&[0; 4], &[(*b"rkos", &payload, 0)]);
+    let padding = vec![7; 3 * 1024 * 1024];
+    let bytes = ftab(&[0; 4], &[(*b"PAD0", &padding, 0), (*b"FIRM", &inner, 0)]);
+    let uarp = uarp(3, 84 + padding.len(), &inner);
     for bytes in [bytes, uarp] {
         let mut index = Fragmented {
             data: Cursor::new(bytes.as_slice()),
@@ -213,21 +180,29 @@ fn streamed_verification_matches_full_verification_for_nested_late_ftab() {
             firmware::payload_ranges(&bytes, bytes.len() as u64).unwrap()
         );
         let expected = Sha256::digest(&payload).to_vec();
-        let full = DigestInput::variants(&bytes, bytes.len() as u64, None).unwrap();
-        verify_component_digest(full, |input| input.matches(&bytes, &expected)).unwrap();
+        assert!(crate::ipsw::digest::matches_component(&bytes, None, &expected).unwrap());
         let requirements = EntryDigests {
-            components: HashSet::from([ComponentDigest {
-                tag: None,
-                expected,
-            }]),
+            components: HashSet::from([
+                ComponentDigest { tag: None, expected },
+                ComponentDigest {
+                    tag: None,
+                    expected: Sha384::digest(&payload).to_vec(),
+                },
+                ComponentDigest {
+                    tag: None,
+                    expected: Sha256::digest(&inner).to_vec(),
+                },
+            ]),
         };
-        requirements
+        let report = requirements
             .verify(
                 &mut bytes.as_slice(),
                 "valid-nested.ftab",
                 bytes.len() as u64,
                 &mut vec![0; 2 * 1024 * 1024],
+                &aea::Options::default(),
             )
             .unwrap();
+        assert_eq!(report.digests, 3);
     }
 }

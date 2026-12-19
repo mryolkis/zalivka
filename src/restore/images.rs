@@ -50,10 +50,7 @@ pub(super) fn bootability(ipsw: &mut Ipsw, out: &mut impl Write) -> Result<()> {
     ensure!(!entries.is_empty(), "IPSW has no BootabilityBundle");
     for (header, path, size) in entries {
         out.write_all(&header)?;
-        ensure!(
-            ipsw.stream(&path, out)? == size,
-            "truncated Bootability entry"
-        );
+        ensure!(ipsw.stream(&path, out)? == size, "truncated Bootability entry");
     }
     cpio_header(out, "TRAILER!!!", 0, 0)
 }
@@ -70,14 +67,23 @@ pub fn cpio_header(out: &mut impl Write, name: &str, mode: u32, size: u64) -> Re
         1,
         namesize = name.len() + 1
     );
-    ensure!(
-        header.len() == 76 && !name.contains('\0'),
-        "invalid CPIO header"
-    );
+    ensure!(header.len() == 76 && !name.contains('\0'), "invalid CPIO header");
     out.write_all(header.as_bytes())?;
     out.write_all(name.as_bytes())?;
     out.write_all(&[0])?;
     Ok(())
+}
+
+fn string_argument<'a>(message: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    wire::optional(message, &["Arguments", key])?
+        .map(|value| value.as_string().with_context(|| format!("invalid Arguments.{key}")))
+        .transpose()
+}
+
+pub(super) fn optional_name<'a>(message: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    let name = string_argument(message, key)?;
+    ensure!(name != Some(""), "invalid Arguments.{key}");
+    Ok(name)
 }
 
 pub(super) fn boot_object_path(id: &Identity, name: &str, message: &Value) -> Result<String> {
@@ -85,32 +91,14 @@ pub(super) fn boot_object_path(id: &Identity, name: &str, message: &Value) -> Re
         "__RestoreVersion__" => "RestoreVersion.plist".into(),
         "__SystemVersion__" => "SystemVersion.plist".into(),
         "__GlobalManifest__" => {
-            let variant = match wire::optional(message, &["Arguments", "Variant"])? {
-                Some(value) => value
-                    .as_string()
-                    .filter(|value| !value.is_empty())
-                    .context("invalid Arguments.Variant")?,
+            let variant = match optional_name(message, "Variant")? {
+                Some(variant) => variant,
                 None => wire::string(&id.value, &["Info", "MacOSVariant"])?,
             };
             let class = wire::string(&id.value, &["Info", "DeviceClass"])?;
-            // These optional fields select an AP ticket without a suffix when
-            // omitted. A present value with the wrong type is still an error.
-            let prefix = wire::optional(message, &["Arguments", "GlobalManifestPrefix"])?
-                .map(|value| {
-                    value
-                        .as_string()
-                        .context("invalid Arguments.GlobalManifestPrefix")
-                })
-                .transpose()?
-                .unwrap_or("apticket");
-            let suffix = wire::optional(message, &["Arguments", "GlobalManifestSuffix"])?
-                .map(|value| {
-                    value
-                        .as_string()
-                        .context("invalid Arguments.GlobalManifestSuffix")
-                })
-                .transpose()?
-                .unwrap_or("");
+            // Prefix and suffix may be explicitly empty, unlike image names.
+            let prefix = string_argument(message, "GlobalManifestPrefix")?.unwrap_or("apticket");
+            let suffix = string_argument(message, "GlobalManifestSuffix")?.unwrap_or("");
             format!("Firmware/Manifests/restore/{variant}/{prefix}.{class}{suffix}.im4m")
         }
         component => id.path(component)?.into(),
@@ -129,24 +117,13 @@ pub(super) fn image_data(
     let (list, image_type, key) = match kind {
         "FUDData" => ("FUDImageList", "IsFUDFirmware", "FUDImageData"),
         "EANData" => ("EANImageList", "IsEarlyAccessFirmware", "EANData"),
-        _ => (
-            "ImageList",
-            wire::string(message, &["Arguments", "ImageType"])?,
-            "ImageData",
-        ),
+        _ => ("ImageList", wire::string(message, &["Arguments", "ImageType"])?, "ImageData"),
     };
-    let want_list = wire::optional_boolean(message, &["Arguments", list])?.unwrap_or(false);
-    let image_name = wire::optional(message, &["Arguments", "ImageName"])?
-        .map(|value| {
-            value
-                .as_string()
-                .filter(|value| !value.is_empty())
-                .context("invalid Arguments.ImageName")
-        })
-        .transpose()?;
+    let want_list = wire::flag(message, &["Arguments", list])?;
+    let image_name = optional_name(message, "ImageName")?;
     let mut names = Vec::new();
     for (name, entry) in id.manifest()? {
-        if wire::optional_boolean(entry, &["Info", image_type])?.unwrap_or(false) {
+        if wire::flag(entry, &["Info", image_type])? {
             names.push(name.as_str());
         }
     }
@@ -157,35 +134,26 @@ pub(super) fn image_data(
         )]));
     }
     if let Some(name) = image_name {
-        ensure!(
-            names.contains(&name),
-            "requested image does not match {image_type}"
-        );
+        ensure!(names.contains(&name), "requested image does not match {image_type}");
         return Ok(wire::dict([
             (key, Value::Data(ipsw.personalized(id, name, ticket)?)),
             ("ImageName", name.into()),
         ]));
     }
-    Ok(wire::dict([(
-        key,
-        Value::Dictionary(personalized_images(ipsw, id, ticket, names.into_iter())?),
-    )]))
+    Ok(wire::dict([(key, personalized_images(ipsw, id, ticket, names)?)]))
 }
 
-pub(super) fn personalized_images<'a>(
+pub(super) fn personalized_images(
     ipsw: &mut Ipsw,
     id: &Identity,
     ticket: &Value,
-    names: impl Iterator<Item = &'a str>,
-) -> Result<Dictionary> {
-    names
-        .map(|name| {
-            Ok((
-                name.to_owned(),
-                Value::Data(ipsw.personalized(id, name, ticket)?),
-            ))
-        })
-        .collect()
+    names: Vec<&str>,
+) -> Result<Value> {
+    let mut images = Dictionary::new();
+    for name in names {
+        images.insert(name.into(), Value::Data(ipsw.personalized(id, name, ticket)?));
+    }
+    Ok(Value::Dictionary(images))
 }
 
 pub(super) fn nor_data(
@@ -199,11 +167,9 @@ pub(super) fn nor_data(
     let iboot = id.component_by_type(b"ibot")?;
     let mut names = Vec::new();
     for (name, entry) in id.manifest()? {
-        let primary =
-            wire::optional_boolean(entry, &["Info", "IsFirmwarePayload"])?.unwrap_or(false);
-        let secondary = wire::optional_boolean(entry, &["Info", "IsSecondaryFirmwarePayload"])?
-            .unwrap_or(false);
-        let loaded = wire::optional_boolean(entry, &["Info", "IsLoadedByiBoot"])?.unwrap_or(false);
+        let primary = wire::flag(entry, &["Info", "IsFirmwarePayload"])?;
+        let secondary = wire::flag(entry, &["Info", "IsSecondaryFirmwarePayload"])?;
+        let loaded = wire::flag(entry, &["Info", "IsLoadedByiBoot"])?;
         if (primary || (secondary && loaded)) && name != llb && Some(name.as_str()) != restore_sep {
             names.push(name.as_str());
         }
@@ -211,7 +177,7 @@ pub(super) fn nor_data(
     names.sort_by_key(|n| Some(*n) != iboot);
     let flash_v1 = wire::optional(message, &["Arguments", "FlashVersion1"])?.is_some();
     let images = if flash_v1 {
-        Value::Dictionary(personalized_images(ipsw, id, ticket, names.into_iter())?)
+        personalized_images(ipsw, id, ticket, names)?
     } else {
         Value::Array(
             names
@@ -221,22 +187,16 @@ pub(super) fn nor_data(
         )
     };
     let mut d = Dictionary::new();
-    d.insert(
-        "LlbImageData".into(),
-        Value::Data(ipsw.personalized(id, llb, ticket)?),
-    );
+    d.insert("LlbImageData".into(), Value::Data(ipsw.personalized(id, llb, ticket)?));
     d.insert("NorImageData".into(), images);
     // SepStage1 (stg1) is also requested as a dedicated SEP patch image.
-    for (tag, key) in [
-        (b"rsep", "RestoreSEPImageData"),
-        (b"sepi", "SEPImageData"),
-        (b"stg1", "SEPPatchImageData"),
+    for (component, key) in [
+        (restore_sep, "RestoreSEPImageData"),
+        (id.component_by_type(b"sepi")?, "SEPImageData"),
+        (id.component_by_type(b"stg1")?, "SEPPatchImageData"),
     ] {
-        if let Some(name) = id.component_by_type(tag)? {
-            d.insert(
-                key.into(),
-                Value::Data(ipsw.personalized(id, name, ticket)?),
-            );
+        if let Some(name) = component {
+            d.insert(key.into(), Value::Data(ipsw.personalized(id, name, ticket)?));
         }
     }
     Ok(Value::Dictionary(d))

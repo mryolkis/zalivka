@@ -23,22 +23,38 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub(crate) const APPLE_VENDOR: u16 = 0x05ac;
-pub(crate) const MUX_INTERFACE: (u8, u8, u8) = (0xff, 0xfe, 2);
+pub(crate) const KIS_PID: u16 = 0x1881;
+const MUX_INTERFACE: (u8, u8, u8) = (0xff, 0xfe, 2);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn recovery_devices() -> Result<impl Iterator<Item = (nusb::DeviceInfo, Mode)>> {
+// KIS exposes DFU through a separate debug transport.
+pub(crate) fn recovery_mode(pid: u16) -> Option<Mode> {
+    match pid {
+        KIS_PID => Some(Mode::Dfu),
+        _ => Mode::from_pid(pid),
+    }
+}
+
+pub(crate) fn is_restore_product(pid: u16) -> bool {
+    pid == 0x12ac || recovery_mode(pid).is_some()
+}
+
+pub(crate) fn mux_interfaces(device: &nusb::DeviceInfo) -> impl Iterator<Item = u8> {
+    device
+        .interfaces()
+        .filter(|i| (i.class(), i.subclass(), i.protocol()) == MUX_INTERFACE)
+        .map(|i| i.interface_number())
+}
+
+pub(crate) fn apple_devices() -> Result<impl Iterator<Item = nusb::DeviceInfo>> {
     Ok(nusb::list_devices()
         .wait()
         .context("enumerating USB devices")?
-        .filter(|usb| usb.vendor_id() == APPLE_VENDOR)
-        .filter_map(|usb| {
-            let mode = if usb.product_id() == 0x1881 {
-                Some(Mode::Dfu)
-            } else {
-                Mode::from_pid(usb.product_id())
-            };
-            mode.map(|mode| (usb, mode))
-        }))
+        .filter(|device| device.vendor_id() == APPLE_VENDOR))
+}
+
+fn recovery_devices() -> Result<impl Iterator<Item = (nusb::DeviceInfo, Mode)>> {
+    Ok(apple_devices()?.filter_map(|usb| recovery_mode(usb.product_id()).map(|mode| (usb, mode))))
 }
 
 fn serial_number(device: &Device) -> Result<String> {
@@ -46,9 +62,7 @@ fn serial_number(device: &Device) -> Result<String> {
         .device_descriptor()
         .serial_number_string_index()
         .context("device has no serial descriptor")?;
-    Ok(device
-        .get_string_descriptor(index, 0x0409, TIMEOUT)
-        .wait()?)
+    Ok(device.get_string_descriptor(index, 0x0409, TIMEOUT).wait()?)
 }
 
 /// A disappearing neighbour must not prevent opening the requested ECID.
@@ -194,7 +208,7 @@ impl RecoveryUsb {
     }
     pub fn open(ecid: u64) -> Result<Self> {
         let devices = recovery_devices()?.map(|(usb, mode)| {
-            let cached = (usb.product_id() != 0x1881)
+            let cached = (usb.product_id() != KIS_PID)
                 .then(|| usb.serial_number())
                 .flatten()
                 .and_then(|serial| DeviceInfo::parse(serial, mode).ok())
@@ -221,7 +235,7 @@ impl RecoveryUsb {
             .open()
             .wait()
             .context("opening Apple USB device; check permissions and driver")?;
-        if usb.product_id() == 0x1881 {
+        if usb.product_id() == KIS_PID {
             let mut kis = kis::Kis::open(&device, &usb)?;
             let info = kis.info()?;
             return Ok(Self {
@@ -348,10 +362,7 @@ impl RecoveryTransport for RecoveryUsb {
             // before a device-wide reset. This connection ends at the reset;
             // the boot stage opens the re-enumerated device separately.
             #[cfg(target_os = "macos")]
-            drop(std::mem::replace(
-                &mut self.connection,
-                RecoveryConnection::Closed,
-            ));
+            drop(std::mem::replace(&mut self.connection, RecoveryConnection::Closed));
             self.device.reset().wait().context("USB reset")
         }
     }
@@ -360,7 +371,7 @@ impl RecoveryTransport for RecoveryUsb {
 pub fn detect() -> Result<Vec<DeviceInfo>> {
     crate::log!(Trace, "usb:detect", "Scanning for Apple USB devices");
     let out = collect_devices(recovery_devices()?.map(|(usb, mode)| {
-        if usb.product_id() == 0x1881 {
+        if usb.product_id() == KIS_PID {
             return Ok(RecoveryUsb::open_candidate(usb, mode)?.info);
         }
         let serial = if let Some(s) = usb.serial_number() {
@@ -401,22 +412,14 @@ pub(crate) struct MuxUsb {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl MuxUsb {
     pub(crate) fn candidates() -> Result<Vec<nusb::DeviceInfo>> {
-        Ok(nusb::list_devices()
-            .wait()?
-            .filter(|d| {
-                d.vendor_id() == APPLE_VENDOR
-                    && Mode::from_pid(d.product_id()).is_none()
-                    && d.product_id() != 0x1881
-            })
+        Ok(apple_devices()?
+            .filter(|d| recovery_mode(d.product_id()).is_none())
             .collect())
     }
 
     pub(crate) fn open(info: &nusb::DeviceInfo) -> Result<Self> {
         let device = info.open().wait()?;
-        let active = device
-            .active_configuration()
-            .ok()
-            .map(|c| c.configuration_value());
+        let active = device.active_configuration().ok().map(|c| c.configuration_value());
         let selected = mux_interface(&device)?;
         if active != Some(selected.configuration) {
             device.set_configuration(selected.configuration).wait().context("selecting USB multiplex configuration (Windows requires an active WinUSB configuration)")?;
@@ -486,12 +489,8 @@ pub fn is_device_removal(error: &anyhow::Error) -> bool {
                 ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_NO_SUCH_DEVICE,
             };
             error.raw_os_error().is_some_and(|code| {
-                [
-                    ERROR_DEVICE_NOT_CONNECTED,
-                    ERROR_DEV_NOT_EXIST,
-                    ERROR_NO_SUCH_DEVICE,
-                ]
-                .contains(&(code as u32))
+                [ERROR_DEVICE_NOT_CONNECTED, ERROR_DEV_NOT_EXIST, ERROR_NO_SUCH_DEVICE]
+                    .contains(&(code as u32))
             })
         }) {
             return true;

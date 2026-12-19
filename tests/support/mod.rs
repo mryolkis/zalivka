@@ -2,36 +2,115 @@
 use crate::wire;
 use anyhow::Result;
 use plist::Value;
+use std::io::{self, Cursor, Read, Write};
+
+/// Model a bidirectional stream, optionally limiting each read to one fragment.
+pub(crate) struct Duplex {
+    input: Cursor<Vec<u8>>,
+    pub output: Vec<u8>,
+    fragment: usize,
+}
+
+impl Duplex {
+    pub(crate) fn new(input: impl Into<Vec<u8>>) -> Self {
+        Self {
+            input: Cursor::new(input.into()),
+            output: Vec::new(),
+            fragment: usize::MAX,
+        }
+    }
+
+    pub(crate) fn fragmented(input: Vec<u8>, fragment: usize) -> Self {
+        Self { fragment, ..Self::new(input) }
+    }
+}
+
+impl Read for Duplex {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = out.len().min(self.fragment);
+        self.input.read(&mut out[..n])
+    }
+}
+
+impl Write for Duplex {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.output.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn dictionary_field_mut<'a>(
+    value: &'a mut Value,
+    key: &str,
+) -> &'a mut plist::Dictionary {
+    value.as_dictionary_mut().unwrap()[key].as_dictionary_mut().unwrap()
+}
+
+pub(crate) fn manifest_mut(id: &mut crate::ipsw::Identity) -> &mut plist::Dictionary {
+    dictionary_field_mut(&mut id.value, "Manifest")
+}
+
+pub(crate) fn info_mut(value: &mut Value) -> &mut plist::Dictionary {
+    dictionary_field_mut(value, "Info")
+}
+
+pub(crate) const UPDATER_NAMES: [&str; 8] = [
+    "SE",
+    "AppleTCON",
+    "PS190",
+    "Rose",
+    "T200",
+    "Centauri",
+    "Cryptex1",
+    "FutureController",
+];
+
+#[track_caller]
+pub(crate) fn data_field<'a>(value: &'a Value, path: &[&str]) -> &'a [u8] {
+    wire::get(value, path).unwrap().as_data().expect("expected plist data")
+}
+
+#[track_caller]
+pub(crate) fn number_field(value: &Value, path: &[&str]) -> u64 {
+    wire::number(wire::get(value, path).unwrap()).unwrap()
+}
 
 pub(crate) fn boolean(value: &Value, path: &[&str]) -> bool {
-    wire::get(value, path)
-        .ok()
-        .and_then(Value::as_boolean)
-        .unwrap_or(false)
+    wire::get(value, path).ok().and_then(Value::as_boolean).unwrap_or(false)
 }
 
-pub(crate) struct Ftab {
-    pub header: [u8; 48],
-    pub entries: Vec<([u8; 4], Vec<u8>, u32)>,
-}
-
-impl Ftab {
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut output = self.header.to_vec();
-        output[40..44].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        output.resize(48 + self.entries.len() * 16, 0);
-        for (i, (tag, data, padding)) in self.entries.iter().enumerate() {
-            let offset = u32::try_from(output.len()).unwrap();
-            let size = u32::try_from(data.len()).unwrap();
-            let position = 48 + i * 16;
-            output[position..position + 4].copy_from_slice(tag);
-            output[position + 4..position + 8].copy_from_slice(&offset.to_le_bytes());
-            output[position + 8..position + 12].copy_from_slice(&size.to_le_bytes());
-            output[position + 12..position + 16].copy_from_slice(&padding.to_le_bytes());
-            output.extend_from_slice(data);
-        }
-        output
+pub(crate) fn ftab(kind: &[u8; 4], entries: &[([u8; 4], &[u8], u32)]) -> Vec<u8> {
+    let mut output = vec![0; 48 + entries.len() * 16];
+    output[32..36].copy_from_slice(kind);
+    output[36..40].copy_from_slice(b"ftab");
+    output[40..44].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (i, (tag, data, padding)) in entries.iter().enumerate() {
+        let offset = u32::try_from(output.len()).unwrap();
+        let size = u32::try_from(data.len()).unwrap();
+        let position = 48 + i * 16;
+        output[position..position + 4].copy_from_slice(tag);
+        output[position + 4..position + 8].copy_from_slice(&offset.to_le_bytes());
+        output[position + 8..position + 12].copy_from_slice(&size.to_le_bytes());
+        output[position + 12..position + 16].copy_from_slice(&padding.to_le_bytes());
+        output.extend_from_slice(data);
     }
+    output
+}
+
+pub(crate) fn uarp(version: u32, offset: usize, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; offset + payload.len()];
+    bytes[..4].copy_from_slice(&version.to_be_bytes());
+    bytes[4..8].copy_from_slice(&44u32.to_be_bytes());
+    bytes[36..40].copy_from_slice(&44u32.to_be_bytes());
+    bytes[40..44].copy_from_slice(&40u32.to_be_bytes());
+    bytes[44..48].copy_from_slice(&40u32.to_be_bytes());
+    bytes[76..80].copy_from_slice(&(offset as u32).to_be_bytes());
+    bytes[80..84].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    bytes[offset..].copy_from_slice(payload);
+    bytes
 }
 
 /// A normal IPSW fixture; malformed XML, ZIP64 and directory tests build their
@@ -76,10 +155,12 @@ pub(crate) fn corrupt_crc(path: &std::path::Path, name: &str) {
     std::fs::write(path, bytes).unwrap();
 }
 
+pub(crate) type PacketLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
 /// A finite packet script: an unexpected read fails instead of hanging a test.
 pub(crate) struct Scripted {
     pub input: std::collections::VecDeque<Vec<u8>>,
-    pub output: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    pub output: PacketLog,
 }
 
 impl crate::mux::PacketTransport for Scripted {
@@ -95,9 +176,7 @@ impl crate::mux::PacketTransport for Scripted {
     }
 }
 
-pub(crate) fn scripted(
-    packets: Vec<Vec<u8>>,
-) -> (Scripted, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+pub(crate) fn scripted(packets: Vec<Vec<u8>>) -> (Scripted, PacketLog) {
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     (
         Scripted {
@@ -108,10 +187,7 @@ pub(crate) fn scripted(
     )
 }
 
-pub(crate) fn payloads(
-    output: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    port: u16,
-) -> Vec<u8> {
+pub(crate) fn payloads(output: &PacketLog, port: u16) -> Vec<u8> {
     let mut data = Vec::new();
     for bytes in output.lock().unwrap().iter() {
         if u32::from_be_bytes(bytes[..4].try_into().unwrap()) != 6 {

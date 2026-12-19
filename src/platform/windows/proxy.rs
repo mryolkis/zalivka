@@ -1,7 +1,8 @@
 //! Resolve the current user's Windows proxy settings, including PAC and WPAD.
-//! https://learn.microsoft.com/windows/win32/winhttp/setting-wininet-proxy-configurations-in-winhttp
+//! <https://learn.microsoft.com/windows/win32/winhttp/setting-wininet-proxy-configurations-in-winhttp>
+use super::check_win32;
 use super::wide;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{cell::RefCell, ffi::c_void, ptr::null};
 use ureq::{Proxy, http::Uri};
 use windows_sys::Win32::{
@@ -78,25 +79,14 @@ fn string(pointer: *const u16) -> String {
 impl Session {
     fn open() -> Result<Self> {
         let handle = unsafe {
-            WinHttpOpen(
-                wide("zalivka").as_ptr(),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                null(),
-                null(),
-                0,
-            )
+            WinHttpOpen(wide("zalivka").as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0)
         };
-        ensure!(
-            !handle.is_null(),
-            "opening Windows proxy resolver: {}",
-            std::io::Error::last_os_error()
-        );
+        check_win32(!handle.is_null(), "opening Windows proxy resolver")?;
         let session = Self(handle);
-        ensure!(
+        check_win32(
             unsafe { WinHttpSetTimeouts(session.0, 30_000, 30_000, 30_000, 30_000) } != 0,
-            "setting Windows proxy resolver timeouts: {}",
-            std::io::Error::last_os_error()
-        );
+            "setting Windows proxy resolver timeouts",
+        )?;
         Ok(session)
     }
 
@@ -173,11 +163,7 @@ pub(crate) fn for_url(uri: &Uri) -> Result<Option<Option<Proxy>>> {
             match auto_proxy(uri, config.0.fAutoDetect != 0, &pac) {
                 Ok(proxy) => return Ok(Some(proxy)),
                 Err(error) if !manual.is_empty() => {
-                    crate::log!(
-                        Warning,
-                        "proxy:pac",
-                        "PAC/WPAD: {error:#}; using manual proxy"
-                    );
+                    crate::log!(Warning, "proxy:pac", "PAC/WPAD: {error:#}; using manual proxy");
                 }
                 // "Automatically detect" is commonly enabled without a WPAD
                 // server. Only absence of discovery permits normal fallback.
@@ -200,11 +186,10 @@ pub(crate) fn for_url(uri: &Uri) -> Result<Option<Option<Proxy>>> {
         }
     }
     let mut info = ProxyInfo(WINHTTP_PROXY_INFO::default());
-    ensure!(
+    check_win32(
         unsafe { WinHttpGetDefaultProxyConfiguration(&mut info.0) } != 0,
-        "reading Windows WinHTTP proxy settings: {}",
-        std::io::Error::last_os_error()
-    );
+        "reading Windows WinHTTP proxy settings",
+    )?;
     if info.0.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY {
         return info.proxy(uri).map(Some);
     }

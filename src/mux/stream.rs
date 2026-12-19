@@ -1,9 +1,9 @@
 //! Per-service reads, bounded writes, ACK waiting and transfer accounting.
-use super::{ACK, MAX_PAYLOAD, RST, Session, State, WRITE_BATCH, yield_link};
+use super::{ACK, Link, MAX_PAYLOAD, RST, Session, State, WRITE_BATCH, yield_link};
 use anyhow::Result;
 use std::{
     io::{Read, Write},
-    sync::atomic::Ordering,
+    sync::MutexGuard,
     time::{Duration, Instant},
 };
 
@@ -13,11 +13,8 @@ struct WriteProfile {
     calls: u64,
     errors: u64,
     elapsed: Duration,
-
     usb_out: Duration,
-
     window_stalls: u64,
-
     event_waits: u64,
     event_wakeups: u64,
 }
@@ -30,6 +27,34 @@ impl WriteProfile {
     }
 }
 
+fn wait_for_window(
+    profile: &mut WriteProfile,
+    mut link: MutexGuard<'_, Link>,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "mux send window timeout"));
+    }
+    profile.window_stalls += 1;
+    let progressed = link.pump().map_err(std::io::Error::other)?;
+    let ready = if progressed {
+        None
+    } else {
+        link.usb.input_ready()
+    };
+    // Do not block the other services while waiting for an ACK.
+    drop(link);
+    if let Some(ready) = ready {
+        profile.event_waits += 1;
+        let waited = ready.wait(Duration::from_millis(1));
+        std::thread::yield_now();
+        profile.event_wakeups += u64::from(waited.map_err(std::io::Error::other)?);
+    } else {
+        yield_link(progressed);
+    }
+    Ok(())
+}
+
 pub(crate) struct MuxStream {
     session: Session,
     source: u16,
@@ -37,6 +62,7 @@ pub(crate) struct MuxStream {
     read_timeout: Duration,
     profile: WriteProfile,
 }
+
 impl MuxStream {
     pub(super) fn new(session: Session, source: u16, destination: u16) -> Self {
         Self {
@@ -53,8 +79,9 @@ impl MuxStream {
         Ok(link
             .channels
             .get(&self.source)
-            .is_some_and(|c| !c.input.is_empty()))
+            .is_some_and(|channel| !channel.input.is_empty()))
     }
+
     pub(crate) fn set_read_timeout(&mut self, timeout: Duration) {
         crate::log!(
             Trace,
@@ -65,6 +92,7 @@ impl MuxStream {
         );
         self.read_timeout = timeout;
     }
+
     pub(crate) fn read_timeout(&self) -> Duration {
         self.read_timeout
     }
@@ -83,115 +111,75 @@ impl MuxStream {
         }
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut pending_polls = 0;
+        let requested = data.len().min(limit);
         loop {
             let mut link = self.session.lock()?;
-            if link.cancelled.load(Ordering::Acquire) {
-                return Err(std::io::Error::other("USB mux session cancelled"));
-            }
-            let c = link
-                .channels
-                .get_mut(&self.source)
-                .ok_or_else(|| std::io::Error::other("mux channel closed"))?;
-            c.firmware_transfer = crate::logging::firmware_transfer_active();
-            if c.state == State::Closed {
+            let channel = link.channel_for_io(self.source)?;
+            if channel.state == State::Closed {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "device closed service",
                 ));
             }
-            let outstanding = c.seq.wrapping_sub(c.peer_ack);
-            let available = c.window.saturating_sub(outstanding) as usize;
-            if stop_on_input && available == 0 && !c.input.is_empty() {
-                return Ok(None);
+            let outstanding = channel.seq.wrapping_sub(channel.peer_ack);
+            let available = channel.window.saturating_sub(outstanding) as usize;
+            if available == 0 {
+                if stop_on_input && !channel.input.is_empty() {
+                    return Ok(None);
+                }
+                if pending_polls == 0 {
+                    crate::log!(
+                        Trace,
+                        "usbmux:tcp",
+                        "{} -> {}: waiting for window; seq={}, ack={}, window={}",
+                        self.source,
+                        self.destination,
+                        channel.seq,
+                        channel.peer_ack,
+                        channel.window
+                    );
+                }
+                wait_for_window(&mut self.profile, link, deadline)?;
+                continue;
             }
-            if available == 0 && pending_polls == 0 {
-                crate::log!(
-                    Trace,
-                    "usbmux:tcp",
-                    "{} -> {}: waiting for window; seq={}, ack={}, window={}",
-                    self.source,
-                    self.destination,
-                    c.seq,
-                    c.peer_ack,
-                    c.window
-                );
-            }
+
             // The available window may be based on an old ACK while newer ACKs
             // are already queued. Drain ready input before sizing a USB burst,
             // so a stale window does not reduce it to one synchronous packet.
             // Never wait for more space when some is available: small windows
             // and peers delaying their next ACK must still make progress.
-            if available != 0
-                && available < data.len().min(limit)
-                && outstanding != 0
-                && pending_polls < 64
-            {
+            if available < requested && outstanding != 0 && pending_polls < 64 {
                 pending_polls += 1;
-                let pumped = link.pump();
-                if pumped.map_err(std::io::Error::other)? {
+                if link.pump().map_err(std::io::Error::other)? {
                     drop(link);
                     std::thread::yield_now();
                     continue;
                 }
             }
-            if available != 0 {
-                let n = data.len().min(available).min(limit);
-                // Keep intermediate batches on packet boundaries. A short tail
-                // here would create another USB transfer at every window edge.
-                // Small windows and the caller's final tail still go out now.
-                let n = if n < data.len() && n >= MAX_PAYLOAD {
-                    n / MAX_PAYLOAD * MAX_PAYLOAD
-                } else {
-                    n
-                };
-                let usb_before = link.usb_write_time;
-                let sent = link.send_data(self.source, &data[..n]);
-                let usb = link.usb_write_time - usb_before;
-                self.profile.usb_out += usb;
-                if let Err(error) = sent {
-                    crate::log!(
-                        Trace,
-                        "usbmux:io",
-                        "{} -> {}: write failed: {error:#}",
-                        self.source,
-                        self.destination
-                    );
-                    return Err(std::io::Error::other(error));
-                }
-                self.profile.bytes += n as u64;
-                return Ok(Some(n));
-            }
-            if Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "mux send window timeout",
-                ));
-            }
-            self.profile.window_stalls += 1;
-            let pumped = link.pump();
-            let progressed = pumped.map_err(std::io::Error::other)?;
-            let ready = if progressed {
-                None
+            let n = requested.min(available);
+            // Keep intermediate batches on packet boundaries. A short tail
+            // here would create another USB transfer at every window edge.
+            // Small windows and the caller's final tail still go out now.
+            let n = if n < data.len() && n >= MAX_PAYLOAD {
+                n / MAX_PAYLOAD * MAX_PAYLOAD
             } else {
-                link.usb.input_ready()
+                n
             };
-            drop(link);
-            let waited = if let Some(ready) = ready {
-                self.profile.event_waits += 1;
-                let waited = ready.wait(Duration::from_millis(1));
-                if let Ok(true) = waited {
-                    self.profile.event_wakeups += 1;
-                }
-                // Other channels still get a chance to acquire the link. Idle
-                // readers retain their existing backoff against starvation.
-                std::thread::yield_now();
-                waited.map(|_| ()).map_err(std::io::Error::other)
-            } else {
-                yield_link(progressed);
-                Ok(())
-            };
-
-            waited?;
+            let usb_before = link.usb_write_time;
+            let sent = link.send_data(self.source, &data[..n]);
+            self.profile.usb_out += link.usb_write_time - usb_before;
+            if let Err(error) = sent {
+                crate::log!(
+                    Trace,
+                    "usbmux:io",
+                    "{} -> {}: write failed: {error:#}",
+                    self.source,
+                    self.destination
+                );
+                return Err(std::io::Error::other(error));
+            }
+            self.profile.bytes += n as u64;
+            return Ok(Some(n));
         }
     }
 
@@ -204,6 +192,7 @@ impl MuxStream {
         result
     }
 }
+
 impl Read for MuxStream {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if out.is_empty() {
@@ -212,40 +201,24 @@ impl Read for MuxStream {
         let deadline = Instant::now() + self.read_timeout;
         loop {
             let mut link = self.session.lock()?;
-            if link.cancelled.load(Ordering::Acquire) {
-                return Err(std::io::Error::other("USB mux session cancelled"));
-            }
-            let c = link
-                .channels
-                .get_mut(&self.source)
-                .ok_or_else(|| std::io::Error::other("mux channel closed"))?;
-            c.firmware_transfer = crate::logging::firmware_transfer_active();
-            if !c.input.is_empty() {
-                let n = c.input.read(out)?;
-                c.consumed += n;
-                if c.consumed >= 16384 {
-                    c.consumed = 0;
+            let channel = link.channel_for_io(self.source)?;
+            if !channel.input.is_empty() {
+                let n = channel.input.read(out)?;
+                channel.consumed += n;
+                if channel.consumed >= 16384 {
+                    channel.consumed = 0;
                     // The bytes are already in the caller's buffer. Report
                     // that success; a failed ACK cancels the next operation.
                     let _ = link.send_tcp(self.source, ACK, &[]);
                 }
                 return Ok(n);
             }
-            if c.state == State::Closed {
-                crate::log!(
-                    Trace,
-                    "usbmux:io",
-                    "{} -> {}: EOF",
-                    self.destination,
-                    self.source
-                );
+            if channel.state == State::Closed {
+                crate::log!(Trace, "usbmux:io", "{} -> {}: EOF", self.destination, self.source);
                 return Ok(0);
             }
             if Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "mux read timeout",
-                ));
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "mux read timeout"));
             }
             let progressed = link.pump().map_err(std::io::Error::other)?;
             drop(link);
@@ -253,6 +226,7 @@ impl Read for MuxStream {
         }
     }
 }
+
 impl Write for MuxStream {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let started = Instant::now();
@@ -262,13 +236,12 @@ impl Write for MuxStream {
         self.profile.record(started, sent.is_err());
         sent
     }
+
     fn write_all(&mut self, mut data: &[u8]) -> std::io::Result<()> {
         let started = Instant::now();
         let result = (|| {
             while !data.is_empty() {
-                let sent = self
-                    .write_packets(data, WRITE_BATCH, false)?
-                    .unwrap_or_default();
+                let sent = self.write_packets(data, WRITE_BATCH, false)?.unwrap_or_default();
                 data = &data[sent..];
             }
             Ok(())
@@ -276,19 +249,15 @@ impl Write for MuxStream {
         self.profile.record(started, result.is_err());
         result
     }
+
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
+
 impl Drop for MuxStream {
     fn drop(&mut self) {
-        crate::log!(
-            Trace,
-            "usbmux:io",
-            "{} -> {}: closing",
-            self.source,
-            self.destination
-        );
+        crate::log!(Trace, "usbmux:io", "{} -> {}: closing", self.source, self.destination);
         if let Ok(mut link) = self.session.lock()
             && link.channels.contains_key(&self.source)
         {

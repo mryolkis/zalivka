@@ -23,14 +23,15 @@ fn serialize_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<
 pub(super) struct FileDataWriter<'a> {
     pub(super) progress: crate::progress::Progress,
     pub(super) stream: &'a mut MuxStream,
-    pub(super) session: &'a Session,
-    pub(super) assets: &'a net::AssetClient,
+    session: &'a Session,
+    assets: &'a net::AssetClient,
     pub(super) pending: Vec<u8>,
     pub(super) pending_payload: u64,
     pub(super) prefix: ImagePrefix,
     pub(super) key_requests: usize,
     failed: bool,
 }
+
 impl<'a> FileDataWriter<'a> {
     pub(super) fn new(
         stream: &'a mut MuxStream,
@@ -51,6 +52,7 @@ impl<'a> FileDataWriter<'a> {
             failed: false,
         }
     }
+
     fn write_chunk(&mut self, data: &[u8]) -> Result<usize> {
         let first = self.progress.completed() == 0;
         let n = data.len().min(FILE_DATA_CHUNK);
@@ -71,91 +73,82 @@ impl<'a> FileDataWriter<'a> {
         }
         if self.prefix.is_aea() && (first || header_ready || self.stream.has_pending_input()?) {
             self.flush_pending(true)?;
-            self.exchange_keys()?;
+            self.exchange_keys(0)?;
         }
         Ok(n)
     }
-    fn exchange_keys(&mut self) -> Result<()> {
+
+    /// An inline response must follow complete plist frames, so it may send
+    /// the held-back tail too. A separate DataPort leaves the offset unchanged.
+    fn exchange_keys(&mut self, mut written: usize) -> Result<usize> {
         self.progress.report();
         key_exchange(
             self.stream,
             self.session,
             &mut self.key_requests,
-            |_| Ok(()),
+            |stream| {
+                if written < self.pending.len() {
+                    stream.write_all(&self.pending[written..])?;
+                    written = self.pending.len();
+                }
+                Ok(())
+            },
             |request| self.prefix.response(request, self.assets),
-        )
+        )?;
+        Ok(written)
     }
+
+    fn send_pending(&mut self, limit: usize) -> Result<usize> {
+        let _trace = crate::logging::firmware_transfer();
+        if !self.prefix.is_aea() {
+            self.stream.write_all(&self.pending[..limit])?;
+            return Ok(limit);
+        }
+        let mut written = 0;
+        while written < limit {
+            match self.stream.write_until_input(&self.pending[written..limit])? {
+                Some(sent) => written += sent,
+                None => written = self.exchange_keys(written)?,
+            }
+        }
+        Ok(written)
+    }
+
     fn flush_pending(&mut self, complete: bool) -> Result<()> {
-        let mut n = if complete {
+        let limit = if complete {
             self.pending.len()
         } else {
             self.pending.len() / crate::mux::MAX_PAYLOAD * crate::mux::MAX_PAYLOAD
         };
-        if n != 0 {
-            let _trace = crate::logging::firmware_transfer();
-
-            let sent = (|| -> Result<()> {
-                if !self.prefix.is_aea() {
-                    self.stream.write_all(&self.pending[..n])?;
-                    return Ok(());
-                }
-                let mut written = 0;
-                while written < n {
-                    match self.stream.write_until_input(&self.pending[written..n])? {
-                        Some(sent) => written += sent,
-                        None => {
-                            self.progress.report();
-                            key_exchange(
-                                self.stream,
-                                self.session,
-                                &mut self.key_requests,
-                                |stream| {
-                                    // An inline reply follows complete plist
-                                    // frames. A separate DataPort needs no flush
-                                    // and can reopen a blocked image window.
-                                    let end = self.pending.len();
-                                    stream.write_all(&self.pending[written..end])?;
-                                    written = end;
-                                    n = end;
-                                    Ok(())
-                                },
-                                |request| self.prefix.response(request, self.assets),
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            })();
-
-            // write_all may fail after partial success. Never replay that batch.
-            if let Err(error) = sent {
+        if limit == 0 {
+            return Ok(());
+        }
+        match self.send_pending(limit) {
+            Ok(sent) => drop(self.pending.drain(..sent)),
+            Err(error) => {
+                // A failed write may have sent a partial batch. Never replay it.
                 self.pending.clear();
                 self.pending_payload = 0;
                 return Err(error);
             }
-            drop(self.pending.drain(..n));
-            // Remaining wire bytes bound the unsent payload from above. This
-            // keeps progress conservative without storing per-frame metadata;
-            // a full flush reports the exact payload count, including the tail.
-            let payload = self
-                .pending_payload
-                .saturating_sub(self.pending.len() as u64);
-            self.pending_payload -= payload;
-            self.progress.advance(payload);
         }
+        // Remaining wire bytes bound the unsent payload from above. This
+        // keeps progress conservative without storing per-frame metadata;
+        // a full flush reports the exact payload count, including the tail.
+        let payload = self.pending_payload.saturating_sub(self.pending.len() as u64);
+        self.pending_payload -= payload;
+        self.progress.advance(payload);
         Ok(())
     }
+
     pub(super) fn finish(mut self) -> Result<()> {
         ensure!(!self.failed, "file transfer already failed");
         self.flush_pending(true)?;
 
         if self.prefix.is_aea() && self.stream.has_pending_input()? {
-            self.exchange_keys()?;
+            self.exchange_keys(0)?;
         }
-        wire::send(
-            &mut self.pending,
-            &wire::dict([("FileDataDone", true.into())]),
-        )?;
+        wire::send(&mut self.pending, &wire::dict([("FileDataDone", true.into())]))?;
         self.flush_pending(true)?;
         self.progress.finish();
         Ok(())
@@ -178,13 +171,12 @@ impl Write for FileDataWriter<'_> {
         if self.failed {
             return Err(std::io::Error::other("file transfer already failed"));
         }
-        let result = self
-            .flush_pending(true)
-            .and_then(|()| Ok(self.stream.flush()?));
+        let result = self.flush_pending(true).and_then(|()| Ok(self.stream.flush()?));
         self.failed = result.is_err();
         result.map_err(std::io::Error::other)
     }
 }
+
 pub(super) fn send_file_data(
     out: &mut MuxStream,
     session: &Session,

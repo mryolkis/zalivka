@@ -1,5 +1,36 @@
 use super::*;
 
+const CHILD_PORT: u16 = 45678;
+const SYNC: [u8; 4] = [1, 0, 0, 0];
+
+/// Queue the v2 control greeting and return the next device sequence number.
+/// Channel 2 follows an already requested restored connection on channel 1.
+fn queue_control(input: &mpsc::Sender<Vec<u8>>, channel: u16, commands: &[u8]) -> u32 {
+    let mut control = frame(&wire::dict([("ConnPort", u64::from(CHILD_PORT).into())]));
+    control.extend_from_slice(commands);
+    input.send(version_packet()).unwrap();
+    if channel == 2 {
+        input.send(syn_ack(62078, 1)).unwrap();
+    }
+    input.send(syn_ack(1082, channel)).unwrap();
+    input.send(tcp(1082, channel, 1, 1, 0x10, &control)).unwrap();
+    control.len() as u32 + 1
+}
+
+#[track_caller]
+fn wait_for_reset(outgoing: &mpsc::Receiver<Vec<u8>>, port: u16) {
+    loop {
+        let bytes = outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
+        if let Ok(packet) = mux::decode_packet(&bytes, 2)
+            && packet.protocol == 6
+            && packet.payload[2..4] == port.to_be_bytes()
+            && packet.payload[13] & 4 != 0
+        {
+            break;
+        }
+    }
+}
+
 fn frame(value: &Value) -> Vec<u8> {
     let mut body = vec![];
     value.to_writer_binary(&mut body).unwrap();
@@ -10,24 +41,13 @@ fn frame(value: &Value) -> Vec<u8> {
 
 #[test]
 fn stopped_fdr_does_not_cancel_the_main_channels_final_response() {
-    let (input, incoming) = mpsc::channel();
-    let (output, _outgoing) = mpsc::channel();
-    let framed = frame(&wire::dict([("ConnPort", 45678u64.into())]));
-    input.send(version_packet()).unwrap();
-    input.send(tcp(62078, 1, 0, 1, 0x12, &[])).unwrap();
-    input.send(tcp(1082, 2, 0, 1, 0x12, &[])).unwrap();
-    input.send(tcp(1082, 2, 1, 1, 0x10, &framed)).unwrap();
-    let session = Session::new(LiveMux {
-        input: incoming,
-        output,
-    })
-    .unwrap();
+    let (usb, input, _outgoing) = live_mux();
+    let sequence = queue_control(&input, 2, &[]);
+    let session = Session::new(usb).unwrap();
     let mut main = session.connect(62078).unwrap();
     let fdr = zalivka::fdr::Fdr::start(&session).unwrap();
     fdr.stop();
-    input
-        .send(tcp(1082, 2, framed.len() as u32 + 1, 1, 0x14, &[]))
-        .unwrap();
+    input.send(tcp(1082, 2, sequence, 1, 0x14, &[])).unwrap();
     main.write_all(b"ack").unwrap();
     input.send(tcp(62078, 1, 1, 4, 0x10, b"OK")).unwrap();
     let mut response = [0; 2];
@@ -38,19 +58,10 @@ fn stopped_fdr_does_not_cancel_the_main_channels_final_response() {
 
 #[test]
 fn fdr_proxy_answers_short_socks_greeting_before_waiting_for_connect() {
-    let (input, incoming) = mpsc::channel();
-    let (output, outgoing) = mpsc::channel();
-    let port = 45678u16;
-    let mut control = frame(&wire::dict([("ConnPort", u64::from(port).into())]));
-    control.extend([1, 0, 0, 0]);
-    input.send(version_packet()).unwrap();
-    input.send(tcp(1082, 1, 0, 1, 0x12, &[])).unwrap();
-    input.send(tcp(1082, 1, 1, 1, 0x10, &control)).unwrap();
-    let session = Session::new(LiveMux {
-        input: incoming,
-        output,
-    })
-    .unwrap();
+    let (usb, input, outgoing) = live_mux();
+    let port = CHILD_PORT;
+    queue_control(&input, 1, &SYNC);
+    let session = Session::new(usb).unwrap();
     let fdr = zalivka::fdr::Fdr::start(&session).unwrap();
     let hello = frame(&wire::dict([("Command", "HelloConn".into())]));
     let mut response = vec![];
@@ -64,7 +75,7 @@ fn fdr_proxy_answers_short_socks_greeting_before_waiting_for_connect() {
             && packet.payload[2..4] == port.to_be_bytes()
         {
             if packet.payload[13] == 2 {
-                input.send(tcp(port, 2, 0, 1, 0x12, &[])).unwrap();
+                input.send(syn_ack(port, 2)).unwrap();
             }
             let data = &packet.payload[20..];
             if data == b"HelloConn\0" {
@@ -73,14 +84,7 @@ fn fdr_proxy_answers_short_socks_greeting_before_waiting_for_connect() {
                 // Fragment the greeting: USB reads are not message boundaries.
                 for (i, byte) in [5, 1, 0].into_iter().enumerate() {
                     input
-                        .send(tcp(
-                            port,
-                            2,
-                            hello.len() as u32 + 1 + i as u32,
-                            1,
-                            0x10,
-                            &[byte],
-                        ))
+                        .send(tcp(port, 2, hello.len() as u32 + 1 + i as u32, 1, 0x10, &[byte]))
                         .unwrap();
                 }
             } else {
@@ -91,11 +95,7 @@ fn fdr_proxy_answers_short_socks_greeting_before_waiting_for_connect() {
     let result = fdr.check();
     drop(fdr);
     result.unwrap();
-    assert_eq!(
-        response,
-        [5, 0],
-        "CONNECT must not be needed to acknowledge the greeting"
-    );
+    assert_eq!(response, [5, 0], "CONNECT must not be needed to acknowledge the greeting");
 }
 
 #[test]
@@ -103,20 +103,10 @@ fn fdr_child_closure_and_errors_preserve_main_channel_and_device_failure_status(
     // Cover EOF before a command, truncated command/header, bad handshake,
     // and a refused child connection. None may cancel restored's channel.
     for case in 0..5 {
-        let (input, incoming) = mpsc::channel();
-        let (output, outgoing) = mpsc::channel();
-        let port = 45678u16;
-        let mut control = frame(&wire::dict([("ConnPort", u64::from(port).into())]));
-        control.extend([1, 0, 0, 0]);
-        input.send(version_packet()).unwrap();
-        input.send(tcp(62078, 1, 0, 1, 0x12, &[])).unwrap();
-        input.send(tcp(1082, 2, 0, 1, 0x12, &[])).unwrap();
-        input.send(tcp(1082, 2, 1, 1, 0x10, &control)).unwrap();
-        let session = Session::new(LiveMux {
-            input: incoming,
-            output,
-        })
-        .unwrap();
+        let (usb, input, outgoing) = live_mux();
+        let port = CHILD_PORT;
+        queue_control(&input, 2, &SYNC);
+        let session = Session::new(usb).unwrap();
         let mut main = session.connect(62078).unwrap();
         let fdr = zalivka::fdr::Fdr::start(&session).unwrap();
         // Device responses must follow a real host SYN/HelloConn, so another
@@ -156,22 +146,11 @@ fn fdr_child_closure_and_errors_preserve_main_channel_and_device_failure_status(
                 data.push(0); // Proxy header stops before address type/length.
             }
             input.send(tcp(port, 3, 1, 1, 0x10, &data)).unwrap();
-            input
-                .send(tcp(port, 3, data.len() as u32 + 1, 1, 4, &[]))
-                .unwrap();
+            input.send(tcp(port, 3, data.len() as u32 + 1, 1, 4, &[])).unwrap();
         }
         // Wait until the child is actually torn down, rather than racing the
         // error handler by checking Fdr immediately after it starts.
-        loop {
-            let bytes = outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
-            if let Ok(packet) = mux::decode_packet(&bytes, 2)
-                && packet.protocol == 6
-                && packet.payload[2..4] == port.to_be_bytes()
-                && packet.payload[13] & 4 != 0
-            {
-                break;
-            }
-        }
+        wait_for_reset(&outgoing, port);
         let status = wire::dict([
             ("MsgType", "StatusMsg".into()),
             ("Status", 10u64.into()),
@@ -194,35 +173,14 @@ fn fdr_child_closure_and_errors_preserve_main_channel_and_device_failure_status(
 #[test]
 fn fdr_command_boundary_eof_is_local_but_truncated_control_remains_fatal() {
     for tail in [&[][..], &[1][..], &[1, 0][..]] {
-        let (input, incoming) = mpsc::channel();
-        let (output, outgoing) = mpsc::channel();
-        let mut control = frame(&wire::dict([("ConnPort", 45678u64.into())]));
-        control.extend(tail);
-        input.send(version_packet()).unwrap();
-        input.send(tcp(62078, 1, 0, 1, 0x12, &[])).unwrap();
-        input.send(tcp(1082, 2, 0, 1, 0x12, &[])).unwrap();
-        input.send(tcp(1082, 2, 1, 1, 0x10, &control)).unwrap();
-        input
-            .send(tcp(1082, 2, control.len() as u32 + 1, 1, 4, &[]))
-            .unwrap();
-        let session = Session::new(LiveMux {
-            input: incoming,
-            output,
-        })
-        .unwrap();
+        let (usb, input, outgoing) = live_mux();
+        let sequence = queue_control(&input, 2, tail);
+        input.send(tcp(1082, 2, sequence, 1, 4, &[])).unwrap();
+        let session = Session::new(usb).unwrap();
         let mut main = session.connect(62078).unwrap();
         let fdr = zalivka::fdr::Fdr::start(&session).unwrap();
         if tail.is_empty() {
-            loop {
-                let bytes = outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
-                if let Ok(packet) = mux::decode_packet(&bytes, 2)
-                    && packet.protocol == 6
-                    && packet.payload[2..4] == 1082u16.to_be_bytes()
-                    && packet.payload[13] & 4 != 0
-                {
-                    break;
-                }
-            }
+            wait_for_reset(&outgoing, 1082);
             fdr.check().unwrap();
             main.write_all(b"continue").unwrap();
         } else {
@@ -238,30 +196,19 @@ fn fdr_command_boundary_eof_is_local_but_truncated_control_remains_fatal() {
 
 #[test]
 fn fdr_sync_waits_for_hello_before_connecting_the_next_child() {
-    let (input, incoming) = mpsc::channel();
-    let (output, outgoing) = mpsc::channel();
-    let port = 45678u16;
-    let mut control = frame(&wire::dict([("ConnPort", u64::from(port).into())]));
-    control.extend([1, 0, 0, 0, 1, 0, 0, 0]); // Two Sync requests arrive together.
-    input.send(version_packet()).unwrap();
-    input.send(tcp(1082, 1, 0, 1, 0x12, &[])).unwrap();
-    input.send(tcp(1082, 1, 1, 1, 0x10, &control)).unwrap();
-    let session = Session::new(LiveMux {
-        input: incoming,
-        output,
-    })
-    .unwrap();
+    let (usb, input, outgoing) = live_mux();
+    let port = CHILD_PORT;
+    // Two Sync requests arrive together.
+    queue_control(&input, 1, &[SYNC, SYNC].concat());
+    let session = Session::new(usb).unwrap();
     let fdr = zalivka::fdr::Fdr::start(&session).unwrap();
     let mut hello = frame(&wire::dict([("Command", "HelloConn".into())]));
     hello.extend(0xbbaau16.to_le_bytes());
     hello.extend(frame(&wire::dict([("Command", "Ping".into())])));
     let mut next = 2u16;
     let mut pongs = 0;
-    let expected_pong = [
-        b"HelloConn\0".as_slice(),
-        &frame(&wire::dict([("Pong", true.into())])),
-    ]
-    .concat();
+    let expected_pong =
+        [b"HelloConn\0".as_slice(), &frame(&wire::dict([("Pong", true.into())]))].concat();
     let mut replies = [Vec::new(), Vec::new()];
     while next < 4 || pongs < 2 {
         let bytes = outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -274,7 +221,7 @@ fn fdr_sync_waits_for_hello_before_connecting_the_next_child() {
         let source = u16::from_be_bytes(packet.payload[..2].try_into().unwrap());
         if packet.payload[13] == 2 {
             assert_eq!(source, next);
-            input.send(tcp(port, source, 0, 1, 0x12, &[])).unwrap();
+            input.send(syn_ack(port, source)).unwrap();
         }
         if packet.payload.get(20..) == Some(b"HelloConn\0".as_slice()) {
             assert_eq!(source, next);
@@ -315,13 +262,12 @@ fn fdr_sync_waits_for_hello_before_connecting_the_next_child() {
 #[test]
 fn fdr_v2_and_v1_fallback_open_sync_channels_and_answer_ping() {
     for version in [2, 1] {
-        let (input, incoming) = mpsc::channel();
-        let (output, outgoing) = mpsc::channel();
+        let (usb, input, outgoing) = live_mux();
         input.send(version_packet()).unwrap();
-        input.send(tcp(1082, 1, 0, 1, 0x12, &[])).unwrap();
+        input.send(syn_ack(1082, 1)).unwrap();
         let control = if version == 1 {
             input.send(tcp(1082, 1, 1, 1, 4, &[])).unwrap();
-            input.send(tcp(1082, 2, 0, 1, 0x12, &[])).unwrap();
+            input.send(syn_ack(1082, 2)).unwrap();
             2
         } else {
             1
@@ -335,10 +281,8 @@ fn fdr_v2_and_v1_fallback_open_sync_channels_and_answer_ping() {
             bytes.extend(port.to_le_bytes());
             bytes
         };
-        response.extend([1, 0, 0, 0]); // Sync command, then its two reserved bytes.
-        input
-            .send(tcp(1082, control, 1, 1, 0x10, &response))
-            .unwrap();
+        response.extend(SYNC);
+        input.send(tcp(1082, control, 1, 1, 0x10, &response)).unwrap();
         let mut hello = if version == 2 {
             frame(&wire::dict([("Command", "HelloConn".into())]))
         } else {
@@ -348,11 +292,7 @@ fn fdr_v2_and_v1_fallback_open_sync_channels_and_answer_ping() {
         hello.extend(frame(&wire::dict([("Command", "Ping".into())])));
         hello.extend(0xbbaau16.to_le_bytes());
         hello.extend(frame(&wire::dict([("Command", "Ping".into())])));
-        let session = Session::new(LiveMux {
-            input: incoming,
-            output,
-        })
-        .unwrap();
+        let session = Session::new(usb).unwrap();
         let fdr = zalivka::fdr::Fdr::start(&session).unwrap();
         let mut payload = vec![];
         let expected = [
@@ -372,12 +312,10 @@ fn fdr_v2_and_v1_fallback_open_sync_channels_and_answer_ping() {
                 && u16::from_be_bytes(packet.payload[2..4].try_into().unwrap()) == port
             {
                 if packet.payload[13] == 2 {
-                    input.send(tcp(port, control + 1, 0, 1, 0x12, &[])).unwrap();
+                    input.send(syn_ack(port, control + 1)).unwrap();
                 }
                 if packet.payload.get(20..) == Some(b"HelloConn\0".as_slice()) {
-                    input
-                        .send(tcp(port, control + 1, 1, 1, 0x10, &hello))
-                        .unwrap();
+                    input.send(tcp(port, control + 1, 1, 1, 0x10, &hello)).unwrap();
                 }
                 payload.extend_from_slice(&packet.payload[20..]);
             }
@@ -391,20 +329,10 @@ fn fdr_v2_and_v1_fallback_open_sync_channels_and_answer_ping() {
 
 #[test]
 fn closing_fdr_control_retires_idle_children_without_cancelling_restored() {
-    let (input, incoming) = mpsc::channel();
-    let (output, outgoing) = mpsc::channel();
-    let port = 45678u16;
-    let mut control = frame(&wire::dict([("ConnPort", u64::from(port).into())]));
-    control.extend([1, 0, 0, 0]);
-    input.send(version_packet()).unwrap();
-    input.send(tcp(62078, 1, 0, 1, 0x12, &[])).unwrap();
-    input.send(tcp(1082, 2, 0, 1, 0x12, &[])).unwrap();
-    input.send(tcp(1082, 2, 1, 1, 0x10, &control)).unwrap();
-    let session = Session::new(LiveMux {
-        input: incoming,
-        output,
-    })
-    .unwrap();
+    let (usb, input, outgoing) = live_mux();
+    let port = CHILD_PORT;
+    let sequence = queue_control(&input, 2, &SYNC);
+    let session = Session::new(usb).unwrap();
     let mut main = session.connect(62078).unwrap();
     let fdr = zalivka::fdr::Fdr::start(&session).unwrap();
     loop {
@@ -416,27 +344,16 @@ fn closing_fdr_control_retires_idle_children_without_cancelling_restored() {
             continue;
         }
         if packet.payload[13] == 2 {
-            input.send(tcp(port, 3, 0, 1, 0x12, &[])).unwrap();
+            input.send(syn_ack(port, 3)).unwrap();
         }
         if packet.payload.get(20..) == Some(b"HelloConn\0".as_slice()) {
             let hello = frame(&wire::dict([("Command", "HelloConn".into())]));
             input.send(tcp(port, 3, 1, 1, 0x10, &hello)).unwrap();
-            input
-                .send(tcp(1082, 2, control.len() as u32 + 1, 1, 4, &[]))
-                .unwrap();
+            input.send(tcp(1082, 2, sequence, 1, 4, &[])).unwrap();
             break;
         }
     }
-    loop {
-        let bytes = outgoing.recv_timeout(Duration::from_secs(3)).unwrap();
-        if let Ok(packet) = mux::decode_packet(&bytes, 2)
-            && packet.protocol == 6
-            && packet.payload[2..4] == port.to_be_bytes()
-            && packet.payload[13] & 4 != 0
-        {
-            break;
-        }
-    }
+    wait_for_reset(&outgoing, port);
     fdr.check().unwrap();
     main.write_all(b"restored remains available").unwrap();
 }

@@ -1,4 +1,5 @@
 //! Diagnose the process token without relying on inherited account variables.
+use super::super::check_win32;
 use anyhow::{Context, Result, ensure};
 use std::{
     io,
@@ -8,9 +9,9 @@ use std::{
 use windows_sys::Win32::{
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsWellKnownSid,
-        LookupAccountSidW, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenElevationType, TokenGroups,
-        TokenIntegrityLevel, TokenUser, WinBuiltinAdministratorsSid,
+        LookupAccountSidW, TOKEN_ACCESS_MASK, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenElevationType,
+        TokenGroups, TokenIntegrityLevel, TokenUser, WinBuiltinAdministratorsSid,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -18,11 +19,7 @@ use windows_sys::Win32::{
 fn information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usize>> {
     let mut size = 0;
     unsafe { GetTokenInformation(token.as_raw_handle(), class, ptr::null_mut(), 0, &mut size) };
-    ensure!(
-        (1..=65536).contains(&size),
-        "Token information size: {}",
-        io::Error::last_os_error()
-    );
+    check_win32((1..=65536).contains(&size), "Token information size")?;
     // usize provides the alignment required by the token structures and SIDs.
     let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
     ensure!(
@@ -41,14 +38,17 @@ fn information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> Result<Ve
     Ok(buffer)
 }
 
-pub(super) fn log() -> Result<()> {
+pub(super) fn open(access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
     let mut handle = ptr::null_mut();
-    ensure!(
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } != 0,
-        "OpenProcessToken: {}",
-        io::Error::last_os_error()
-    );
-    let token = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: the OS writes an owned handle on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut handle) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+pub(super) fn log() -> Result<()> {
+    let token = open(TOKEN_QUERY).context("OpenProcessToken")?;
     let elevated = information(&token, TokenElevation)?;
     let kind = information(&token, TokenElevationType)?;
     crate::log!(
@@ -67,11 +67,9 @@ pub(super) fn log() -> Result<()> {
             .then_some(group.Attributes)
     });
     match attributes {
-        Some(attributes) => crate::log!(
-            Debug,
-            "drivers:auth",
-            "Administrators: attributes=0x{attributes:08X}"
-        ),
+        Some(attributes) => {
+            crate::log!(Debug, "drivers:auth", "Administrators: attributes=0x{attributes:08X}")
+        }
         None => crate::log!(Debug, "drivers:auth", "Administrators: absent from token"),
     }
 
@@ -101,7 +99,7 @@ pub(super) fn log() -> Result<()> {
     let mut name_size = name.len() as u32;
     let mut domain_size = domain.len() as u32;
     let mut use_kind = 0;
-    ensure!(
+    check_win32(
         unsafe {
             LookupAccountSidW(
                 ptr::null(),
@@ -113,9 +111,8 @@ pub(super) fn log() -> Result<()> {
                 &mut use_kind,
             )
         } != 0,
-        "LookupAccountSidW: {}",
-        io::Error::last_os_error()
-    );
+        "LookupAccountSidW",
+    )?;
     let name = String::from_utf16(&name[..name_size as usize]).context("Windows account name")?;
     let domain =
         String::from_utf16(&domain[..domain_size as usize]).context("Windows account domain")?;

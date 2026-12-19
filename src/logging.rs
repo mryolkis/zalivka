@@ -139,14 +139,14 @@ pub fn elapsed_ms() -> u64 {
 }
 
 enum Pending {
-    Record(Record),
+    Record(Record, usize),
     Flush(mpsc::Sender<()>),
 }
 
 /// Buffer records within a bounded byte budget and report diagnostic overload.
 #[derive(Clone)]
 pub(crate) struct Queue {
-    sender: mpsc::Sender<(Pending, usize)>,
+    sender: mpsc::Sender<Pending>,
     budget: Arc<Budget>,
 }
 
@@ -161,72 +161,59 @@ struct Budget {
 impl Queue {
     // None requests a buffered sink flush, including while the producer is idle.
     pub(crate) fn new(mut output: impl FnMut(Option<Record>) + Send + 'static) -> io::Result<Self> {
-        let (tx, rx) = mpsc::channel();
+        const INTERVAL: Duration = Duration::from_millis(200);
+        let (sender, rx) = mpsc::channel();
         let budget = Arc::new(Budget::default());
         let consumer_budget = budget.clone();
-        std::thread::Builder::new()
-            .name("zalivka-journal".into())
-            .spawn(move || {
-                let mut dirty = false;
-                let mut flushed = Instant::now();
-                loop {
-                    let incoming = rx.recv_timeout(Duration::from_millis(200));
-                    let omitted = consumer_budget.omitted.swap(0, Ordering::AcqRel);
-                    if omitted != 0 {
-                        output(Some(Record::new(
-                            Level::Warning,
-                            "journal",
-                            format_args!("Queue full; omitted {omitted} DEBUG/TRACE records"),
-                        )));
-                        dirty = true;
-                    }
-                    let pending = match incoming {
-                        Ok(pending) => Some(pending),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            output(None);
-                            return;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    };
-                    if let Some((pending, cost)) = pending {
-                        dirty = true;
-                        match pending {
-                            Pending::Record(record) => output(Some(record)),
-                            Pending::Flush(done) => {
-                                output(None);
-                                dirty = false;
-                                flushed = Instant::now();
-                                let _ = done.send(());
-                            }
-                        }
+        std::thread::Builder::new().name("zalivka-journal".into()).spawn(move || {
+            let mut dirty = false;
+            let mut flushed = Instant::now();
+            loop {
+                let incoming = rx.recv_timeout(INTERVAL);
+                let omitted = consumer_budget.omitted.swap(0, Ordering::AcqRel);
+                if omitted != 0 {
+                    output(Some(Record::new(
+                        Level::Warning,
+                        "journal",
+                        format_args!("Queue full; omitted {omitted} DEBUG/TRACE records"),
+                    )));
+                    dirty = true;
+                }
+                match incoming {
+                    Ok(Pending::Record(record, cost)) => {
+                        output(Some(record));
                         consumer_budget.bytes.fetch_sub(cost, Ordering::AcqRel);
+                        dirty = true;
                     }
-                    if dirty && flushed.elapsed() >= Duration::from_millis(200) {
+                    Ok(Pending::Flush(done)) => {
                         output(None);
                         dirty = false;
                         flushed = Instant::now();
+                        let _ = done.send(());
                     }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        output(None);
+                        return;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-            })?;
-        Ok(Self { sender: tx, budget })
+                if dirty && flushed.elapsed() >= INTERVAL {
+                    output(None);
+                    dirty = false;
+                    flushed = Instant::now();
+                }
+            }
+        })?;
+        Ok(Self { sender, budget })
     }
 
     fn reserve(&self, cost: usize) -> bool {
         self.budget
             .bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
-                bytes
-                    .checked_add(cost)
-                    .filter(|next| *next <= MAX_QUEUED_BYTES)
+                bytes.checked_add(cost).filter(|next| *next <= MAX_QUEUED_BYTES)
             })
             .is_ok()
-    }
-
-    fn enqueue(&self, pending: Pending, cost: usize) -> Result<(), Pending> {
-        self.sender.send((pending, cost)).map_err(|error| {
-            self.budget.bytes.fetch_sub(cost, Ordering::AcqRel);
-            error.0.0
-        })
     }
 
     pub(crate) fn record(&self, record: Record) -> Result<(), Record> {
@@ -239,22 +226,33 @@ impl Queue {
             // Preserve important messages with synchronous delivery under overload.
             return Err(record);
         }
-        self.enqueue(Pending::Record(record), cost)
-            .map_err(|pending| {
-                let Pending::Record(record) = pending else {
-                    unreachable!()
-                };
-                record
-            })
+        if let Err(mpsc::SendError(Pending::Record(record, _))) =
+            self.sender.send(Pending::Record(record, cost))
+        {
+            self.budget.bytes.fetch_sub(cost, Ordering::AcqRel);
+            return Err(record);
+        }
+        Ok(())
+    }
+
+    /// Fall back to the caller's sink when logging synchronously or under load.
+    pub(crate) fn deliver(queue: Option<&Self>, record: Record, fallback: impl FnOnce(Record)) {
+        match queue {
+            Some(queue) => {
+                if let Err(record) = queue.record(record) {
+                    fallback(record);
+                }
+            }
+            None => fallback(record),
+        }
     }
 
     pub(crate) fn flush(&self) -> io::Result<()> {
         let (tx, rx) = mpsc::channel();
         self.sender
-            .send((Pending::Flush(tx), 0))
+            .send(Pending::Flush(tx))
             .map_err(|_| io::Error::other("journal thread stopped"))?;
-        rx.recv()
-            .map_err(|_| io::Error::other("journal thread stopped"))
+        rx.recv().map_err(|_| io::Error::other("journal thread stopped"))
     }
 }
 
@@ -291,14 +289,14 @@ pub fn enabled(level: Level) -> bool {
 }
 
 pub(crate) fn firmware_transfer_active() -> bool {
-    FIRMWARE_TRANSFER.with(Cell::get)
+    FIRMWARE_TRANSFER.get()
 }
 
 /// Suppress per-packet traces and payload formatting on this transfer thread.
 /// FDR and other concurrent services keep their own complete diagnostics.
 pub(crate) fn firmware_transfer() -> FirmwareTransfer {
     FirmwareTransfer {
-        previous: FIRMWARE_TRANSFER.with(|active| active.replace(true)),
+        previous: FIRMWARE_TRANSFER.replace(true),
         thread: PhantomData,
     }
 }
@@ -310,7 +308,7 @@ pub(crate) struct FirmwareTransfer {
 
 impl Drop for FirmwareTransfer {
     fn drop(&mut self) {
-        FIRMWARE_TRANSFER.with(|active| active.set(self.previous));
+        FIRMWARE_TRANSFER.set(self.previous);
     }
 }
 
@@ -324,11 +322,7 @@ pub(crate) fn plist(source: &'static str, context: &'static str, value: &plist::
     if !enabled(Level::Trace) {
         return;
     }
-    emit(
-        Level::Trace,
-        source,
-        format_args!("{context}: {}", plist_summary(value)),
-    );
+    emit(Level::Trace, source, format_args!("{context}: {}", plist_summary(value)));
 }
 
 /// Keep protocol identifiers visible without expanding payloads or nested collections.
@@ -382,18 +376,11 @@ pub fn publish(record: Record) {
     if !enabled(record.level) {
         return;
     }
-    let record = match crate::progress::log(record) {
-        Ok(()) => return,
-        Err(record) => record,
-    };
-    let record = match BACKGROUND.get() {
-        Some(queue) => match queue.record(record) {
-            Ok(()) => return,
-            Err(record) => record,
-        },
-        None => record,
-    };
-    write_default(record, io::stderr().lock());
+    if let Err(record) = crate::progress::log(record) {
+        Queue::deliver(BACKGROUND.get(), record, |record| {
+            write_default(record, io::stderr().lock())
+        });
+    }
 }
 
 fn write_default(record: Record, mut stderr: impl Write) {

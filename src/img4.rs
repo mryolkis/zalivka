@@ -64,6 +64,18 @@ fn content_range(data: &[u8]) -> Result<Range<usize>> {
     Ok(start..end)
 }
 
+fn sequence<'a>(data: &'a [u8], error: &'static str) -> Result<&'a [u8]> {
+    let (value, rest) = parse(data)?;
+    ensure!(value.tag == 0x30 && rest.is_empty(), error);
+    Ok(value.content)
+}
+
+fn im4m_body(data: &[u8]) -> Result<&[u8]> {
+    let (magic, fields) = parse(sequence(data, "invalid IM4M sequence")?)?;
+    ensure!(magic.tag == 0x16 && magic.content == b"IM4M", "ticket is not IM4M");
+    Ok(fields)
+}
+
 pub fn empty_local_policy() -> Vec<u8> {
     let mut fields = element(0x16, b"IM4P");
     fields.extend(element(0x16, b"lpol"));
@@ -82,46 +94,31 @@ fn personalized_image(
     ticket: &[u8],
     metadata: &[u8],
 ) -> Result<Vec<u8>> {
-    let (outer, rest) = parse(payload)?;
-    ensure!(
-        outer.tag == 0x30 && rest.is_empty(),
-        "component is not a DER sequence"
-    );
+    sequence(payload, "component is not a DER sequence")?;
     let kind = im4p_type_range(payload)?;
-    let (manifest, rest) = parse(ticket)?;
-    ensure!(
-        manifest.tag == 0x30 && rest.is_empty(),
-        "invalid IM4M ticket sequence"
-    );
-    let (magic_ticket, _) = parse(manifest.content)?;
-    ensure!(
-        magic_ticket.tag == 0x16 && magic_ticket.content == b"IM4M",
-        "TSS ticket is not IM4M"
-    );
+    im4m_body(ticket)?;
     let tag = tag.unwrap_or(payload[kind.clone()].try_into()?);
     let manifest_header = encoded_header(header(0xa0, ticket.len()));
-    let length = [
-        6,
-        payload.len(),
-        manifest_header.len(),
-        ticket.len(),
-        metadata.len(),
-    ]
-    .into_iter()
-    .try_fold(0usize, usize::checked_add)
-    .context("IMG4 length overflow")?;
-    // Allocate the final envelope once. The firmware body is copied directly
-    // from the input, with only its four type bytes replaced.
+    // Size and write the same parts, copying the firmware body only once.
+    let parts: [&[u8]; 7] = [
+        b"\x16\x04IMG4",
+        &payload[..kind.start],
+        &tag,
+        &payload[kind.end..],
+        &manifest_header,
+        ticket,
+        metadata,
+    ];
+    let length = parts
+        .iter()
+        .try_fold(0usize, |n, part| n.checked_add(part.len()))
+        .context("IMG4 length overflow")?;
     let image_header = encoded_header(header(0x30, length));
     let mut image = Vec::with_capacity(image_header.len() + length);
     image.extend_from_slice(&image_header);
-    image.extend_from_slice(b"\x16\x04IMG4");
-    image.extend_from_slice(&payload[..kind.start]);
-    image.extend_from_slice(&tag);
-    image.extend_from_slice(&payload[kind.end..]);
-    image.extend_from_slice(&manifest_header);
-    image.extend_from_slice(ticket);
-    image.extend_from_slice(metadata);
+    for part in parts {
+        image.extend_from_slice(part);
+    }
     Ok(image)
 }
 
@@ -144,23 +141,16 @@ pub(crate) fn nonce_slot(
     payload_type: Option<[u8; 4]>,
 ) -> Result<Option<([u8; 4], u64)>> {
     use crate::wire;
-    if wire::optional_boolean(identity, &["Info", "RequiresNonceSlot"])?.unwrap_or(false)
-        && matches!(payload_type, Some(tag) if tag == *b"illb" || tag == *b"sepi" || tag == *b"stg1")
-    {
-        let (tag, key, default) = if payload_type == Some(*b"illb") {
-            (b"anid", "ApNonceSlotID", 0)
-        } else {
-            (b"snid", "SepNonceSlotID", 2)
-        };
-        // DFU's AP/SEP slots are 0/2; normal-mode slots 1/3 are not used by
-        // this boot chain. An explicit slot still takes precedence.
-        let slot = wire::optional(identity, &["Info", key])?
-            .map(wire::number)
-            .transpose()?
-            .unwrap_or(default);
-        return Ok(Some((*tag, slot)));
+    if !wire::flag(identity, &["Info", "RequiresNonceSlot"])? {
+        return Ok(None);
     }
-    Ok(None)
+    // DFU uses AP/SEP slots 0/2. An explicit slot takes precedence.
+    let (tag, key, default) = match payload_type.as_ref() {
+        Some(b"illb") => (b"anid", "ApNonceSlotID", 0),
+        Some(b"sepi" | b"stg1") => (b"snid", "SepNonceSlotID", 2),
+        _ => return Ok(None),
+    };
+    Ok(Some((*tag, wire::number_or(identity, &["Info", key], default)?)))
 }
 
 pub fn restore_info(
@@ -248,10 +238,7 @@ fn im4p_type_range(prefix: &[u8]) -> Result<Range<usize>> {
     ensure!(prefix[0] == 0x30, "component is not a DER sequence");
     let content = &prefix[range.start..range.end.min(prefix.len())];
     let (magic, fields) = parse(content)?;
-    ensure!(
-        magic.tag == 0x16 && magic.content == b"IM4P",
-        "component is not an IM4P payload"
-    );
+    ensure!(magic.tag == 0x16 && magic.content == b"IM4P", "component is not an IM4P payload");
     let (kind, _) = parse(fields)?;
     ensure!(
         kind.tag == 0x16 && kind.content.len() == 4 && kind.content.is_ascii(),

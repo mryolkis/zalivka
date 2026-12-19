@@ -7,10 +7,7 @@ fn bundled_languages_are_valid_and_select_by_system_language() {
     {
         let _language = localizer.enter();
         assert_eq!(text("Settings"), "Настройки");
-        assert_eq!(
-            text("Install USB access rules"),
-            "Установить правила доступа к USB"
-        );
+        assert_eq!(text("Install USB access rules"), "Установить правила доступа к USB");
         assert_eq!(
             text("Approve the Linux administrator prompt"),
             "Подтвердите запрос прав администратора Linux"
@@ -66,15 +63,9 @@ fn third_party_language_pack_is_loaded_without_source_changes() {
     );
     let _language = localizer.enter();
     assert_eq!(text("Settings"), "Paramètres");
-    assert_eq!(
-        format("Version {}, build {}", &["15", "24A"]),
-        "Version 15, compilation 24A"
-    );
+    assert_eq!(format("Version {}, build {}", &["15", "24A"]), "Version 15, compilation 24A");
     assert_eq!(text("Technical details"), "Technical details");
-    assert_eq!(
-        text("An unknown technical error"),
-        "An unknown technical error"
-    );
+    assert_eq!(text("An unknown technical error"), "An unknown technical error");
 }
 
 #[test]
@@ -109,22 +100,10 @@ fn formatted_ui_values_and_action_names_are_localized_at_render_time() {
     let localizer = Localizer::from_directories(&[], vec!["ru".into()], "system");
     let _language = localizer.enter();
     assert_eq!(text("Restore: error"), "Восстановление: ошибка");
-    assert_eq!(
-        format("Verifying {name}", &["Settings"]),
-        "Проверка Settings"
-    );
-    assert_eq!(
-        format("Transferred: {size}", &["60 Б из 100 Б"]),
-        "Передано: 60 Б из 100 Б"
-    );
-    assert_eq!(
-        format("Verifying {name}", &["Firmware/test.img4"]),
-        "Проверка Firmware/test.img4"
-    );
-    assert_eq!(
-        format("Stage: {}", &["writing filesystem"]),
-        "Этап: writing filesystem"
-    );
+    assert_eq!(format("Verifying {name}", &["Settings"]), "Проверка Settings");
+    assert_eq!(format("Transferred: {size}", &["60 Б из 100 Б"]), "Передано: 60 Б из 100 Б");
+    assert_eq!(format("Verifying {name}", &["Firmware/test.img4"]), "Проверка Firmware/test.img4");
+    assert_eq!(format("Stage: {}", &["writing filesystem"]), "Этап: writing filesystem");
 }
 
 #[test]
@@ -155,11 +134,7 @@ fn russian_ui_does_not_translate_diagnostics_or_operation_names() {
     });
     assert_eq!(text("IPSW verification"), "Проверка IPSW");
     let records = records.lock().unwrap();
-    assert!(
-        records
-            .iter()
-            .any(|record| record.message.contains("IPSW verification"))
-    );
+    assert!(records.iter().any(|record| record.message.contains("IPSW verification")));
     assert!(
         records
             .iter()

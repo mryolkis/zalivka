@@ -17,24 +17,14 @@ fn mux_tcp_options_preserve_payload_boundaries_and_only_required_acks_are_sent()
             packet(tcp(12345, 1, 1234567, 1, 0x10, &[])),
             packet(tcp(54321, 65000, 1, 1, 0x10, b"unrelated channel")),
             packet(tcp(12345, 1, initial.wrapping_add(1), 1, 0x10, payload)),
-            packet(tcp(
-                12345,
-                1,
-                initial.wrapping_add(1 + payload.len() as u32),
-                1,
-                0x11,
-                &[],
-            )),
+            packet(tcp(12345, 1, initial.wrapping_add(1 + payload.len() as u32), 1, 0x11, &[])),
         ]);
         let session = Session::new(usb).unwrap();
         let mut stream = session.connect(12345).unwrap();
         let mut received = Vec::new();
         stream.read_to_end(&mut received).unwrap();
         assert_eq!(received, payload);
-        assert_eq!(
-            stream.write(b"closed").unwrap_err().kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
+        assert_eq!(stream.write(b"closed").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
         let sent = output.lock().unwrap();
         let acknowledgements: Vec<_> = sent
             .iter()
@@ -61,8 +51,8 @@ fn mux_tcp_options_preserve_payload_boundaries_and_only_required_acks_are_sent()
 fn mux_reset_preserves_buffered_bytes_and_does_not_close_other_services() {
     let (usb, output) = mock_mux(vec![
         version_packet(),
-        tcp(12345, 1, 0, 1, 0x12, &[]),
-        tcp(54321, 2, 0, 1, 0x12, &[]),
+        syn_ack(12345, 1),
+        syn_ack(54321, 2),
         tcp(12345, 1, 1, 1, 0x10, b"before reset"),
         tcp(12345, 1, 13, 1, 0x04, b"service stopped"),
         tcp(54321, 2, 1, 1, 0x10, b"OK"),
@@ -76,10 +66,7 @@ fn mux_reset_preserves_buffered_bytes_and_does_not_close_other_services() {
     let mut received = Vec::new();
     first.read_to_end(&mut received).unwrap();
     assert_eq!(received, b"before reset");
-    assert_eq!(
-        first.write(b"closed").unwrap_err().kind(),
-        std::io::ErrorKind::BrokenPipe
-    );
+    assert_eq!(first.write(b"closed").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     second.write_all(b"still open").unwrap();
     assert_eq!(mux_output(&output, 54321).into_inner(), b"still open");
     let acknowledgements = output
@@ -110,20 +97,14 @@ fn malformed_tcp_headers_cancel_all_services_even_for_an_unknown_channel() {
             }
             let (usb, output) = mock_mux(vec![
                 version_packet(),
-                tcp(12345, 1, 0, 1, 0x12, &[]),
-                tcp(54321, 2, 0, 1, 0x12, &[]),
+                syn_ack(12345, 1),
+                syn_ack(54321, 2),
                 test_mux::encode_packet(6, 2, 1, 0, &body).unwrap(),
             ]);
             let session = Session::new(usb).unwrap();
             let mut first = session.connect(12345).unwrap();
             let mut second = session.connect(54321).unwrap();
-            assert!(
-                first
-                    .read(&mut [0])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("mux TCP")
-            );
+            assert!(first.read(&mut [0]).unwrap_err().to_string().contains("mux TCP"));
             let sent = output.lock().unwrap().len();
             assert!(
                 second
@@ -157,11 +138,7 @@ fn mux_coalesced_frames_survive_fragmentation_sequence_wrap_and_final_close() {
         let mut stream = session.connect(62078).unwrap();
         let mut received = Vec::new();
         stream.read_to_end(&mut received).unwrap();
-        assert_eq!(
-            received,
-            [first.as_slice(), last].concat(),
-            "fragment {fragment}"
-        );
+        assert_eq!(received, [first.as_slice(), last].concat(), "fragment {fragment}");
         let sent = output.lock().unwrap();
         let reply = mux::decode_packet(sent.last().unwrap(), 2).unwrap();
         assert_eq!(
@@ -197,7 +174,7 @@ fn mux_accepts_the_recorded_device_magic_and_preserves_outgoing_host_magic() {
 
 #[test]
 fn mux_device_magic_frames_connect_and_reassemble_across_usb_reads() {
-    let mut handshake = tcp(62078, 1, 0, 1, 0x12, &[]);
+    let mut handshake = syn_ack(62078, 1);
     handshake[8..12].copy_from_slice(&[0xfa, 0xce, 0xfa, 0xce]);
     let mut data = tcp(62078, 1, 1, 1, 0x10, b"hello");
     data[8..12].copy_from_slice(&[0xfa, 0xce, 0xfa, 0xce]);
@@ -218,23 +195,13 @@ fn mux_device_magic_frames_connect_and_reassemble_across_usb_reads() {
     for packet in sent.iter().skip(1) {
         assert_eq!(&packet[8..12], &[0xfe, 0xed, 0xfa, 0xce]);
     }
-    assert_eq!(
-        mux::decode_packet(sent.last().unwrap(), 2).unwrap().payload[20..],
-        *b"query"
-    );
+    assert_eq!(mux::decode_packet(sent.last().unwrap(), 2).unwrap().payload[20..], *b"query");
 }
 
 #[test]
 fn mux_v2_negotiates_and_reassembles_split_tcp_packets() {
     let data = tcp(62078, 1, 1, 1, 0x10, b"hello");
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(62078, 1, 0, 1, 0x12, &[]),
-        data[..5].to_vec(),
-        data[5..].to_vec(),
-    ]);
-    let session = Session::new(usb).unwrap();
-    let mut stream = session.connect(62078).unwrap();
+    let (_session, mut stream, output) = mock_restored([data[..5].to_vec(), data[5..].to_vec()]);
     let mut b = [0; 5];
     stream.read_exact(&mut b).unwrap();
     assert_eq!(&b, b"hello");
@@ -295,7 +262,7 @@ fn mux_batched_write_all_obeys_small_zero_and_reopened_windows() {
 fn mux_drains_ready_acks_without_fragmenting_frames_or_waiting_for_large_windows() {
     struct AckUsb {
         input: VecDeque<Vec<u8>>,
-        output: Arc<Mutex<Vec<Vec<u8>>>>,
+        output: PacketLog,
         window: u16,
         burst_packets: Arc<Mutex<Vec<usize>>>,
     }
@@ -312,16 +279,9 @@ fn mux_drains_ready_acks_without_fragmenting_frames_or_waiting_for_large_windows
                 let port = u16::from_be_bytes(t[2..4].try_into()?);
                 let seq = u32::from_be_bytes(t[4..8].try_into()?);
                 if t[13] == 2 {
-                    tcp(port, local, 0, 1, 0x12, &[])
+                    syn_ack(port, local)
                 } else if t.len() > 20 {
-                    tcp(
-                        port,
-                        local,
-                        1,
-                        seq.wrapping_add((t.len() - 20) as u32),
-                        0x10,
-                        &[],
-                    )
+                    tcp(port, local, 1, seq.wrapping_add((t.len() - 20) as u32), 0x10, &[])
                 } else {
                     return Ok(());
                 }
@@ -381,10 +341,7 @@ fn mux_drains_ready_acks_without_fragmenting_frames_or_waiting_for_large_windows
         for bytes in output.lock().unwrap().iter().skip(2) {
             let p = mux::decode_packet(bytes, 2).unwrap();
             if p.protocol == 6 && p.payload.len() > 20 {
-                assert_eq!(
-                    u32::from_be_bytes(p.payload[4..8].try_into().unwrap()),
-                    sequence
-                );
+                assert_eq!(u32::from_be_bytes(p.payload[4..8].try_into().unwrap()), sequence);
                 let n = p.payload.len() - 20;
                 assert!(n <= 49152 - 37 && n <= usize::from(window) * 256);
                 sequence += n as u32;
@@ -392,10 +349,7 @@ fn mux_drains_ready_acks_without_fragmenting_frames_or_waiting_for_large_windows
             }
         }
         if window == 1024 {
-            assert!(
-                packets <= 300,
-                "queued ACKs caused {packets} fragmented writes"
-            );
+            assert!(packets <= 300, "queued ACKs caused {packets} fragmented writes");
         }
     }
 }
@@ -433,7 +387,7 @@ fn mux_batched_write_all_stops_on_partial_failure_or_cancellation_without_replay
         let cancel = Arc::new(Mutex::new(std::sync::Weak::new()));
         let session = Arc::new(
             Session::new(FaultUsb {
-                packets: VecDeque::from([version_packet(), tcp(12345, 1, 0, 1, 0x12, &[])]),
+                packets: VecDeque::from([version_packet(), syn_ack(12345, 1)]),
                 attempts: attempts.clone(),
                 cancel: cancel.clone(),
                 cancel_first,
@@ -475,27 +429,17 @@ fn mux_submits_bounded_bursts_with_individual_frames_and_continuous_sequences() 
             cancelled: &std::sync::atomic::AtomicBool,
         ) -> Result<()> {
             assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
-            self.bursts
-                .lock()
-                .unwrap()
-                .push(packets.iter().map(Vec::len).collect());
+            self.bursts.lock().unwrap().push(packets.iter().map(Vec::len).collect());
             for packet in packets {
                 self.write_packet(packet)?;
             }
             Ok(())
         }
     }
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(12345, 1, 0, 1, 0x12, &[]),
-        tcp(12345, 1, 1, 245576, 0x10, &[]),
-    ]);
+    let (usb, output) =
+        mock_mux(vec![version_packet(), syn_ack(12345, 1), tcp(12345, 1, 1, 245576, 0x10, &[])]);
     let bursts = Arc::new(Mutex::new(vec![]));
-    let session = Session::new(BurstUsb {
-        usb,
-        bursts: bursts.clone(),
-    })
-    .unwrap();
+    let session = Session::new(BurstUsb { usb, bursts: bursts.clone() }).unwrap();
     let mut stream = session.connect(12345).unwrap();
     let data: Vec<u8> = (0..400_000).map(|i| (i % 251) as u8).collect();
     stream.write_all(&data).unwrap();
@@ -513,16 +457,10 @@ fn mux_submits_bounded_bursts_with_individual_frames_and_continuous_sequences() 
     let sent = output.lock().unwrap();
     let mut sequence = 1u32;
     for (index, bytes) in sent.iter().skip(1).enumerate() {
-        assert_eq!(
-            u16::from_be_bytes(bytes[12..14].try_into().unwrap()),
-            index as u16
-        );
+        assert_eq!(u16::from_be_bytes(bytes[12..14].try_into().unwrap()), index as u16);
         let packet = mux::decode_packet(bytes, 2).unwrap();
         if packet.protocol == 6 && packet.payload.len() > 20 {
-            assert_eq!(
-                u32::from_be_bytes(packet.payload[4..8].try_into().unwrap()),
-                sequence
-            );
+            assert_eq!(u32::from_be_bytes(packet.payload[4..8].try_into().unwrap()), sequence);
             sequence += (packet.payload.len() - 20) as u32;
         }
     }
@@ -542,15 +480,10 @@ fn mux_reset_refuses_connection_and_bad_frames_fail() {
 
 #[test]
 fn mux_retries_explicit_service_refusal_but_not_bad_handshakes() {
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(12345, 1, 0, 0, 4, &[]),
-        tcp(12345, 2, 0, 1, 0x12, &[]),
-    ]);
+    let (usb, output) =
+        mock_mux(vec![version_packet(), tcp(12345, 1, 0, 0, 4, &[]), syn_ack(12345, 2)]);
     let session = Session::new(usb).unwrap();
-    let mut stream = session
-        .connect_retry(12345, Duration::from_secs(2))
-        .unwrap();
+    let mut stream = session.connect_retry(12345, Duration::from_secs(2)).unwrap();
     stream.write_all(b"image").unwrap();
     let syns = output
         .lock()
@@ -565,10 +498,7 @@ fn mux_retries_explicit_service_refusal_but_not_bad_handshakes() {
     assert_eq!(syns, 2);
     let (usb, output) = mock_mux(vec![version_packet(), tcp(12345, 1, 0, 9, 0x12, &[])]);
     let session = Session::new(usb).unwrap();
-    let error = session
-        .connect_retry(12345, Duration::from_secs(2))
-        .err()
-        .unwrap();
+    let error = session.connect_retry(12345, Duration::from_secs(2)).err().unwrap();
     assert!(error.to_string().contains("invalid mux TCP handshake"));
     assert_eq!(output.lock().unwrap().len(), 3); // version, setup, SYN; corrupt session sends no RST
     assert!(session.connect(12345).is_err());
@@ -576,34 +506,21 @@ fn mux_retries_explicit_service_refusal_but_not_bad_handshakes() {
 
 #[test]
 fn mux_retry_timeout_cleans_up_the_failed_channel() {
-    let (input, incoming) = mpsc::channel();
-    let (output, _outgoing) = mpsc::channel();
+    let (usb, input, _outgoing) = live_mux();
     input.send(version_packet()).unwrap();
-    let session = Session::new(LiveMux {
-        input: incoming,
-        output,
-    })
-    .unwrap();
-    assert!(
-        session
-            .connect_retry(12345, Duration::from_millis(20))
-            .is_err()
-    );
-    input.send(tcp(12345, 2, 0, 1, 0x12, &[])).unwrap();
+    let session = Session::new(usb).unwrap();
+    assert!(session.connect_retry(12345, Duration::from_millis(20)).is_err());
+    input.send(syn_ack(12345, 2)).unwrap();
     assert!(session.connect(12345).is_ok());
 }
 
 #[test]
 fn mux_routes_other_channels_while_reading_and_honors_cancellation() {
-    let (usb, _) = mock_mux(vec![
-        version_packet(),
-        tcp(62078, 1, 0, 1, 0x12, &[]),
-        tcp(1082, 2, 0, 1, 0x12, &[]),
+    let (session, mut main, _) = mock_restored([
+        syn_ack(1082, 2),
         tcp(1082, 2, 1, 1, 0x10, b"FDR"),
         tcp(62078, 1, 1, 1, 0x10, b"OK"),
     ]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
     let mut fdr = session.connect(1082).unwrap();
     let mut b = [0; 2];
     main.read_exact(&mut b).unwrap();
@@ -618,15 +535,10 @@ fn mux_routes_other_channels_while_reading_and_honors_cancellation() {
 
 #[test]
 fn pending_mux_connection_allows_other_writes_and_session_cancellation() {
-    let (input, incoming) = mpsc::channel();
-    let (output, outgoing) = mpsc::channel();
+    let (usb, input, outgoing) = live_mux();
     input.send(version_packet()).unwrap();
-    input.send(tcp(62078, 1, 0, 1, 0x12, &[])).unwrap();
-    let session = Session::new(LiveMux {
-        input: incoming,
-        output,
-    })
-    .unwrap();
+    input.send(syn_ack(62078, 1)).unwrap();
+    let session = Session::new(usb).unwrap();
     let mut main = session.connect(62078).unwrap();
     while outgoing.try_recv().is_ok() {}
     let pending_session = session.clone();
@@ -672,11 +584,7 @@ fn mux_single_packet_failure_prevents_reuse_by_any_channel() {
         }
     }
     for write_all in [false, true] {
-        let (usb, output) = mock_mux(vec![
-            version_packet(),
-            tcp(12345, 1, 0, 1, 0x12, &[]),
-            tcp(54321, 2, 0, 1, 0x12, &[]),
-        ]);
+        let (usb, output) = mock_mux(vec![version_packet(), syn_ack(12345, 1), syn_ack(54321, 2)]);
         let session = Session::new(FaultUsb(usb)).unwrap();
         let mut first = session.connect(12345).unwrap();
         let mut second = session.connect(54321).unwrap();
@@ -685,11 +593,7 @@ fn mux_single_packet_failure_prevents_reuse_by_any_channel() {
         } else {
             first.write(b"payload").unwrap_err()
         };
-        assert!(
-            error
-                .to_string()
-                .contains("injected uncertain USB completion")
-        );
+        assert!(error.to_string().contains("injected uncertain USB completion"));
         let sent = output.lock().unwrap().len();
         assert!(first.write(b"retry").is_err());
         assert!(second.write(b"different channel").is_err());
@@ -697,9 +601,6 @@ fn mux_single_packet_failure_prevents_reuse_by_any_channel() {
         drop(first);
         drop(second);
         assert_eq!(output.lock().unwrap().len(), sent);
-        assert!(
-            !session.disconnected(),
-            "a write failure is not device removal"
-        );
+        assert!(!session.disconnected(), "a write failure is not device removal");
     }
 }

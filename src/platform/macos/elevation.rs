@@ -57,11 +57,7 @@ fn stage_helper(executable: &Path, parent: &Path) -> Result<tempfile::TempDir> {
 fn receive_output(output: Output) -> Result<()> {
     if !output.status.success() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "macOS DFU authorization helper failed ({}): {}",
-            output.status,
-            diagnostic.trim()
-        );
+        bail!("macOS DFU authorization helper failed ({}): {}", output.status, diagnostic.trim());
     }
     receive(output.stdout.as_slice())
 }
@@ -74,9 +70,7 @@ pub(super) fn authorize(prompt: &str, output: impl Write) -> Result<()> {
     let rights = AuthorizationItemSetBuilder::new()
         .add_right("system.privilege.admin")?
         .build();
-    let environment = AuthorizationItemSetBuilder::new()
-        .add_string("prompt", prompt)?
-        .build();
+    let environment = AuthorizationItemSetBuilder::new().add_string("prompt", prompt)?.build();
     let authorization = Authorization::new(
         Some(rights),
         Some(environment),
@@ -90,10 +84,8 @@ pub(super) fn authorize(prompt: &str, output: impl Write) -> Result<()> {
     let result = authorization
         .execute_with_privileges_piped(&executable, ["enter-dfu-helper"], Flags::DEFAULTS)
         .map_err(|error| {
-            anyhow::Error::new(error).context(authorization_message(
-                "AuthorizationExecuteWithPrivileges",
-                error.code(),
-            ))
+            anyhow::Error::new(error)
+                .context(authorization_message("AuthorizationExecuteWithPrivileges", error.code()))
         })
         .and_then(|input| forward_report(input, output));
     authorization.destroy_rights();
@@ -110,16 +102,14 @@ fn authorization_message(operation: &str, code: i32) -> String {
     format!("{reason}: {operation} returned OSStatus {code}")
 }
 
+fn read_report(input: impl Read) -> Result<Vec<u8>> {
+    crate::storage::read_limited(input, 1024 * 1024, "macOS DFU helper result is too large")
+}
+
 fn forward_report(input: impl Read, mut output: impl Write) -> Result<()> {
-    let data =
-        crate::storage::read_limited(input, 1024 * 1024, "macOS DFU helper result is too large")
-            .context("reading the privileged macOS DFU helper result")?;
-    output
-        .write_all(&data)
-        .context("forwarding the macOS DFU helper result")?;
-    output
-        .flush()
-        .context("flushing the macOS DFU helper result")
+    let data = read_report(input).context("reading the privileged macOS DFU helper result")?;
+    output.write_all(&data).context("forwarding the macOS DFU helper result")?;
+    output.flush().context("flushing the macOS DFU helper result")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,9 +141,7 @@ pub(super) fn report(task: impl FnOnce() -> Result<()>, mut output: impl Write) 
 
 fn receive(input: impl Read) -> Result<()> {
     // A successful launch or EOF does not prove that the hardware command ran.
-    let data =
-        crate::storage::read_limited(input, 1024 * 1024, "macOS DFU helper result is too large")
-            .context("reading macOS DFU helper result")?;
+    let data = read_report(input).context("reading macOS DFU helper result")?;
     let report: Report = serde_json::from_slice(&data)
         .context("The macOS DFU helper exited without a complete result")?;
     for mut record in report.logs {

@@ -10,9 +10,7 @@ fn usb_removal_is_distinct_from_protocol_timeout_and_cancel_errors() {
         ));
     }
     #[cfg(windows)]
-    assert!(!mux::is_device_removal(
-        &std::io::Error::from_raw_os_error(995).into()
-    ));
+    assert!(!mux::is_device_removal(&std::io::Error::from_raw_os_error(995).into()));
     assert!(mux::is_device_removal(
         &anyhow::Error::new(nusb::transfer::TransferError::Disconnected).context("USB read")
     ));
@@ -34,18 +32,11 @@ fn driver_configuration_is_targeted_and_never_overwrites_existing_sources() {
     assert!(inf.contains("CatalogFile=zalivka.cat"));
     assert!(!inf.contains("USB\\VID_05AC\n"));
     assert!(drivers::winusb_inf(0x12a8, None).is_err());
-    assert!(
-        drivers::winusb_inf(0x12a8, Some(2))
-            .unwrap()
-            .contains("PID_12A8&MI_02")
-    );
+    assert!(drivers::winusb_inf(0x12a8, Some(2)).unwrap().contains("PID_12A8&MI_02"));
     let dir = tempfile::tempdir().unwrap();
     drivers::export(dir.path(), 0x1227, None).unwrap();
     assert!(drivers::export(dir.path(), 0x1281, None).is_err());
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("zalivka.inf")).unwrap(),
-        inf
-    );
+    assert_eq!(std::fs::read_to_string(dir.path().join("zalivka.inf")).unwrap(), inf);
     assert!(zalivka::storage::available(dir.path()).unwrap() > 0);
     assert!(zalivka::storage::require(dir.path(), u64::MAX).is_err());
 }
@@ -80,14 +71,7 @@ fn parse_dfu_serial_and_nonces() {
 #[test]
 fn metadata_usb_identifiers_reject_duplicates_and_share_hex_syntax_with_cli() {
     let serial = "CPID:8103 BDID:0A ECID:12 SDOM:1 CPFM:3 IBFL:10";
-    for field in [
-        "CPID:8103",
-        "BDID:0A",
-        "ECID:12",
-        "SDOM:1",
-        "CPFM:3",
-        "IBFL:10",
-    ] {
+    for field in ["CPID:8103", "BDID:0A", "ECID:12", "SDOM:1", "CPFM:3", "IBFL:10"] {
         assert!(
             DeviceInfo::parse(&format!("{serial} {field}"), Mode::Dfu).is_err(),
             "duplicate {field}"
@@ -159,10 +143,7 @@ fn dfu_crc_and_packet_boundaries() {
         let data = vec![0xaa; len];
         let packets = dfu_packets(&data).unwrap();
         assert!(packets.iter().all(|(_, p)| p.len() <= 2048));
-        let joined: Vec<u8> = packets
-            .iter()
-            .flat_map(|(_, p)| p.iter().copied())
-            .collect();
+        let joined: Vec<u8> = packets.iter().flat_map(|(_, p)| p.iter().copied()).collect();
         assert_eq!(joined.len(), len + 16);
         assert_eq!(&joined[..len], data);
         let crc = u32::from_le_bytes(joined[joined.len() - 4..].try_into().unwrap());
@@ -184,10 +165,7 @@ fn getenv_only_queries_the_named_variable_without_bulk_writes_or_reset() {
         ..Default::default()
     };
     assert_eq!(dfu::getenv(&mut usb, "auto-boot").unwrap(), "true");
-    assert_eq!(
-        usb.controls,
-        vec![(0x40, 0, 0, b"getenv auto-boot\0".to_vec())]
-    );
+    assert_eq!(usb.controls, vec![(0x40, 0, 0, b"getenv auto-boot\0".to_vec())]);
     assert_eq!(usb.requests, vec![(0x40, 0, 0), (0xc0, 0, 0)]);
     assert!(usb.bulk.is_empty());
     assert_eq!(usb.resets, 0);
@@ -202,20 +180,12 @@ fn getenv_reads_persistent_boot_breadcrumbs_longer_than_255_bytes() {
         reads: [reply].into(),
         ..Default::default()
     };
-    assert_eq!(
-        dfu::getenv(&mut usb, "boot-breadcrumbs").unwrap(),
-        breadcrumbs
-    );
+    assert_eq!(dfu::getenv(&mut usb, "boot-breadcrumbs").unwrap(), breadcrumbs);
 }
 
 #[test]
 fn getenv_rejects_command_injection_and_reports_invalid_replies() {
-    for name in [
-        "",
-        "auto-boot; saveenv",
-        "boot-command\nreboot",
-        "auto-boot\0",
-    ] {
+    for name in ["", "auto-boot; saveenv", "boot-command\nreboot", "auto-boot\0"] {
         let mut usb = MockUsb::default();
         assert!(dfu::getenv(&mut usb, name).is_err());
         assert!(usb.requests.is_empty());
@@ -259,10 +229,7 @@ fn port_dfu_uses_small_packets_without_a_soc_suffix() {
         let mut reads = VecDeque::from([vec![2]]);
         reads.extend((0..blocks).map(|_| vec![0, 0, 0, 0, 5, 0]));
         reads.extend([vec![0, 0, 0, 0, 6, 0], vec![0, 0, 0, 0, 7, 0]]);
-        let mut usb = MockUsb {
-            reads,
-            ..Default::default()
-        };
+        let mut usb = MockUsb { reads, ..Default::default() };
         let data = vec![0xaa; size];
         dfu::upload(&mut usb, Mode::PortDfu, &data, true).unwrap();
         assert_eq!(usb.controls.len(), blocks + 1);
@@ -315,10 +282,7 @@ fn dfu_suffix_continuation_is_sent_before_getstatus() {
         let blocks = size.div_ceil(dfu::BLOCK_SIZE);
         let mut reads = VecDeque::from([vec![2]]);
         reads.extend((0..blocks).map(|_| vec![0, 0, 0, 0, 5, 0]));
-        let mut usb = MockUsb {
-            reads,
-            ..Default::default()
-        };
+        let mut usb = MockUsb { reads, ..Default::default() };
         dfu::upload(&mut usb, Mode::Dfu, &vec![0xaa; size], false).unwrap();
         let packets = dfu_packets(&vec![0xaa; size]).unwrap();
         assert_eq!(
@@ -339,29 +303,19 @@ fn dfu_suffix_continuation_is_sent_before_getstatus() {
         assert!(usb.reads.is_empty());
         // At this boundary the payload and suffix must be adjacent DNLOADs.
         if size == 2048 {
-            assert_eq!(
-                usb.requests,
-                [(0xa1, 5, 0), (0x21, 1, 0), (0x21, 1, 0), (0xa1, 3, 0)]
-            );
+            assert_eq!(usb.requests, [(0xa1, 5, 0), (0x21, 1, 0), (0x21, 1, 0), (0xa1, 3, 0)]);
         }
     }
 }
 
 #[test]
 fn dfu_upload_borrows_complete_blocks_and_preserves_the_suffix_bytes() {
-    for size in [
-        3 * dfu::BLOCK_SIZE + 2032,
-        3 * dfu::BLOCK_SIZE + 2033,
-        4 * dfu::BLOCK_SIZE,
-    ] {
+    for size in [3 * dfu::BLOCK_SIZE + 2032, 3 * dfu::BLOCK_SIZE + 2033, 4 * dfu::BLOCK_SIZE] {
         let data: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
         let blocks = size.div_ceil(dfu::BLOCK_SIZE);
         let mut reads = VecDeque::from([vec![2]]);
         reads.extend((0..blocks).map(|_| vec![0, 0, 0, 0, 5, 0]));
-        let mut usb = MockUsb {
-            reads,
-            ..Default::default()
-        };
+        let mut usb = MockUsb { reads, ..Default::default() };
         dfu::upload(&mut usb, Mode::Dfu, &data, false).unwrap();
         // Observe what the transport actually receives; these buffers must
         // point into the original image rather than a second image-sized copy.
@@ -374,11 +328,7 @@ fn dfu_upload_borrows_complete_blocks_and_preserves_the_suffix_bytes() {
             .map(|(_, _, block, bytes)| (block, bytes))
             .collect();
         assert_eq!(actual, dfu_packets(&data).unwrap());
-        assert!(
-            actual
-                .iter()
-                .all(|(_, bytes)| bytes.len() <= dfu::BLOCK_SIZE)
-        );
+        assert!(actual.iter().all(|(_, bytes)| bytes.len() <= dfu::BLOCK_SIZE));
         assert!(usb.reads.is_empty());
         assert_eq!(usb.resets, 0);
     }
@@ -401,64 +351,18 @@ fn dfu_error_never_resets_or_sends_remaining_data() {
 fn dfu_transfer_errors_identify_the_failed_request_without_replaying_it() {
     for (size, read_error, write_error, writes, requests, context) in [
         (2049, Some(0), None, 0, 1, "DFU GETSTATE before upload"),
-        (
-            2049,
-            None,
-            Some(0),
-            1,
-            2,
-            "DFU DNLOAD block 0; offset=0/2049; packet=2048 B",
-        ),
-        (
-            2049,
-            None,
-            Some(1),
-            2,
-            4,
-            "DFU DNLOAD block 1; offset=2048/2049; packet=17 B",
-        ),
-        (
-            2048,
-            None,
-            Some(1),
-            2,
-            3,
-            "DFU DNLOAD block 0; offset=2048/2048; packet=16 B",
-        ),
-        (
-            2049,
-            Some(1),
-            None,
-            1,
-            3,
-            "DFU GETSTATUS after block 0; submitted=2048/2049 B",
-        ),
-        (
-            2049,
-            Some(2),
-            None,
-            2,
-            5,
-            "DFU GETSTATUS after block 1; submitted=2049/2049 B",
-        ),
-        (
-            2049,
-            None,
-            Some(2),
-            3,
-            6,
-            "DFU final zero-length DNLOAD block 2",
-        ),
+        (2049, None, Some(0), 1, 2, "DFU DNLOAD block 0; offset=0/2049; packet=2048 B"),
+        (2049, None, Some(1), 2, 4, "DFU DNLOAD block 1; offset=2048/2049; packet=17 B"),
+        (2048, None, Some(1), 2, 3, "DFU DNLOAD block 0; offset=2048/2048; packet=16 B"),
+        (2049, Some(1), None, 1, 3, "DFU GETSTATUS after block 0; submitted=2048/2049 B"),
+        (2049, Some(2), None, 2, 5, "DFU GETSTATUS after block 1; submitted=2049/2049 B"),
+        (2049, None, Some(2), 3, 6, "DFU final zero-length DNLOAD block 2"),
         (2049, Some(3), None, 3, 7, "DFU manifestation GETSTATUS 1/2"),
         (2049, Some(4), None, 3, 8, "DFU manifestation GETSTATUS 2/2"),
     ] {
         let failures = |after: Option<usize>| {
             after
-                .map(|after| {
-                    std::iter::repeat_n(None, after)
-                        .chain(Some(Some(121)))
-                        .collect()
-                })
+                .map(|after| std::iter::repeat_n(None, after).chain(Some(Some(121))).collect())
                 .unwrap_or_default()
         };
         let mut usb = MockUsb {
@@ -476,13 +380,7 @@ fn dfu_transfer_errors_identify_the_failed_request_without_replaying_it() {
         };
         let error = dfu::upload(&mut usb, Mode::Dfu, &vec![0xaa; size], true).unwrap_err();
         assert_eq!(error.to_string(), context);
-        assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .raw_os_error(),
-            Some(121)
-        );
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(121));
         assert!(!error.is::<dfu::ResetFailure>());
         assert_eq!(usb.controls.len(), writes, "{context}");
         assert_eq!(usb.requests.len(), requests, "{context}");
@@ -493,25 +391,14 @@ fn dfu_transfer_errors_identify_the_failed_request_without_replaying_it() {
 #[test]
 fn dfu_reset_failure_marks_a_completed_upload_and_preserves_the_os_error() {
     let mut usb = MockUsb {
-        reads: [
-            vec![2],
-            vec![0, 0, 0, 0, 5, 0],
-            vec![0, 0, 0, 0, 6, 0],
-            vec![0, 0, 0, 0, 8, 0],
-        ]
-        .into(),
+        reads: [vec![2], vec![0, 0, 0, 0, 5, 0], vec![0, 0, 0, 0, 6, 0], vec![0, 0, 0, 0, 8, 0]]
+            .into(),
         reset_error: Some(2),
         ..Default::default()
     };
     let error = dfu::upload(&mut usb, Mode::Dfu, b"image", true).unwrap_err();
     assert!(error.is::<dfu::ResetFailure>());
-    assert_eq!(
-        error
-            .downcast_ref::<std::io::Error>()
-            .unwrap()
-            .raw_os_error(),
-        Some(2)
-    );
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(2));
     assert_eq!(usb.controls.len(), 2);
     assert_eq!(usb.controls[1], (0x21, 1, 1, vec![]));
     assert_eq!(usb.resets, 1);
@@ -525,11 +412,7 @@ fn dfu_waiting_for_reset_rejects_a_fresh_upload_without_writing() {
         ..Default::default()
     };
     let error = dfu::upload(&mut usb, Mode::Dfu, b"image", true).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("expected DFU idle state 2, got 8")
-    );
+    assert!(error.to_string().contains("expected DFU idle state 2, got 8"));
     assert!(usb.controls.is_empty());
     assert!(usb.bulk.is_empty());
     assert_eq!(usb.resets, 0);
@@ -541,10 +424,7 @@ fn recovery_bulk_and_nul_terminated_commands() {
     dfu::upload(&mut usb, Mode::Recovery, &[1; 512], false).unwrap();
     assert_eq!(usb.bulk.iter().map(Vec::len).collect::<Vec<_>>(), [512, 0]);
     dfu::command(&mut usb, "go", true).unwrap();
-    assert_eq!(
-        usb.controls.last().unwrap(),
-        &(0x40, 1, 0, b"go\0".to_vec())
-    );
+    assert_eq!(usb.controls.last().unwrap(), &(0x40, 1, 0, b"go\0".to_vec()));
     assert!(dfu::command(&mut usb, "go\0other", false).is_err());
 }
 
@@ -595,19 +475,10 @@ fn kernel_boot_attempts_bootx_once_even_when_the_transfer_notification_fails() {
             let result = dfu::boot_kernel(&mut usb);
             assert_eq!(result.is_err(), bootx_error.is_some());
             if let Err(error) = result {
-                assert_eq!(
-                    error
-                        .downcast_ref::<std::io::Error>()
-                        .unwrap()
-                        .raw_os_error(),
-                    Some(2)
-                );
+                assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(2));
                 assert!(error.to_string().contains("bootx"));
             }
-            assert_eq!(
-                usb.controls,
-                [(0x21, 1, 0, vec![]), (0x40, 1, 0, b"bootx\0".to_vec())]
-            );
+            assert_eq!(usb.controls, [(0x21, 1, 0, vec![]), (0x40, 1, 0, b"bootx\0".to_vec())]);
             assert!(usb.control_errors.is_empty());
             assert_eq!(usb.resets, 0);
             assert!(usb.bulk.is_empty());
@@ -639,10 +510,7 @@ impl RecoveryTransport for MockUsb {
             .reads
             .pop_front()
             .ok_or_else(|| anyhow::anyhow!("unexpected USB read"))?;
-        anyhow::ensure!(
-            reply.len() <= usize::from(length),
-            "USB response exceeds wLength"
-        );
+        anyhow::ensure!(reply.len() <= usize::from(length), "USB response exceeds wLength");
         Ok(reply)
     }
     fn control_out(&mut self, k: u8, r: u8, v: u16, _: u16, b: &[u8]) -> Result<()> {
@@ -662,8 +530,7 @@ impl RecoveryTransport for MockUsb {
         Ok(())
     }
     fn bulk_out_batch(&mut self, packets: &[&[u8]]) -> Result<()> {
-        self.bulk_batches
-            .push(packets.iter().map(|p| p.len()).collect());
+        self.bulk_batches.push(packets.iter().map(|p| p.len()).collect());
         for packet in packets {
             self.bulk_out(packet)?;
         }

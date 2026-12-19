@@ -1,18 +1,59 @@
 //! Bounded AEA profile 1 authentication and plaintext measurement.
-use super::{MAX_AUTH, Prefix, PublicFcs};
+use super::{MAX_KEY_SIZE, PREFIX_TAIL, Prefix, PublicFcs, metadata_end};
 use anyhow::{Context, Result, ensure};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::{fs::File, io::Read, path::Path};
 
 #[derive(Default)]
 pub struct Options {
     pub key: Option<[u8; 32]>,
     pub private_key: Option<Vec<u8>>,
     pub online: bool,
+}
+
+impl Options {
+    /// Load a local key without contacting the public FCS service.
+    pub fn from_inputs(
+        key: Option<&str>,
+        private_key: Option<&Path>,
+        online: bool,
+    ) -> Result<Self> {
+        ensure!(key.is_none() || private_key.is_none(), "choose only one AEA key source");
+        let key = key
+            .map(|value| {
+                crate::device::decode_hex(value)?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("AEA archive key must contain 32 bytes"))
+            })
+            .transpose()?;
+        let private_key = private_key
+            .map(|path| {
+                crate::storage::read_limited(
+                    File::open(path)?,
+                    MAX_KEY_SIZE as u64,
+                    "AEA private key exceeds 64 KiB",
+                )
+            })
+            .transpose()?;
+        Ok(Self { key, private_key, online })
+    }
+
+    fn archive_key(&self, prefix: Prefix) -> Result<Option<[u8; 32]>> {
+        if let Some(key) = self.key {
+            return Ok(Some(key));
+        }
+        let Prefix::Public(public) = prefix else {
+            return Ok(None);
+        };
+        if let Some(pem) = &self.private_key {
+            return public.unwrap_key(pem).map(Some);
+        }
+        self.online.then(|| public.fetch_key()).transpose()
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -48,8 +89,7 @@ fn decrypt(data: &mut [u8], material: &[u8; 80]) -> Result<()> {
         ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&material[32..64], &material[64..])?;
     cipher
         .try_apply_keystream(data)
-        .map_err(|_| anyhow::anyhow!("AEA AES counter overflow"))?;
-    Ok(())
+        .map_err(|_| anyhow::anyhow!("AEA AES counter overflow"))
 }
 
 pub(super) fn root_header(
@@ -72,8 +112,55 @@ pub(super) fn root_header(
 fn u32le(data: &[u8]) -> u32 {
     u32::from_le_bytes(data[..4].try_into().expect("fixed header field"))
 }
+
 fn u64le(data: &[u8]) -> u64 {
     u64::from_le_bytes(data[..8].try_into().expect("fixed header field"))
+}
+
+fn compression_name(compression: u8) -> &'static str {
+    match compression {
+        b'-' => "none",
+        b'e' => "lzfse",
+        b'f' => "lzvn",
+        b'b' => "lzbitmap",
+        b'z' => "zlib",
+        b'4' => "lz4",
+        _ => "unsupported",
+    }
+}
+
+fn segment_sizes(
+    header: &[u8],
+    segment_size: usize,
+    plaintext_left: u64,
+    encrypted_left: u64,
+) -> Result<Option<(usize, usize)>> {
+    let raw = u32le(header) as usize;
+    let compressed = u32le(&header[4..]) as usize;
+    if raw == 0 {
+        ensure!(compressed == 0 && plaintext_left == 0, "invalid empty AEA segment");
+        return Ok(None);
+    }
+    ensure!(
+        raw as u64 == plaintext_left.min(segment_size as u64),
+        "invalid AEA plaintext segment size"
+    );
+    ensure!(
+        (1..=segment_size).contains(&compressed) && compressed as u64 <= encrypted_left,
+        "invalid AEA encrypted segment size"
+    );
+    Ok(Some((raw, compressed)))
+}
+
+fn verify_checksum(checksum: u8, output: &[u8], expected: &[u8]) -> Result<()> {
+    match checksum {
+        2 => {
+            ensure!(Sha256::digest(output).as_slice() == expected, "AEA SHA-256 checksum mismatch")
+        }
+        1 => ensure!(murmur64(output).to_le_bytes() == expected, "AEA Murmur checksum mismatch"),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Authenticate all encrypted blocks even if a compression method is unknown.
@@ -85,51 +172,29 @@ pub fn verify(
     mut plaintext: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Verification> {
     let mut header = [0; 12];
-    reader
-        .read_exact(&mut header)
-        .context("truncated AEA header")?;
+    reader.read_exact(&mut header).context("truncated AEA header")?;
     ensure!(&header[..4] == b"AEA1", "invalid AEA magic");
-    let auth_size = u32le(&header[8..]) as usize;
-    ensure!(
-        auth_size <= MAX_AUTH,
-        "AEA authentication metadata exceeds 1 MiB"
-    );
-    let prefix_size = 12 + auth_size + 144;
+    let end = metadata_end(&header)?;
+    let prefix_size = end + PREFIX_TAIL;
     ensure!(length >= prefix_size as u64, "truncated AEA prefix");
     let mut prefix = header.to_vec();
     prefix.resize(prefix_size, 0);
-    reader
-        .read_exact(&mut prefix[12..])
-        .context("truncated AEA prefix")?;
+    reader.read_exact(&mut prefix[12..]).context("truncated AEA prefix")?;
     let mut report = Verification::default();
-    if u32le(&header[4..]) != 1 {
-        report.skipped_reason = Some(format!(
-            "unsupported AEA profile {:#x}",
-            u32le(&header[4..])
-        ));
+    let profile = u32le(&header[4..]);
+    if profile != 1 {
+        report.skipped_reason = Some(format!("unsupported AEA profile {profile:#x}"));
         return Ok(report);
     }
-    let public = PublicFcs::from_prefix(&prefix)?;
-    let key = if let Some(key) = options.key {
-        Some(key)
-    } else if let Prefix::Public(public) = public {
-        if let Some(pem) = &options.private_key {
-            Some(public.unwrap_key(pem)?)
-        } else if options.online {
-            Some(public.fetch_key()?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let Some(key) = key else {
-        report.skipped_reason = Some(if options.online || options.private_key.is_some() {
+    let Some(key) = options.archive_key(PublicFcs::from_prefix(&prefix)?)? else {
+        let reason = if options.online || options.private_key.is_some() {
             "no supported public FCS key metadata; supply --aea-key"
-        } else { "AEA key unavailable in offline mode; supply --aea-key, --aea-private-key or --online" }.into());
+        } else {
+            "AEA key unavailable in offline mode; supply --aea-key, --aea-private-key or --online"
+        };
+        report.skipped_reason = Some(reason.into());
         return Ok(report);
     };
-    let end = 12 + auth_size;
     let (main, root) = root_header(
         &key,
         prefix[end..end + 32].try_into()?,
@@ -140,14 +205,8 @@ pub fn verify(
     ensure!(u64le(&root[8..]) == length, "AEA encrypted size mismatch");
     let segment_size = u32le(&root[16..]) as usize;
     let segment_count = u32le(&root[20..]) as usize;
-    ensure!(
-        (1..=64 * 1024 * 1024).contains(&segment_size),
-        "AEA segment size exceeds limit"
-    );
-    ensure!(
-        (1..=4096).contains(&segment_count),
-        "AEA segments per cluster exceeds limit"
-    );
+    ensure!((1..=64 * 1024 * 1024).contains(&segment_size), "AEA segment size exceeds limit");
+    ensure!((1..=4096).contains(&segment_count), "AEA segments per cluster exceeds limit");
     let compression = root[24];
     let checksum = root[25];
     let checksum_size = match checksum {
@@ -156,22 +215,13 @@ pub fn verify(
         2 => 32,
         _ => anyhow::bail!("unsupported AEA checksum {checksum}"),
     };
-    report.compression = Some(
-        match compression {
-            b'-' => "none",
-            b'e' => "lzfse",
-            b'f' => "lzvn",
-            b'b' => "lzbitmap",
-            b'z' => "zlib",
-            b'4' => "lz4",
-            _ => "unsupported",
-        }
-        .into(),
-    );
-    let mut cluster_mac = prefix[end + 112..end + 144].to_vec();
-    let mut consumed = prefix_size as u64;
+    report.compression = Some(compression_name(compression).into());
+    let mut cluster_mac: [u8; 32] = prefix[prefix_size - 32..].try_into()?;
+    let mut body = reader.take(length - prefix_size as u64);
+    let stride = 8 + checksum_size;
+    let mut headers = vec![0; stride * segment_count];
+    let mut salt = vec![0; 32 + 32 * segment_count];
     let mut decoded = 0u64;
-    let mut complete = true;
     let mut scratch = Vec::new();
     let mut output = Vec::new();
     while decoded < file_size {
@@ -183,73 +233,36 @@ pub fn verify(
             &[b"AEA_CK".as_slice(), &cluster_index.to_le_bytes()].concat(),
         )?;
         let material = derive::<80>(&cluster_key, None, b"AEA_CHEK")?;
-        let header_size = (8 + checksum_size) * segment_count;
-        let mut headers = vec![0; header_size];
-        let mut salt = vec![0; 32 + 32 * segment_count];
         ensure!(
-            consumed + (header_size + salt.len()) as u64 <= length,
+            (headers.len() + salt.len()) as u64 <= body.limit(),
             "truncated AEA cluster header"
         );
-        reader.read_exact(&mut headers)?;
-        reader.read_exact(&mut salt)?;
-        consumed += (header_size + salt.len()) as u64;
+        body.read_exact(&mut headers)?;
+        body.read_exact(&mut salt)?;
         authenticate(&material[..32], &cluster_mac, &headers, &salt)
             .with_context(|| format!("AEA cluster {cluster_index}"))?;
         decrypt(&mut headers, &material)?;
-        for (index, header) in headers.chunks_exact(8 + checksum_size).enumerate() {
+        for (index, header) in headers.chunks_exact(stride).enumerate() {
             crate::progress::check_cancelled()?;
-            let raw_size = u32le(header) as usize;
-            let compressed_size = u32le(&header[4..]) as usize;
-            if raw_size == 0 {
-                ensure!(
-                    compressed_size == 0 && decoded == file_size,
-                    "invalid empty AEA segment"
-                );
+            let Some((raw_size, compressed_size)) =
+                segment_sizes(header, segment_size, file_size - decoded, body.limit())?
+            else {
                 continue;
-            }
-            ensure!(
-                raw_size <= segment_size
-                    && raw_size as u64 == (file_size - decoded).min(segment_size as u64),
-                "invalid AEA plaintext segment size"
-            );
-            ensure!(
-                compressed_size > 0
-                    && compressed_size <= segment_size
-                    && consumed + compressed_size as u64 <= length,
-                "invalid AEA encrypted segment size"
-            );
+            };
             scratch.resize(compressed_size, 0);
-            reader.read_exact(&mut scratch)?;
-            consumed += compressed_size as u64;
+            body.read_exact(&mut scratch)?;
             let material = derive::<80>(
                 &cluster_key,
                 None,
                 &[b"AEA_SK".as_slice(), &(index as u32).to_le_bytes()].concat(),
             )?;
-            authenticate(
-                &material[..32],
-                &salt[32 + 32 * index..64 + 32 * index],
-                &scratch,
-                &[],
-            )
-            .with_context(|| format!("AEA cluster {cluster_index} segment {index}"))?;
+            authenticate(&material[..32], &salt[32 + 32 * index..64 + 32 * index], &scratch, &[])
+                .with_context(|| format!("AEA cluster {cluster_index} segment {index}"))?;
             decrypt(&mut scratch, &material)?;
-            output.clear();
-            if decompress(compression, &scratch, raw_size, &mut output)? {
-                match checksum {
-                    2 => ensure!(
-                        Sha256::digest(&output).as_slice() == &header[8..],
-                        "AEA SHA-256 checksum mismatch"
-                    ),
-                    1 => ensure!(
-                        murmur64(&output).to_le_bytes() == header[8..],
-                        "AEA Murmur checksum mismatch"
-                    ),
-                    _ => {}
-                }
-                plaintext(&output)?;
+            if let Some(bytes) = decompress(compression, &scratch, raw_size, &mut output)? {
+                verify_checksum(checksum, bytes, &header[8..])?;
+                plaintext(bytes)?;
             } else {
-                complete = false;
                 report.skipped_reason = Some(format!(
                     "unsupported AEA compression {compression:#x}; plaintext digests not checked"
                 ));
@@ -260,72 +273,82 @@ pub fn verify(
         cluster_mac.copy_from_slice(&salt[..32]);
         report.clusters += 1;
     }
-    if consumed < length {
-        let material = derive::<80>(&main, None, b"AEA_PAK")?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&material[..32])?;
-        let mut buffer = [0; 64 * 1024];
-        while consumed < length {
-            crate::progress::check_cancelled()?;
-            let n = ((length - consumed).min(buffer.len() as u64)) as usize;
-            reader.read_exact(&mut buffer[..n])?;
-            mac.update(&buffer[..n]);
-            consumed += n as u64;
-        }
-        mac.verify_slice(&cluster_mac)
-            .map_err(|_| anyhow::anyhow!("AEA padding HMAC mismatch"))?;
+    if body.limit() > 0 {
+        verify_padding(&mut body, &main, &cluster_mac)?;
     }
     report.integrity_verified = true;
-    report.content_verified = complete;
+    report.content_verified = report.skipped_reason.is_none();
     report.plaintext_bytes = decoded;
     Ok(report)
 }
 
-fn decompress(compression: u8, data: &[u8], expected: usize, output: &mut Vec<u8>) -> Result<bool> {
+fn verify_padding(
+    reader: &mut std::io::Take<impl Read>,
+    main: &[u8; 32],
+    cluster_mac: &[u8; 32],
+) -> Result<()> {
+    let material = derive::<80>(main, None, b"AEA_PAK")?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&material[..32])?;
+    let mut buffer = [0; 64 * 1024];
+    while reader.limit() != 0 {
+        crate::progress::check_cancelled()?;
+        let n = reader.limit().min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..n])?;
+        mac.update(&buffer[..n]);
+    }
+    mac.verify_slice(cluster_mac)
+        .map_err(|_| anyhow::anyhow!("AEA padding HMAC mismatch"))
+}
+
+fn decompress<'a>(
+    compression: u8,
+    data: &'a [u8],
+    expected: usize,
+    output: &'a mut Vec<u8>,
+) -> Result<Option<&'a [u8]>> {
+    // A stored segment is already plaintext. Reuse its buffer even for unknown codecs.
     if data.len() == expected {
-        output.extend_from_slice(data);
-    } else {
-        match compression {
-            b'e' | b'f' => {
-                let wrapped;
-                let input = if compression == b'f' {
-                    wrapped = [
-                        b"bvxn".as_slice(),
-                        &(expected as u32).to_le_bytes(),
-                        &(data.len() as u32).to_le_bytes(),
-                        data,
-                        b"bvx$",
-                    ]
-                    .concat();
-                    wrapped.as_slice()
-                } else {
-                    data
-                };
-                let mut decoder = lzfse_rust::LzfseRingDecoder::default();
-                let mut reader = decoder.reader_bytes(input);
-                reader
-                    .by_ref()
-                    .take(expected as u64 + 1)
-                    .read_to_end(output)?;
-            }
-            b'b' => {
-                zbitmap::decompress(data, output, expected)?;
-            }
-            b'z' => {
-                flate2::read::ZlibDecoder::new(data)
-                    .take(expected as u64 + 1)
-                    .read_to_end(output)?;
-            }
-            b'4' => {
-                output.resize(expected, 0);
-                let size = lz4_flex::block::decompress_into(data, output)?;
-                ensure!(size == expected, "AEA LZ4 size mismatch");
-            }
-            b'-' => anyhow::bail!("compressed segment with AEA compression disabled"),
-            _ => return Ok(false),
+        return Ok(Some(data));
+    }
+    output.clear();
+    let limit = expected as u64 + 1;
+    match compression {
+        b'e' | b'f' => {
+            let wrapped;
+            let input = if compression == b'f' {
+                wrapped = [
+                    b"bvxn".as_slice(),
+                    &(expected as u32).to_le_bytes(),
+                    &(data.len() as u32).to_le_bytes(),
+                    data,
+                    b"bvx$",
+                ]
+                .concat();
+                wrapped.as_slice()
+            } else {
+                data
+            };
+            lzfse_rust::LzfseRingDecoder::default()
+                .reader_bytes(input)
+                .take(limit)
+                .read_to_end(output)?;
         }
+        b'b' => {
+            zbitmap::decompress(data, output, expected)?;
+        }
+        b'z' => {
+            flate2::read::ZlibDecoder::new(data).take(limit).read_to_end(output)?;
+        }
+        b'4' => {
+            output.resize(expected, 0);
+            let size = lz4_flex::block::decompress_into(data, output)?;
+            ensure!(size == expected, "AEA LZ4 size mismatch");
+        }
+        b'-' => anyhow::bail!("compressed segment with AEA compression disabled"),
+        _ => return Ok(None),
     }
     ensure!(output.len() == expected, "AEA decompressed size mismatch");
-    Ok(true)
+    Ok(Some(output))
 }
 
 // AEA uses MurmurHash3 x64's first word with a 64-bit seed (not the

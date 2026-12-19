@@ -9,6 +9,8 @@ use ureq::Proxy;
 
 use crate::platform::proxy::Negotiate;
 
+const MAX_AUTH_BODY: usize = 1024 * 1024;
+
 pub(super) trait Connection: Read + Write {
     fn timeout(&mut self, remaining: Duration) -> Result<()>;
 }
@@ -21,19 +23,13 @@ pub(super) fn connect<S: Connection>(
     reconnect: impl FnMut(Duration) -> Result<S>,
 ) -> Result<()> {
     let mut auth: Option<Negotiate> = None;
-    let final_token = handshake(
-        stream,
-        target,
-        proxy,
-        timeout,
-        reconnect,
-        |scheme, challenge| {
-            if auth.is_none() {
-                auth = Some(Negotiate::new(scheme, proxy.host())?);
-            }
-            auth.as_mut().unwrap().step(challenge)
-        },
-    )?;
+    let final_token = handshake(stream, target, proxy, timeout, reconnect, |scheme, challenge| {
+        let auth = match &mut auth {
+            Some(auth) => auth,
+            None => auth.insert(Negotiate::new(scheme, proxy.host())?),
+        };
+        auth.step(challenge)
+    })?;
     // Some CONNECT proxies accept the client's ticket without returning an
     // AP-REP/SPNEGO final token. Mutual authentication is optional for this
     // transport; TLS still authenticates the destination (and HTTPS proxy).
@@ -60,18 +56,21 @@ fn remaining(deadline: Instant) -> Result<Duration> {
     Ok(duration)
 }
 
-fn header(stream: &mut impl Connection, deadline: Instant) -> Result<Vec<u8>> {
+// Stop exactly at the delimiter. Any following bytes may already belong to
+// the tunneled protocol, and the connection has no pushback buffer.
+fn read_until(
+    stream: &mut impl Connection,
+    deadline: Instant,
+    delimiter: &[u8],
+    limit: usize,
+    too_long: &str,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
-        ensure!(
-            bytes.len() < 131072,
-            "proxy response header exceeds 128 KiB"
-        );
+    while !bytes.ends_with(delimiter) {
+        ensure!(bytes.len() < limit, "{too_long}");
         stream.timeout(remaining(deadline)?)?;
         let mut byte = [0];
-        stream
-            .read_exact(&mut byte)
-            .context("reading HTTP proxy response")?;
+        stream.read_exact(&mut byte).context("reading HTTP proxy response")?;
         bytes.push(byte[0]);
     }
     Ok(bytes)
@@ -106,10 +105,7 @@ fn challenges(value: &str) -> Vec<(&str, Option<&str>)> {
 }
 
 fn discard(stream: &mut impl Connection, mut length: usize, deadline: Instant) -> Result<()> {
-    ensure!(
-        length <= 1024 * 1024,
-        "proxy authentication response body exceeds 1 MiB"
-    );
+    ensure!(length <= MAX_AUTH_BODY, "proxy authentication response body exceeds 1 MiB");
     let mut buffer = [0; 8192];
     while length > 0 {
         stream.timeout(remaining(deadline)?)?;
@@ -123,15 +119,7 @@ fn discard(stream: &mut impl Connection, mut length: usize, deadline: Instant) -
 }
 
 fn line(stream: &mut impl Connection, deadline: Instant) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n") {
-        ensure!(bytes.len() < 8192, "proxy chunk/trailer line exceeds 8 KiB");
-        stream.timeout(remaining(deadline)?)?;
-        let mut byte = [0];
-        stream.read_exact(&mut byte)?;
-        bytes.push(byte[0]);
-    }
-    Ok(bytes)
+    read_until(stream, deadline, b"\r\n", 8192, "proxy chunk/trailer line exceeds 8 KiB")
 }
 
 fn discard_chunked(stream: &mut impl Connection, deadline: Instant) -> Result<()> {
@@ -141,13 +129,8 @@ fn discard_chunked(stream: &mut impl Connection, deadline: Instant) -> Result<()
         let text = std::str::from_utf8(&bytes)?;
         let size = usize::from_str_radix(text.trim().split(';').next().unwrap_or(""), 16)
             .context("invalid proxy chunk length")?;
-        total = total
-            .checked_add(size)
-            .context("proxy chunk length overflow")?;
-        ensure!(
-            total <= 1024 * 1024,
-            "proxy authentication body exceeds 1 MiB"
-        );
+        total = total.checked_add(size).context("proxy chunk length overflow")?;
+        ensure!(total <= MAX_AUTH_BODY, "proxy authentication body exceeds 1 MiB");
         if size == 0 {
             for _ in 0..64 {
                 if line(stream, deadline)? == b"\r\n" {
@@ -157,11 +140,104 @@ fn discard_chunked(stream: &mut impl Connection, deadline: Instant) -> Result<()
             bail!("too many proxy response trailers");
         }
         discard(stream, size, deadline)?;
+        ensure!(line(stream, deadline)? == b"\r\n", "invalid proxy chunk terminator");
+    }
+}
+
+fn send_connect(
+    stream: &mut impl Connection,
+    target: (&str, u16),
+    authorization: Option<&str>,
+    deadline: Instant,
+) -> Result<()> {
+    stream.timeout(remaining(deadline)?)?;
+    let (host, port) = target;
+    write!(
+        stream,
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: Keep-Alive\r\n"
+    )?;
+    if let Some(authorization) = authorization {
+        write!(stream, "Proxy-Authorization: {authorization}\r\n")?;
+    }
+    stream.write_all(b"\r\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Consume a framed 407 response before reusing the socket. Without a body
+/// boundary or a persistent connection, a new socket is required.
+fn drain_for_reuse(
+    stream: &mut impl Connection,
+    response: &httparse::Response<'_, '_>,
+    deadline: Instant,
+) -> Result<bool> {
+    let mut close = false;
+    let mut keep_alive = false;
+    let mut length = None;
+    let mut chunked = false;
+    for header in response.headers.iter() {
+        let name = header.name;
+        if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("proxy-connection")
+        {
+            for token in header.value.split(|&byte| byte == b',').map(<[u8]>::trim_ascii) {
+                close |= token.eq_ignore_ascii_case(b"close");
+                keep_alive |= token.eq_ignore_ascii_case(b"keep-alive");
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let value = std::str::from_utf8(header.value)?.trim().parse::<usize>()?;
+            ensure!(
+                length.is_none_or(|old| old == value),
+                "conflicting proxy Content-Length values"
+            );
+            length = Some(value);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            ensure!(
+                !chunked && header.value.eq_ignore_ascii_case(b"chunked"),
+                "unsupported proxy authentication body framing"
+            );
+            chunked = true;
+        }
+    }
+    ensure!(!chunked || length.is_none(), "unsupported proxy authentication body framing");
+    close |= response.version == Some(0) && !keep_alive;
+    if close || (length.is_none() && !chunked) {
+        crate::log!(
+            Trace,
+            "proxy:connect",
+            "Reconnecting; close={close}, length={length:?}, chunked={chunked}"
+        );
+        return Ok(false);
+    }
+    if chunked {
+        discard_chunked(stream, deadline)?;
+    } else if let Some(length) = length {
+        discard(stream, length, deadline)?;
+    }
+    Ok(true)
+}
+
+fn select_challenge<'a>(
+    selected: Option<&'static str>,
+    offered: &[(&str, Option<&'a str>)],
+) -> Result<(&'static str, Option<&'a str>)> {
+    let scheme = selected
+        .or_else(|| {
+            ["Negotiate", "NTLM"].into_iter().find(|scheme| {
+                offered.iter().any(|(name, _)| name.eq_ignore_ascii_case(scheme))
+            })
+        })
+        .context("HTTP 407: proxy does not offer Negotiate or NTLM; current-user authentication is unavailable")?;
+    let (_, challenge) = offered
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(scheme))
+        .context("HTTP 407: proxy changed its authentication scheme")?;
+    if selected.is_some() {
         ensure!(
-            line(stream, deadline)? == b"\r\n",
-            "invalid proxy chunk terminator"
+            challenge.is_some(),
+            "HTTP 407: proxy rejected current-user {scheme} authentication"
         );
     }
+    Ok((scheme, *challenge))
 }
 
 fn handshake<S: Connection>(
@@ -173,42 +249,31 @@ fn handshake<S: Connection>(
     mut authenticate: impl FnMut(&str, Option<&str>) -> Result<String>,
 ) -> Result<bool> {
     let deadline = Instant::now() + timeout;
-    let explicit = proxy.username().is_some() || proxy.password().is_some();
-    let mut authorization = explicit.then(|| {
-        format!(
-            "Basic {}",
-            BASE64_STANDARD.encode(format!(
-                "{}:{}",
-                proxy.username().unwrap_or(""),
-                proxy.password().unwrap_or("")
-            ))
-        )
+    let mut authorization = super::credentials(proxy).map(|(user, password)| {
+        let token = BASE64_STANDARD.encode(format!("{user}:{password}"));
+        format!("Basic {token}")
     });
-    let mut selected: Option<&str> = None;
-    for round in 0..8 {
+    let explicit = authorization.is_some();
+    let mut selected = None;
+    for round in 1..=8 {
         crate::log!(
             Trace,
             "proxy:connect",
-            "{}:{} -> {}:{}: round={}; auth={}",
+            "{}:{} -> {}:{}: round={round}; auth={}",
             proxy.host(),
             proxy.port(),
             target.0,
             target.1,
-            round + 1,
             selected.unwrap_or(if explicit { "Basic" } else { "none" })
         );
-        stream.timeout(remaining(deadline)?)?;
-        write!(
+        send_connect(stream, target, authorization.as_deref(), deadline)?;
+        let bytes = read_until(
             stream,
-            "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: Keep-Alive\r\n",
-            target.0, target.1, target.0, target.1
+            deadline,
+            b"\r\n\r\n",
+            128 * 1024,
+            "proxy response header exceeds 128 KiB",
         )?;
-        if let Some(authorization) = &authorization {
-            write!(stream, "Proxy-Authorization: {authorization}\r\n")?;
-        }
-        stream.write_all(b"\r\n")?;
-        stream.flush()?;
-        let bytes = header(stream, deadline)?;
         let mut fields =
             vec![httparse::EMPTY_HEADER; bytes.iter().filter(|b| **b == b'\n').count() - 2];
         let mut response = httparse::Response::new(&mut fields);
@@ -230,41 +295,29 @@ fn handshake<S: Connection>(
             .headers
             .iter()
             .filter(|h| h.name.eq_ignore_ascii_case("proxy-authenticate"))
-            .map(|h| String::from_utf8_lossy(h.value).into_owned())
+            .map(|h| String::from_utf8_lossy(h.value))
             .collect();
         let offered: Vec<_> = offered.iter().flat_map(|value| challenges(value)).collect();
         if (200..300).contains(&code) {
-            let mut final_token = false;
             if let Some(scheme) = selected
                 && let Some((_, Some(token))) = offered
                     .iter()
                     .find(|(name, token)| name.eq_ignore_ascii_case(scheme) && token.is_some())
             {
-                final_token = true;
                 ensure!(
                     authenticate(scheme, Some(token))?.is_empty(),
                     "proxy authentication requires another exchange after CONNECT success"
                 );
+                return Ok(true);
             }
-            return Ok(final_token);
+            return Ok(false);
         }
         let schemes: Vec<_> = offered.iter().map(|(name, _)| *name).collect();
         ensure!(
             code == 407 && !explicit,
             "proxy refused CONNECT (HTTP {code}; schemes={schemes:?}); direct fallback is disabled"
         );
-        let scheme = selected.or_else(|| ["Negotiate", "NTLM"].into_iter().find(|scheme| offered.iter().any(|(name, _)| name.eq_ignore_ascii_case(scheme))))
-            .context("HTTP 407: proxy does not offer Negotiate or NTLM; current-user authentication is unavailable")?;
-        let (_, challenge) = offered
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(scheme))
-            .context("HTTP 407: proxy changed its authentication scheme")?;
-        if selected.is_some() {
-            ensure!(
-                challenge.is_some(),
-                "HTTP 407: proxy rejected current-user {scheme} authentication"
-            );
-        }
+        let (scheme, challenge) = select_challenge(selected, &offered)?;
         crate::log!(
             Info,
             "proxy",
@@ -272,80 +325,24 @@ fn handshake<S: Connection>(
             proxy.host(),
             proxy.port()
         );
-        let mut close = false;
-        let mut keep_alive = false;
-        for value in response
-            .headers
-            .iter()
-            .filter(|h| {
-                h.name.eq_ignore_ascii_case("connection")
-                    || h.name.eq_ignore_ascii_case("proxy-connection")
-            })
-            .flat_map(|h| h.value.split(|byte| *byte == b','))
-        {
-            close |= value.trim_ascii().eq_ignore_ascii_case(b"close");
-            keep_alive |= value.trim_ascii().eq_ignore_ascii_case(b"keep-alive");
-        }
-        let close = close || (response.version == Some(0) && !keep_alive);
-        let mut length = None;
-        for header in response
-            .headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case("content-length"))
-        {
-            let value = std::str::from_utf8(header.value)?.trim().parse::<usize>()?;
-            ensure!(
-                length
-                    .replace(value)
-                    .is_none_or(|previous| previous == value),
-                "conflicting proxy Content-Length values"
-            );
-        }
-        let mut encodings = response
-            .headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case("transfer-encoding"));
-        let chunked = if let Some(encoding) = encodings.next() {
-            ensure!(
-                encodings.next().is_none()
-                    && encoding.value.eq_ignore_ascii_case(b"chunked")
-                    && length.is_none(),
-                "unsupported proxy authentication body framing"
-            );
-            true
-        } else {
-            false
-        };
-        if close || (length.is_none() && !chunked) {
-            crate::log!(
-                Trace,
-                "proxy:connect",
-                "Reconnecting; close={close}, length={length:?}, chunked={chunked}"
-            );
+        if !drain_for_reuse(stream, &response, deadline)? {
             ensure!(
                 selected.is_none(),
                 "HTTP 407: proxy closed the connection during {scheme}; persistent connections are required"
             );
             *stream = reconnect(remaining(deadline)?)?;
-        } else if chunked {
-            discard_chunked(stream, deadline)?;
-        } else if let Some(length) = length {
-            discard(stream, length, deadline)?;
         }
-        let token = authenticate(scheme, *challenge)?;
+        let token = authenticate(scheme, challenge)?;
         crate::log!(
             Trace,
             "proxy:auth",
-            "{scheme}: round={}; challenge={} chars, response={} chars",
-            round + 1,
+            "{scheme}: round={round}; challenge={} chars, response={} chars",
             challenge.map_or(0, str::len),
             token.len()
         );
         ensure!(
             !token.is_empty()
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
+                && token.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
             "invalid proxy authentication output token"
         );
         authorization = Some(format!("{scheme} {token}"));

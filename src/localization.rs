@@ -5,6 +5,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     marker::PhantomData,
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -22,53 +23,39 @@ struct Pack {
     messages: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Part {
-    Text(String),
-    Field(String),
-}
-
-fn parts(text: &str) -> Result<Vec<Part>> {
-    let mut result = Vec::new();
-    let mut rest = text;
+/// Keep literal text in the template. The ranges let us substitute values
+/// once, even when a value itself contains placeholder syntax.
+fn fields(text: &str) -> Result<Vec<(Range<usize>, String)>> {
+    let mut fields = Vec::new();
+    let mut cursor = 0;
     let mut position = 0;
-    while let Some(start) = rest.find('{') {
-        if start > 0 {
-            result.push(Part::Text(rest[..start].into()));
-        }
-        rest = &rest[start + 1..];
-        let end = rest.find('}').context("unclosed translation placeholder")?;
-        let name = rest[..end].split(':').next().unwrap_or_default();
+    while let Some(offset) = text[cursor..].find('{') {
+        let start = cursor + offset;
+        let rest = &text[start + 1..];
+        let (field, _) = rest.split_once('}').context("unclosed translation placeholder")?;
+        let name = field.split_once(':').map_or(field, |(name, _)| name);
+        ensure!(
+            name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "invalid translation placeholder"
+        );
         let name = if name.is_empty() {
             let name = position.to_string();
             position += 1;
             name
         } else {
-            name.into()
+            name.to_owned()
         };
-        ensure!(
-            name.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
-            "invalid translation placeholder"
-        );
-        result.push(Part::Field(name));
-        rest = &rest[end + 1..];
+        cursor = start + field.len() + 2;
+        fields.push((start..cursor, name));
     }
-    ensure!(!rest.contains('}'), "unexpected closing translation brace");
-    if !rest.is_empty() {
-        result.push(Part::Text(rest.into()));
-    }
-    Ok(result)
+    ensure!(!text[cursor..].contains('}'), "unexpected closing translation brace");
+    Ok(fields)
 }
 
-fn fields(parts: &[Part]) -> BTreeMap<&str, usize> {
-    let mut result = BTreeMap::new();
-    for part in parts {
-        if let Part::Field(name) = part {
-            *result.entry(name.as_str()).or_default() += 1;
-        }
-    }
-    result
+fn field_names(text: &str) -> Result<Vec<String>> {
+    let mut names: Vec<_> = fields(text)?.into_iter().map(|(_, name)| name).collect();
+    names.sort_unstable();
+    Ok(names)
 }
 
 impl Pack {
@@ -88,13 +75,10 @@ impl Pack {
             "invalid language name"
         );
         // Older packs may contain retired diagnostic keys; keep their UI translations.
-        pack.messages
-            .retain(|source, _| english.messages.contains_key(source));
+        pack.messages.retain(|source, _| english.messages.contains_key(source));
         for (source, translated) in &pack.messages {
-            let source_parts = parts(source)?;
-            let translated_parts = parts(translated)?;
             ensure!(
-                fields(&source_parts) == fields(&translated_parts),
+                field_names(source)? == field_names(translated)?,
                 "translation placeholders differ: {source}"
             );
         }
@@ -102,10 +86,7 @@ impl Pack {
     }
 
     fn text(&self, message: &str) -> String {
-        self.messages
-            .get(message)
-            .cloned()
-            .unwrap_or_else(|| message.into())
+        self.messages.get(message).cloned().unwrap_or_else(|| message.into())
     }
 }
 
@@ -131,11 +112,7 @@ impl Localizer {
         let preference = preference_file()
             .and_then(std::fs::read_to_string)
             .unwrap_or_else(|_| "system".into());
-        Self::from_directories(
-            &directories,
-            crate::platform::system_languages(),
-            preference.trim(),
-        )
+        Self::from_directories(&directories, crate::platform::system_languages(), preference.trim())
     }
 
     fn from_directories(directories: &[PathBuf], system: Vec<String>, preference: &str) -> Self {
@@ -196,11 +173,7 @@ impl Localizer {
     }
 
     pub fn select(&mut self, preference: &str) {
-        self.preference = if preference == "system" {
-            "system".into()
-        } else {
-            normalize(preference)
-        };
+        self.preference = normalize(preference);
         let requested = if self.preference == "system" {
             self.system.first().map(String::as_str).unwrap_or("en")
         } else {
@@ -229,7 +202,7 @@ impl Localizer {
     }
     pub fn enter(&self) -> LanguageGuard {
         LanguageGuard {
-            previous: ACTIVE.with(|active| active.replace(Some(self.selected.clone()))),
+            previous: ACTIVE.replace(Some(self.selected.clone())),
             thread: PhantomData,
         }
     }
@@ -244,15 +217,14 @@ pub struct LanguageGuard {
 }
 impl Drop for LanguageGuard {
     fn drop(&mut self) {
-        ACTIVE.with(|active| active.replace(self.previous.take()));
+        ACTIVE.set(self.previous.take());
     }
 }
 
 pub fn text(message: impl AsRef<str>) -> String {
     let message = message.as_ref();
-    ACTIVE.with(|active| {
+    ACTIVE.with_borrow(|active| {
         active
-            .borrow()
             .as_ref()
             .map_or_else(|| message.into(), |language| language.text(message))
     })
@@ -260,32 +232,23 @@ pub fn text(message: impl AsRef<str>) -> String {
 
 /// Translate a known template before inserting already formatted, opaque values.
 pub fn format(message: &str, values: &[&str]) -> String {
-    let source = parts(message).expect("valid source translation template");
-    let names: Vec<_> = source
-        .iter()
-        .filter_map(|part| match part {
-            Part::Field(name) => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
+    let source = fields(message).expect("valid source translation template");
     let translated = text(message);
-    let parts = parts(&translated).expect("validated translation template");
-    let mut result = String::new();
-    for part in parts {
-        match part {
-            Part::Text(text) => result.push_str(&text),
-            Part::Field(name) => {
-                let Some(value) = names
-                    .iter()
-                    .position(|candidate| *candidate == name)
-                    .and_then(|index| values.get(index))
-                else {
-                    return message.into();
-                };
-                result.push_str(value);
-            }
-        }
+    let mut result = String::with_capacity(translated.len());
+    let mut cursor = 0;
+    for (range, name) in fields(&translated).expect("validated translation template") {
+        let Some(value) = source
+            .iter()
+            .position(|(_, key)| *key == name)
+            .and_then(|index| values.get(index))
+        else {
+            return message.into();
+        };
+        result.push_str(&translated[cursor..range.start]);
+        result.push_str(value);
+        cursor = range.end;
     }
+    result.push_str(&translated[cursor..]);
     result
 }
 

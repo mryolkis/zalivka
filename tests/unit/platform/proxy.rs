@@ -9,69 +9,36 @@ fn environment_policy_is_scheme_specific_and_invalid_config_does_not_bypass() {
         ("NO_PROXY", "*.internal"),
     ]);
     let read = |name: &str| values.get(name).map(|v| v.to_string());
-    for (url, host) in [
-        ("http://external.invalid/", "web"),
-        ("https://external.invalid/", "secure"),
-    ] {
-        assert_eq!(
-            environment_proxy(&url.parse().unwrap(), read)
-                .unwrap()
-                .unwrap()
-                .host(),
-            host
-        );
-    }
-    assert!(
-        environment_proxy(&"https://host.internal/".parse().unwrap(), read)
-            .unwrap()
-            .is_none()
-    );
+    let external: Uri = "https://external.invalid/".parse().unwrap();
+    let internal: Uri = "https://host.internal/".parse().unwrap();
+    let route = |uri: &Uri| environment_proxy(uri, read).unwrap().expect("configured route");
+
+    assert_eq!(route(&"http://external.invalid/".parse().unwrap()).unwrap().host(), "web");
+    assert_eq!(route(&external).unwrap().host(), "secure");
+    assert!(route(&internal).is_none());
+    assert!(environment_proxy(&internal, |_| None).unwrap().is_none());
+
     let invalid = |name: &str| (name == "HTTPS_PROXY").then(|| "invalid proxy address".to_owned());
-    assert!(environment_proxy(&"https://external.invalid/".parse().unwrap(), invalid).is_err());
+    assert!(environment_proxy(&external, invalid).is_err());
 }
 
 #[test]
 fn windows_proxy_list_selects_destination_scheme_and_transport() {
-    let uri: Uri = "https://gs.apple.com/TSS/controller?action=2"
-        .parse()
-        .unwrap();
+    let uri: Uri = "https://gs.apple.com/TSS/controller?action=2".parse().unwrap();
     for (list, protocol, host, port) in [
-        (
-            "proxy.example:8080",
-            ureq::ProxyProtocol::Http,
-            "proxy.example",
-            8080,
-        ),
+        ("proxy.example:8080", ureq::ProxyProtocol::Http, "proxy.example", 8080),
         (
             "http=web:80;https=secure:3128;socks=sock:1080",
             ureq::ProxyProtocol::Http,
             "secure",
             3128,
         ),
-        (
-            "HTTPS=https://secure:443",
-            ureq::ProxyProtocol::Https,
-            "secure",
-            443,
-        ),
-        (
-            "socks=sock:1080",
-            ureq::ProxyProtocol::Socks4A,
-            "sock",
-            1080,
-        ),
-        (
-            "socks5h://sock:1081",
-            ureq::ProxyProtocol::Socks5h,
-            "sock",
-            1081,
-        ),
-        (
-            "proxy1:80;proxy2:81",
-            ureq::ProxyProtocol::Http,
-            "proxy1",
-            80,
-        ),
+        ("HTTPS=https://secure:443", ureq::ProxyProtocol::Https, "secure", 443),
+        ("socks=sock:1080", ureq::ProxyProtocol::Socks4A, "sock", 1080),
+        ("socks5h://sock:1081", ureq::ProxyProtocol::Socks5h, "sock", 1081),
+        ("socks=a:1080;web:80;https=b:81;https=c:82", ureq::ProxyProtocol::Http, "b", 81),
+        ("socks=a:1080;web:80", ureq::ProxyProtocol::Http, "web", 80),
+        ("proxy1:80;proxy2:81", ureq::ProxyProtocol::Http, "proxy1", 80),
     ] {
         let proxy = from_windows_list(&uri, list, "").unwrap().unwrap();
         assert_eq!(
@@ -81,10 +48,7 @@ fn windows_proxy_list_selects_destination_scheme_and_transport() {
         );
     }
     for list in ["", "DIRECT", "http=web:80;ftp=ftp:21"] {
-        assert!(
-            from_windows_list(&uri, list, "").unwrap().is_none(),
-            "{list}"
-        );
+        assert!(from_windows_list(&uri, list, "").unwrap().is_none(), "{list}");
     }
     assert!(from_windows_list(&uri, "https=", "").is_err());
 }
@@ -98,11 +62,7 @@ fn windows_exceptions_honor_wildcards_scheme_port_and_local_names() {
         ("https://gs.apple.com/", "http://*.apple.com", false),
         ("https://gs.apple.com/", "https://gs.apple.com:443", true),
         ("https://gs.apple.com/", "gs.apple.?om", true),
-        (
-            "https://gs.apple.com/",
-            "localhost;other.example *.cdn-apple.com",
-            false,
-        ),
+        ("https://gs.apple.com/", "localhost;other.example *.cdn-apple.com", false),
         ("https://gs.apple.com/", "*", true),
         ("https://gs.apple.com/", "", false),
         ("https://intranet/", "<local>", true),
@@ -111,12 +71,7 @@ fn windows_exceptions_honor_wildcards_scheme_port_and_local_names() {
     ] {
         let uri = url.parse().unwrap();
         assert_eq!(windows_bypass(&uri, bypass), expected, "{url}: {bypass}");
-        assert_eq!(
-            from_windows_list(&uri, "proxy:80", bypass)
-                .unwrap()
-                .is_none(),
-            expected
-        );
+        assert_eq!(from_windows_list(&uri, "proxy:80", bypass).unwrap().is_none(), expected);
     }
 }
 
@@ -128,18 +83,12 @@ fn proxy_environment_trims_addresses_and_falls_back_from_empty_uppercase_bypass(
         "no_proxy" => Some(", ,gs.apple.com,,".into()),
         _ => None,
     };
-    assert!(
-        environment_proxy(&"https://gs.apple.com/".parse().unwrap(), read)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        environment_proxy(&"https://mesu.apple.com/".parse().unwrap(), read)
-            .unwrap()
-            .unwrap()
-            .host(),
-        "proxy.invalid"
-    );
+    let route = |host: &str| {
+        let uri = format!("https://{host}/").parse().unwrap();
+        environment_proxy(&uri, read).unwrap().expect("configured route")
+    };
+    assert!(route("gs.apple.com").is_none());
+    assert_eq!(route("mesu.apple.com").unwrap().host(), "proxy.invalid");
 }
 
 #[test]
@@ -152,20 +101,11 @@ fn system_routes_preserve_order_explicit_direct_and_unspecified_socks_fallback()
     .unwrap();
     assert_eq!(routes.len(), 4);
     assert_eq!(routes[0].as_ref().unwrap().host(), "one.example");
-    assert_eq!(
-        routes[1].as_ref().unwrap().protocol(),
-        ureq::ProxyProtocol::Socks5h
-    );
-    assert_eq!(
-        routes[2].as_ref().unwrap().protocol(),
-        ureq::ProxyProtocol::Socks4A
-    );
+    assert_eq!(routes[1].as_ref().unwrap().protocol(), ureq::ProxyProtocol::Socks5h);
+    assert_eq!(routes[2].as_ref().unwrap().protocol(), ureq::ProxyProtocol::Socks4A);
     assert!(routes[3].is_none());
     let socks = routes_from_strings(vec!["socks5://remote.example:1080".into()]).unwrap();
-    assert_eq!(
-        socks[0].as_ref().unwrap().protocol(),
-        ureq::ProxyProtocol::Socks5h
-    );
+    assert_eq!(socks[0].as_ref().unwrap().protocol(), ureq::ProxyProtocol::Socks5h);
     assert!(routes_from_strings(vec![]).is_err());
     assert!(routes_from_strings(vec!["bad proxy address".into()]).is_err());
 }

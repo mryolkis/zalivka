@@ -43,12 +43,8 @@ fn native_dfu_helper_accepts_a_literal_prompt_and_stays_hidden() {
 #[test]
 fn driver_reset_is_a_separate_command_without_a_device_or_firmware() {
     assert!(matches!(
-        Cli::try_parse_from(["zalivka", "drivers", "reset"])
-            .unwrap()
-            .command,
-        Command::Drivers {
-            command: DriverCommand::Reset
-        }
+        Cli::try_parse_from(["zalivka", "drivers", "reset"]).unwrap().command,
+        Command::Drivers { command: DriverCommand::Reset }
     ));
     assert!(Cli::try_parse_from(["zalivka", "drivers", "reset-elevated"]).is_err());
     assert!(Cli::try_parse_from(["zalivka", "drivers", "prepare-elevated"]).is_err());
@@ -56,13 +52,7 @@ fn driver_reset_is_a_separate_command_without_a_device_or_firmware() {
 
 #[test]
 fn cli_has_no_logging_switches_or_gui_service_parameters() {
-    for flag in [
-        "--trace",
-        "--verbose",
-        "-v",
-        "--elevated-log",
-        "--driver-helper",
-    ] {
+    for flag in ["--trace", "--verbose", "-v", "--elevated-log", "--driver-helper"] {
         assert!(Cli::try_parse_from(["zalivka", flag, "doctor"]).is_err());
     }
     assert!(Cli::try_parse_from(["zalivka", "revive", "--ecid", "2a", "--experimental"]).is_err());
@@ -76,9 +66,7 @@ fn boot_state_requires_an_explicit_flag_to_load_ibss() {
             args.push("--load-ibss");
         }
         match Cli::try_parse_from(args).unwrap().command {
-            Command::BootState {
-                ecid, load_ibss, ..
-            } => {
+            Command::BootState { ecid, load_ibss, .. } => {
                 assert_eq!(ecid, 0x1234);
                 assert_eq!(load_ibss, load);
             }
@@ -122,10 +110,7 @@ fn restore_and_revive_accept_automatic_download_and_shared_options() {
         assert_eq!(args.ecid, 0x1234);
         assert_eq!(args.identity, Some(63));
         assert_eq!(args.transcript, Some(PathBuf::from("restore.jsonl")));
-        assert_eq!(
-            args.authorization_tokens,
-            Some(PathBuf::from("tokens.plist"))
-        );
+        assert_eq!(args.authorization_tokens, Some(PathBuf::from("tokens.plist")));
         assert_eq!(args.apple_connect_data, Some(PathBuf::from("connect.data")));
         assert_eq!(
             Cli::try_parse_from(["zalivka", command, "--ecid", "1234"]).is_ok(),
@@ -208,8 +193,5 @@ fn verification_requires_explicit_network_access_and_exclusive_aea_key_sources()
         .is_err()
     );
     let parsed = Cli::try_parse_from(["zalivka", "verify", "firmware.ipsw", "--online"]).unwrap();
-    assert!(matches!(
-        parsed.command,
-        Command::Verify { online: true, .. }
-    ));
+    assert!(matches!(parsed.command, Command::Verify { online: true, .. }));
 }

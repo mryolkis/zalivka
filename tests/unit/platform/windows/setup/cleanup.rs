@@ -3,16 +3,10 @@ use std::cell::RefCell;
 
 #[test]
 fn cleanup_selects_only_whole_apple_restore_device_ids() {
-    for pid in [
-        "1227", "1280", "1281", "1282", "1283", "12AC", "F014", "1881",
-    ] {
-        assert!(is_restore_device(&format!(
-            r"USB\VID_05AC&PID_{pid}\serial"
-        )));
+    for pid in ["1227", "1280", "1281", "1282", "1283", "12AC", "F014", "1881"] {
+        assert!(is_restore_device(&format!(r"USB\VID_05AC&PID_{pid}\serial")));
     }
-    assert!(is_restore_device(
-        r"usb\vid_05ac&pid_12ac&restore_mode\serial"
-    ));
+    assert!(is_restore_device(r"usb\vid_05ac&pid_12ac&restore_mode\serial"));
     for instance in [
         r"USB\VID_05AC&PID_12A8\iphone",
         r"USB\VID_05AC&PID_024F\keyboard",
@@ -30,10 +24,7 @@ fn cleanup_selects_only_whole_apple_restore_device_ids() {
         r"USB\VID_05AC&PID_1227\serial\extra",
         "",
     ] {
-        assert!(
-            !is_restore_device(instance),
-            "must leave {instance} untouched"
-        );
+        assert!(!is_restore_device(instance), "must leave {instance} untouched");
     }
 }
 
@@ -69,11 +60,8 @@ fn rescan_runs_after_both_success_and_partial_removal_failure() {
 
 #[test]
 fn rescan_failure_is_reported_without_losing_the_original_error() {
-    let error = with_rescan(
-        || anyhow::bail!("uninstall failed"),
-        || anyhow::bail!("scan failed"),
-    )
-    .unwrap_err();
+    let error = with_rescan(|| anyhow::bail!("uninstall failed"), || anyhow::bail!("scan failed"))
+        .unwrap_err();
     let message = format!("{error:#}");
     assert!(message.contains("uninstall failed"));
     assert!(message.contains("scan failed"));

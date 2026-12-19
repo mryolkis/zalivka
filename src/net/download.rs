@@ -2,58 +2,40 @@ use super::{agent_with_body_timeout, fetch, validate_apple_url};
 use anyhow::{Context, Result, ensure};
 use sha2::digest::DynDigest;
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    fs::File,
+    io::{self, BufWriter, ErrorKind, Read, Seek, Write},
+    path::{Path, PathBuf},
     time::Duration,
 };
 use ureq::http::{Request, Response, StatusCode};
 
 pub fn download(url: &str, destination: &Path, expected_sha256: &str) -> Result<()> {
     let expected = crate::device::decode_hex(expected_sha256)?;
-    ensure!(
-        expected.len() == 32,
-        "SHA-256 must contain 64 hexadecimal digits"
-    );
+    ensure!(expected.len() == 32, "SHA-256 must contain 64 hexadecimal digits");
     download_verified(url, destination, &expected)
 }
 
 fn download_hasher(expected: &[u8]) -> Result<Box<dyn DynDigest>> {
-    ensure!(
-        [20, 32].contains(&expected.len()),
-        "unsupported firmware checksum length"
-    );
+    ensure!([20, 32].contains(&expected.len()), "unsupported firmware checksum length");
     crate::checksum::hasher(expected.len()).context("unsupported firmware checksum length")
 }
 
 pub fn verify_file(path: &Path, expected: &[u8]) -> Result<()> {
     let mut hash = download_hasher(expected)?;
     hash_file(&mut File::open(path)?, hash.as_mut())?;
-    ensure!(
-        hash.finalize().as_ref() == expected,
-        "firmware checksum mismatch: {}",
-        path.display()
-    );
+    ensure!(hash.finalize().as_ref() == expected, "firmware checksum mismatch: {}", path.display());
     Ok(())
 }
 
 fn hash_file(file: &mut File, hash: &mut dyn DynDigest) -> Result<u64> {
-    let mut buffer = vec![0; 1024 * 1024];
-    let mut total = 0u64;
     let mut progress =
         crate::progress::Progress::new("IPSW verification", Some(file.metadata()?.len()), 0);
-    loop {
-        crate::progress::check_cancelled()?;
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        total += n as u64;
-        progress.advance(n as u64);
-    }
+    progress.read_chunks(file, |chunk| {
+        hash.update(chunk);
+        Ok(())
+    })?;
     progress.finish();
-    Ok(total)
+    Ok(progress.completed())
 }
 
 /// Apple publishes SHA-1 for catalog IPSWs; explicit downloads use SHA-256.
@@ -62,59 +44,36 @@ pub fn download_verified(url: &str, destination: &Path, expected: &[u8]) -> Resu
     // RecvBody is a total body deadline, not an inactivity timer. A full IPSW
     // can take hours; retain connect/header deadlines without a body limit.
     let agent = agent_with_body_timeout(None);
-    download_from(destination, expected, 5, |offset| {
-        fetch(firmware_request(url, offset)?, &agent)
-    })
-}
-
-fn retry_download(error: &anyhow::Error, attempts: &mut u8, maximum: u8) -> bool {
-    if crate::progress::check_cancelled().is_err()
-        || *attempts >= maximum
-        || !retryable_download(error)
-    {
-        return false;
-    }
-    let delay = 1u64 << *attempts;
-    *attempts += 1;
-    crate::log!(Warning, "download", "{error:#}; retrying in {delay} s");
-    for _ in 0..delay * 10 {
-        if crate::progress::check_cancelled().is_err() {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    true
+    download_from(destination, expected, 5, |offset| fetch(firmware_request(url, offset)?, &agent))
 }
 
 pub(super) fn retryable_download(error: &anyhow::Error) -> bool {
-    error.chain().any(|e| {
-        e.downcast_ref::<ureq::Error>()
-            .or_else(|| {
-                e.downcast_ref::<std::io::Error>()?
-                    .get_ref()?
-                    .downcast_ref::<ureq::Error>()
-            })
-            .is_some_and(|e| {
-                matches!(
-                    e,
-                    ureq::Error::Io(_)
-                        | ureq::Error::Timeout(_)
-                        | ureq::Error::ConnectionFailed
-                        | ureq::Error::HostNotFound
-                        | ureq::Error::Protocol(_)
-                        | ureq::Error::StatusCode(408 | 429 | 500 | 502 | 503 | 504)
-                )
-            })
-            || e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::TimedOut
-                )
-            })
+    use ureq::Error as HttpError;
+    error.chain().any(|cause| {
+        let io = cause.downcast_ref::<io::Error>();
+        let http = cause
+            .downcast_ref::<HttpError>()
+            .or_else(|| io?.get_ref()?.downcast_ref::<HttpError>());
+        matches!(
+            http,
+            Some(
+                HttpError::Io(_)
+                    | HttpError::Timeout(_)
+                    | HttpError::ConnectionFailed
+                    | HttpError::HostNotFound
+                    | HttpError::Protocol(_)
+                    | HttpError::StatusCode(408 | 429 | 500 | 502 | 503 | 504)
+            )
+        ) || matches!(
+            io.map(io::Error::kind),
+            Some(
+                ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+            )
+        )
     })
 }
 
@@ -130,58 +89,20 @@ pub(super) fn download_from(
     destination: &Path,
     expected: &[u8],
     maximum_retries: u8,
-    mut request: impl FnMut(u64) -> Result<Response<ureq::Body>>,
+    request: impl FnMut(u64) -> Result<Response<ureq::Body>>,
 ) -> Result<()> {
     ensure!(!destination.exists(), "destination already exists");
-    let mut part_name = destination.as_os_str().to_os_string();
+    let mut part_name = destination.as_os_str().to_owned();
     part_name.push(".part");
-    let part = std::path::PathBuf::from(part_name);
-    let directory = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let part = PathBuf::from(part_name);
     let mut download = PartialDownload::open(&part, expected)?;
     // A crash can leave the whole verified file under its temporary name.
     if !download.verified() {
-        if download.total > 0 {
-            crate::log!(
-                Info,
-                "download",
-                "Resuming download at {} MiB",
-                download.total / 1048576
-            );
-        }
-        let mut attempts = 0;
-        let mut restarts = 0;
-        loop {
-            crate::progress::check_cancelled()?;
-            let previous_total = download.total;
-            let step = match request(download.total) {
-                Ok(response) => download.receive(response, directory)?,
-                Err(error) => DownloadStep::Interrupted(error),
-            };
-            // Count consecutive failures without progress, including a body
-            // that delivered new bytes before its connection was interrupted.
-            if download.total > previous_total {
-                attempts = 0;
-            }
-            match step {
-                DownloadStep::Complete => break,
-                DownloadStep::More => {}
-                DownloadStep::Restart => {
-                    restarts += 1;
-                    ensure!(
-                        restarts <= 1,
-                        "firmware server repeatedly rejected resume; retry the download later"
-                    );
-                }
-                DownloadStep::Interrupted(error) => {
-                    if !retry_download(&error, &mut attempts, maximum_retries) {
-                        return Err(error);
-                    }
-                }
-            }
-        }
+        download.transfer(
+            crate::storage::parent_directory(destination),
+            maximum_retries,
+            request,
+        )?;
     }
     download.file.sync_all()?;
     crate::progress::check_cancelled()?;
@@ -224,14 +145,13 @@ impl<'a> PartialDownload<'a> {
     fn open(path: &Path, expected: &'a [u8]) -> Result<Self> {
         let hash = download_hasher(expected)?;
         match std::fs::symlink_metadata(path) {
-            Ok(metadata) => ensure!(
-                metadata.file_type().is_file(),
-                "partial download is not a regular file"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(metadata) => {
+                ensure!(metadata.file_type().is_file(), "partial download is not a regular file")
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("checking .part file"),
         }
-        let file = OpenOptions::new()
+        let file = File::options()
             .create(true)
             .truncate(false)
             .read(true)
@@ -247,10 +167,7 @@ impl<'a> PartialDownload<'a> {
             expected,
             length: None,
         };
-        ensure!(
-            download.file.metadata()?.is_file(),
-            "partial download is not a regular file"
-        );
+        ensure!(download.file.metadata()?.is_file(), "partial download is not a regular file");
         download.total = hash_file(&mut download.file, download.hash.as_mut())?;
         Ok(download)
     }
@@ -261,11 +178,61 @@ impl<'a> PartialDownload<'a> {
 
     fn reset(&mut self) -> Result<()> {
         self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
+        self.file.rewind()?;
         self.hash.reset();
         self.total = 0;
         self.length = None;
         Ok(())
+    }
+
+    fn transfer(
+        &mut self,
+        directory: &Path,
+        maximum_retries: u8,
+        mut request: impl FnMut(u64) -> Result<Response<ureq::Body>>,
+    ) -> Result<()> {
+        if self.total > 0 {
+            crate::log!(Info, "download", "Resuming download at {} MiB", self.total / 1_048_576);
+        }
+        let mut attempts = 0;
+        let mut restarted = false;
+        loop {
+            crate::progress::check_cancelled()?;
+            let previous_total = self.total;
+            let step = match request(self.total) {
+                Ok(response) => self.receive(response, directory)?,
+                Err(error) => DownloadStep::Interrupted(error),
+            };
+            // Count consecutive failures without progress, including a body
+            // that delivered new bytes before its connection was interrupted.
+            if self.total > previous_total {
+                attempts = 0;
+            }
+            match step {
+                DownloadStep::Complete => return Ok(()),
+                DownloadStep::More => {}
+                DownloadStep::Restart => {
+                    ensure!(
+                        !restarted,
+                        "firmware server repeatedly rejected resume; retry the download later"
+                    );
+                    restarted = true;
+                }
+                DownloadStep::Interrupted(error) => {
+                    crate::progress::check_cancelled()?;
+                    if attempts >= maximum_retries || !retryable_download(&error) {
+                        return Err(error);
+                    }
+                    let delay = 1u64 << attempts;
+                    attempts += 1;
+                    crate::log!(Warning, "download", "{error:#}; retrying in {delay} s");
+                    for _ in 0..delay * 10 {
+                        crate::progress::check_cancelled()?;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
     }
 
     // Only request/body interruptions can be retried. Metadata, disk and
@@ -288,21 +255,20 @@ impl<'a> PartialDownload<'a> {
                 ));
             }
         }
+        let headers = response.headers();
         ensure!(
-            response
-                .headers()
+            headers
                 .get_all("content-encoding")
                 .iter()
                 .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity")),
             "firmware response uses unsupported Content-Encoding"
         );
-        let content_length = response
-            .headers()
+        let content_length = headers
             .get("content-length")
             .map(|v| decimal(v.to_str()?, "Content-Length"))
             .transpose()?;
         ensure!(
-            status != StatusCode::OK || !response.headers().contains_key("content-range"),
+            status != StatusCode::OK || !headers.contains_key("content-range"),
             "full firmware response contains Content-Range"
         );
         if self.total > 0 && status == StatusCode::OK {
@@ -313,8 +279,7 @@ impl<'a> PartialDownload<'a> {
             return Ok(DownloadStep::Restart);
         }
         let (expected_end, expected_length) = if status == StatusCode::PARTIAL_CONTENT {
-            let range = response
-                .headers()
+            let range = headers
                 .get("content-range")
                 .context("partial firmware response has no Content-Range")?
                 .to_str()?;
@@ -336,9 +301,17 @@ impl<'a> PartialDownload<'a> {
             self.length = Some(length);
             crate::storage::require(directory, length.saturating_sub(self.total))?;
         }
-        let mut reader = response.body_mut().as_reader();
+        self.receive_body(response.body_mut().as_reader(), expected_end, expected_length)
+    }
+
+    fn receive_body(
+        &mut self,
+        mut reader: impl Read,
+        expected_end: Option<u64>,
+        expected_length: Option<u64>,
+    ) -> Result<DownloadStep> {
         // Coalesce TLS records into disk writes across Windows filesystem bridges.
-        let mut output = std::io::BufWriter::with_capacity(4 * 1024 * 1024, &mut self.file);
+        let mut output = BufWriter::with_capacity(4 * 1024 * 1024, &mut self.file);
         let mut buffer = vec![0; 1024 * 1024];
         let mut progress =
             crate::progress::Progress::new("IPSW download", expected_length, self.total);
@@ -348,21 +321,15 @@ impl<'a> PartialDownload<'a> {
             }
             let n = match reader.read(&mut buffer) {
                 Ok(n) => n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => break Some(error),
             };
             if n == 0 {
                 break expected_end.filter(|&end| end != self.total).map(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "truncated firmware download",
-                    )
+                    io::Error::new(ErrorKind::UnexpectedEof, "truncated firmware download")
                 });
             }
-            let next = self
-                .total
-                .checked_add(n as u64)
-                .context("firmware size overflow")?;
+            let next = self.total.checked_add(n as u64).context("firmware size overflow")?;
             ensure!(
                 expected_end.is_none_or(|end| next <= end),
                 "firmware response exceeds its declared range"
@@ -399,9 +366,7 @@ fn content_range(value: &str) -> Result<(u64, u64, u64)> {
         .context("invalid Content-Range unit")?
         .split_once('/')
         .context("invalid Content-Range")?;
-    let (start, end) = range
-        .split_once('-')
-        .context("invalid Content-Range interval")?;
+    let (start, end) = range.split_once('-').context("invalid Content-Range interval")?;
     let (start, end, length) = (
         decimal(start, "Content-Range start")?,
         decimal(end, "Content-Range end")?,
@@ -416,9 +381,7 @@ fn decimal(value: &str, field: &str) -> Result<u64> {
         !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
         "invalid firmware {field}"
     );
-    value
-        .parse()
-        .with_context(|| format!("invalid firmware {field}"))
+    value.parse().with_context(|| format!("invalid firmware {field}"))
 }
 
 #[cfg(test)]

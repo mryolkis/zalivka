@@ -45,7 +45,7 @@ fn product_type<'a>(catalog: &'a Value, device: &DeviceInfo) -> Result<Option<&'
         Mode::Dfu | Mode::PortDfu => "DFU",
         Mode::Recovery => "Recovery",
     };
-    let types = wire::dictionary(wire::get(catalog, &["MobileDeviceProductTypes"])?)?;
+    let types = wire::dictionary_at(catalog, &["MobileDeviceProductTypes"])?;
     let Some(types) = types.get(mode) else {
         return Ok(None);
     };
@@ -67,20 +67,12 @@ pub fn resolve(catalog: &Value, device: &DeviceInfo) -> Result<Option<Release>> 
 }
 
 fn resolve_product(catalog: &Value, product_type: &str) -> Result<Release> {
-    let versions = wire::dictionary(wire::get(
-        catalog,
-        &["MobileDeviceSoftwareVersionsByVersion"],
-    )?)?;
+    let versions = wire::dictionary_at(catalog, &["MobileDeviceSoftwareVersionsByVersion"])?;
     let mut schemas = BTreeMap::new();
     for (version, value) in versions {
-        let version = version
-            .parse::<u64>()
-            .context("invalid Apple catalog schema version")?;
+        let version = version.parse::<u64>().context("invalid Apple catalog schema version")?;
         if let Some(previous) = schemas.insert(version, value) {
-            ensure!(
-                previous == value,
-                "conflicting Apple catalog schema version {version}"
-            );
+            ensure!(previous == value, "conflicting Apple catalog schema version {version}");
         }
     }
     let mut selected = None;
@@ -96,23 +88,14 @@ fn resolve_product(catalog: &Value, product_type: &str) -> Result<Release> {
         .context("Apple catalog has no current universal restore for this model")?;
     let url = wire::string(restore, &["FirmwareURL"])?;
     let uri = net::apple_url(url)?;
-    ensure!(
-        uri.path().ends_with(".ipsw"),
-        "catalog restore URL is not an IPSW"
-    );
+    ensure!(uri.path().ends_with(".ipsw"), "catalog restore URL is not an IPSW");
     let sha1 = decode_hex(wire::string(restore, &["FirmwareSHA1"])?)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("Apple catalog SHA-1 must contain 40 hexadecimal digits"))?;
     let build = wire::string(restore, &["BuildVersion"])?;
-    ensure!(
-        valid_build_identifier(build),
-        "invalid Apple catalog build identifier"
-    );
+    ensure!(valid_build_identifier(build), "invalid Apple catalog build identifier");
     let version = wire::string(restore, &["ProductVersion"])?;
-    ensure!(
-        !version.is_empty(),
-        "Apple catalog has an empty product version"
-    );
+    ensure!(!version.is_empty(), "Apple catalog has an empty product version");
     Ok(Release {
         product_type: product_type.into(),
         version: version.into(),
@@ -145,9 +128,7 @@ fn latest_with(
         match loaded {
             Ok(Some(release)) => {
                 ensure!(
-                    selected
-                        .as_ref()
-                        .is_none_or(|previous| previous == &release),
+                    selected.as_ref().is_none_or(|previous| previous == &release),
                     "Apple catalogs contain conflicting firmware releases for this hardware; select an IPSW explicitly"
                 );
                 selected = Some(release);
@@ -209,10 +190,7 @@ pub fn ensure_cached(
     behavior: Behavior,
 ) -> Result<Ipsw> {
     net::validate_apple_url(&release.url)?;
-    ensure!(
-        valid_build_identifier(&release.build),
-        "invalid firmware build identifier"
-    );
+    ensure!(valid_build_identifier(&release.build), "invalid firmware build identifier");
     std::fs::create_dir_all(directory).context("creating firmware cache")?;
     // Universal images are shared across models. The checksum also keeps a
     // changed catalog entry from replacing another cached image.
@@ -224,12 +202,7 @@ pub fn ensure_cached(
     if path.exists() {
         // Restore verifies the components it uses; do not reread the entire
         // cached archive just to check its catalog checksum again.
-        crate::log!(
-            Info,
-            "firmware",
-            "Using cached firmware: {}",
-            path.display()
-        );
+        crate::log!(Info, "firmware", "Using cached firmware: {}", path.display());
     } else {
         crate::log!(Info, "firmware", "Downloading firmware: {}", path.display());
         net::download_verified(&release.url, &path, &release.sha1)?;

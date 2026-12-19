@@ -78,20 +78,14 @@ impl Channel {
             return Ok(false);
         }
         if self.state == State::Opening {
-            ensure!(
-                flags == SYN | ACK && ack == 1 && data.is_empty(),
-                "invalid mux TCP handshake"
-            );
+            ensure!(flags == SYN | ACK && ack == 1 && data.is_empty(), "invalid mux TCP handshake");
             self.seq = 1;
             self.peer_ack = 1;
             self.ack = seq.wrapping_add(1);
             self.state = State::Open;
             return Ok(true);
         }
-        ensure!(
-            flags & ACK != 0 && flags & SYN == 0,
-            "invalid mux TCP flags {flags:#x}"
-        );
+        ensure!(flags & ACK != 0 && flags & SYN == 0, "invalid mux TCP flags {flags:#x}");
         ensure!(
             self.seq.wrapping_sub(ack) <= self.seq.wrapping_sub(self.peer_ack),
             "invalid mux TCP acknowledgement"

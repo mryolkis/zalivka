@@ -5,28 +5,14 @@ pub(crate) fn system_languages() -> Vec<String> {
     use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
     let mut count = 0;
     let mut size = 0;
-    if unsafe {
-        GetUserPreferredUILanguages(
-            MUI_LANGUAGE_NAME,
-            &mut count,
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    } == 0
-        || !(1..=65536).contains(&size)
-    {
+    let mut read = |buffer, size: &mut u32| unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer, size) != 0
+    };
+    if !read(std::ptr::null_mut(), &mut size) || !(1..=65536).contains(&size) {
         return Vec::new();
     }
     let mut buffer = vec![0; size as usize];
-    if unsafe {
-        GetUserPreferredUILanguages(
-            MUI_LANGUAGE_NAME,
-            &mut count,
-            buffer.as_mut_ptr(),
-            &mut size,
-        )
-    } == 0
-    {
+    if !read(buffer.as_mut_ptr(), &mut size) {
         return Vec::new();
     }
     buffer

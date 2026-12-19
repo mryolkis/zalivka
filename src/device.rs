@@ -78,12 +78,8 @@ impl DeviceInfo {
     }
 
     pub fn set_nonces(&mut self, s: &str) -> Result<()> {
-        let nonce = |name| {
-            field(s, name)?
-                .map(decode_hex)
-                .transpose()
-                .map(Option::unwrap_or_default)
-        };
+        let nonce =
+            |name| field(s, name)?.map(decode_hex).transpose().map(Option::unwrap_or_default);
         (self.ap_nonce, self.sep_nonce) = (nonce("NONC")?, nonce("SNON")?);
         Ok(())
     }
@@ -99,16 +95,26 @@ fn field<'a>(s: &'a str, key: &str) -> Result<Option<&'a str>> {
     Ok(value)
 }
 
-fn hex_number(value: &str) -> Result<u64> {
+fn hex_digits(value: &str) -> Option<&str> {
     let digits = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
         .unwrap_or(value);
-    ensure!(
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "expected hexadecimal digits"
-    );
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(digits)
+}
+
+fn hex_number(value: &str) -> Result<u64> {
+    let digits = hex_digits(value).context("expected hexadecimal digits")?;
     Ok(u64::from_str_radix(digits, 16)?)
+}
+
+pub fn parse_pid(value: &str) -> std::result::Result<u16, String> {
+    let digits = hex_digits(value).ok_or("PID must contain hexadecimal digits")?;
+    let pid = u16::from_str_radix(digits, 16).map_err(|e| e.to_string())?;
+    if pid == 0 {
+        return Err("USB PID cannot be zero".into());
+    }
+    Ok(pid)
 }
 
 pub fn decode_hex(s: &str) -> Result<Vec<u8>> {

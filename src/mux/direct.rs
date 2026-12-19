@@ -62,15 +62,13 @@ pub trait PacketTransport: Send {
     /// USB requests, but must drain/cancel them on error and never replay data.
     fn write_packets(&mut self, packets: &[Vec<u8>], cancelled: &AtomicBool) -> Result<()> {
         for packet in packets {
-            ensure!(
-                !cancelled.load(Ordering::Acquire),
-                "USB mux session cancelled"
-            );
+            ensure!(!cancelled.load(Ordering::Acquire), "USB mux session cancelled");
             self.write_packet(packet)?;
         }
         Ok(())
     }
 }
+
 struct Link {
     usb: Box<dyn PacketTransport>,
     version: u32,
@@ -115,10 +113,7 @@ impl Session {
             if let Some(packet) = link.receive()? {
                 break packet;
             }
-            ensure!(
-                Instant::now() < deadline,
-                "USB mux version handshake timed out"
-            );
+            ensure!(Instant::now() < deadline, "USB mux version handshake timed out");
             if let Some(ready) = link.usb.input_ready() {
                 ready.wait(Duration::from_millis(1))?;
             } else {
@@ -131,11 +126,7 @@ impl Session {
             "invalid USB mux version response"
         );
         link.version = u32::from_be_bytes(response.payload[..4].try_into()?);
-        ensure!(
-            matches!(link.version, 1 | 2),
-            "unsupported USB mux version {}",
-            link.version
-        );
+        ensure!(matches!(link.version, 1 | 2), "unsupported USB mux version {}", link.version);
         if link.version == 2 {
             link.tx = 0;
             link.rx = 0xffff;
@@ -146,9 +137,7 @@ impl Session {
     }
 
     fn lock(&self) -> std::io::Result<MutexGuard<'_, Link>> {
-        self.0
-            .lock()
-            .map_err(|_| std::io::Error::other("mux lock poisoned"))
+        self.0.lock().map_err(|_| std::io::Error::other("mux lock poisoned"))
     }
 
     #[cfg(test)]
@@ -210,6 +199,18 @@ impl Session {
 }
 
 impl Link {
+    fn channel_for_io(&mut self, source: u16) -> std::io::Result<&mut Channel> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("USB mux session cancelled"));
+        }
+        let channel = self
+            .channels
+            .get_mut(&source)
+            .ok_or_else(|| std::io::Error::other("mux channel closed"))?;
+        channel.firmware_transfer = crate::logging::firmware_transfer_active();
+        Ok(channel)
+    }
+
     /// A failed USB write may already be on the wire. Retire the whole session
     /// before another channel can reuse an uncertain mux/TCP sequence.
     fn finish_write(&mut self, sent: Result<()>, started: Instant, count: u16) -> Result<()> {
@@ -224,10 +225,7 @@ impl Link {
     }
 
     fn send(&mut self, proto: u32, header: &[u8], data: &[u8]) -> Result<()> {
-        ensure!(
-            !self.cancelled.load(Ordering::Acquire),
-            "USB mux session cancelled"
-        );
+        ensure!(!self.cancelled.load(Ordering::Acquire), "USB mux session cancelled");
         encode_header(
             &mut self.output,
             proto,
@@ -250,6 +248,7 @@ impl Link {
         let sent = self.usb.write_packet(&self.output);
         self.finish_write(sent, started, 1)
     }
+
     fn send_tcp(&mut self, source: u16, flags: u8, data: &[u8]) -> Result<()> {
         let tcp = self
             .channels
@@ -262,26 +261,22 @@ impl Link {
     fn send_data(&mut self, source: u16, data: &[u8]) -> Result<()> {
         if data.len() <= MAX_PAYLOAD {
             self.send_tcp(source, ACK, data)?;
-            let c = self
-                .channels
-                .get_mut(&source)
-                .context("closed mux connection")?;
-            c.seq = c.seq.wrapping_add(data.len() as u32);
-            return Ok(());
+        } else {
+            self.send_batch(source, data)?;
         }
-        ensure!(
-            data.len() <= WRITE_BATCH,
-            "USB mux burst exceeds batch limit"
-        );
-        let channel = self
-            .channels
-            .get(&source)
-            .context("closed mux connection")?;
+        // Advance the committed sequence only after the entire write succeeded.
+        let channel = self.channels.get_mut(&source).context("closed mux connection")?;
+        channel.seq = channel.seq.wrapping_add(data.len() as u32);
+        Ok(())
+    }
+
+    fn send_batch(&mut self, source: u16, data: &[u8]) -> Result<()> {
+        ensure!(data.len() <= WRITE_BATCH, "USB mux burst exceeds batch limit");
+        let channel = self.channels.get(&source).context("closed mux connection")?;
         let mut tcp = channel.tcp_header(source, ACK);
         let count = data.len().div_ceil(MAX_PAYLOAD);
         if self.output_batch.len() < count {
-            self.output_batch
-                .resize_with(count, || Vec::with_capacity(MTU));
+            self.output_batch.resize_with(count, || Vec::with_capacity(MTU));
         }
         let mut seq = channel.seq;
         for (index, (packet, payload)) in self.output_batch[..count]
@@ -303,30 +298,16 @@ impl Link {
             seq = seq.wrapping_add(payload.len() as u32);
         }
         let started = Instant::now();
-        crate::log!(
-            Trace,
-            "usbmux:packet",
-            "TX batch: packets={count}, bytes={}",
-            data.len()
-        );
-        let sent = self
-            .usb
-            .write_packets(&self.output_batch[..count], &self.cancelled);
-        self.finish_write(sent, started, count as u16)?;
-        self.channels
-            .get_mut(&source)
-            .context("closed mux connection")?
-            .seq = seq;
-        Ok(())
+        crate::log!(Trace, "usbmux:packet", "TX batch: packets={count}, bytes={}", data.len());
+        let sent = self.usb.write_packets(&self.output_batch[..count], &self.cancelled);
+        self.finish_write(sent, started, count as u16)
     }
+
     fn receive(&mut self) -> Result<Option<Bytes>> {
         loop {
             if self.buffer.len() >= 8 {
                 let length = u32::from_be_bytes(self.buffer[4..8].try_into()?) as usize;
-                ensure!(
-                    (8..=65536).contains(&length),
-                    "invalid USB mux packet length {length}"
-                );
+                ensure!((8..=65536).contains(&length), "invalid USB mux packet length {length}");
                 if self.buffer.len() >= length {
                     return Ok(Some(self.buffer.split_to(length).freeze()));
                 }
@@ -348,6 +329,7 @@ impl Link {
             self.buffer.extend_from_slice(&incoming);
         }
     }
+
     fn pump(&mut self) -> Result<bool> {
         let result = self.pump_packet();
         if result.is_err() {
@@ -365,10 +347,7 @@ impl Link {
         let packet = decode_packet(&bytes, self.version)?;
         // A different service thread can consume the firmware channel's ACKs.
         // Keep those packets quiet without suppressing that service's own trace.
-        let source = packet
-            .payload
-            .get(2..4)
-            .map(|port| u16::from_be_bytes([port[0], port[1]]));
+        let source = packet.payload.get(2..4).map(|port| u16::from_be_bytes([port[0], port[1]]));
         let firmware_transfer = packet.protocol == 6
             && source
                 .and_then(|port| self.channels.get(&port))
@@ -386,11 +365,7 @@ impl Link {
         if packet.protocol == 1 {
             return Ok(true);
         }
-        ensure!(
-            packet.protocol == 6,
-            "unexpected mux protocol {}",
-            packet.protocol
-        );
+        ensure!(packet.protocol == 6, "unexpected mux protocol {}", packet.protocol);
         let tcp = TcpPacket::parse(packet.payload)?;
         let source = tcp.destination;
         crate::log!(

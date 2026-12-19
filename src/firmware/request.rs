@@ -14,7 +14,7 @@ pub(super) fn namespace_update(
     id: &Identity,
     arguments: &Value,
 ) -> Result<Update> {
-    let info = wire::dictionary(wire::get(arguments, &["MessageArgInfo"])?)?;
+    let info = wire::dictionary_at(arguments, &["MessageArgInfo"])?;
     let namespace = info
         .keys()
         .next()
@@ -28,33 +28,20 @@ pub(super) fn namespace_update(
         info.keys().all(|name| name.starts_with(&prefix)),
         "updater info contains fields outside its namespace"
     );
-    let mut components = id
-        .manifest()?
-        .iter()
-        .filter(|(name, _)| name.starts_with(&prefix));
-    let (component, value) = components
-        .next()
-        .context("updater namespace has no manifest component")?;
-    ensure!(
-        components.next().is_none(),
-        "updater namespace selects multiple manifest components"
-    );
+    let mut components = id.manifest()?.iter().filter(|(name, _)| name.starts_with(&prefix));
+    let (component, value) =
+        components.next().context("updater namespace has no manifest component")?;
+    ensure!(components.next().is_none(), "updater namespace selects multiple manifest components");
     let mut parameters = Dictionary::new();
     for (key, value) in wire::dictionary(&id.value)? {
         if key.starts_with(&prefix) {
             parameters.insert(key.clone(), value.clone());
         }
     }
-    ensure!(
-        !parameters.is_empty(),
-        "updater namespace has no identity parameters"
-    );
+    ensure!(!parameters.is_empty(), "updater namespace has no identity parameters");
     for (key, value) in info {
         if let Some(declared) = parameters.get(key) {
-            ensure!(
-                declared == value,
-                "device and IPSW disagree on updater field {key}"
-            );
+            ensure!(declared == value, "device and IPSW disagree on updater field {key}");
         }
         parameters.insert(key.clone(), value.clone());
     }
@@ -128,10 +115,7 @@ pub(super) fn generated_update(
     .into_iter()
     .map(str::to_owned)
     .collect::<Vec<_>>();
-    ensure!(
-        !response_tags.is_empty(),
-        "firmware updater supplied no response tags"
-    );
+    ensure!(!response_tags.is_empty(), "firmware updater supplied no response tags");
     let common = tss::updater_fields(device)?;
     let mut request = generated.clone();
     let identity = wire::dictionary(&id.value)?;

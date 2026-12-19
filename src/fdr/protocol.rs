@@ -8,24 +8,24 @@ use plist::Value;
 use std::{
     io::{Read, Write},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) fn control_handshake(session: &Session, version: u8) -> Result<(MuxStream, u16)> {
     let mut control = session.connect(1082).context("connecting FDR control")?;
     crate::log!(Debug, "fdr:control", "Negotiating v{version}");
-    control.set_read_timeout(Duration::from_secs(20));
+    control.set_read_timeout(HANDSHAKE_TIMEOUT);
     let port = if version == 2 {
         control.write_all(b"BeginCtrl\0")?;
         wire::send_binary_le(
             &mut control,
-            &wire::dict([
-                ("Command", "BeginCtrl".into()),
-                ("CtrlProtoVersion", 2u64.into()),
-            ]),
+            &wire::dict([("Command", "BeginCtrl".into()), ("CtrlProtoVersion", 2u64.into())]),
         )?;
         let response = receive(&mut control)?;
-        u16::try_from(wire::number(wire::get(&response, &["ConnPort"])?)?)?
+        u16::try_from(wire::number_at(&response, &["ConnPort"])?)?
     } else {
         control.write_all(b"HelloCtrl\0")?;
         // FDR v1 echoes the NUL-terminated command, then the little-endian port.
@@ -38,7 +38,7 @@ pub(super) fn control_handshake(session: &Session, version: u8) -> Result<(MuxSt
         u16::from_le_bytes(port)
     };
     ensure!(port != 0, "FDR returned zero connection port");
-    control.set_read_timeout(Duration::from_secs(1));
+    control.set_read_timeout(IDLE_TIMEOUT);
     crate::log!(Debug, "fdr:control", "v{version}; port={port}");
     Ok((control, port))
 }
@@ -76,7 +76,15 @@ pub(super) fn read_exact_idle(
     Ok(true)
 }
 
-pub(super) fn connection_handshake(connection: &mut MuxStream, version: u8) -> Result<()> {
+pub(super) fn open_connection(session: &Session, port: u16, version: u8) -> Result<MuxStream> {
+    let mut connection = session.connect(port)?;
+    connection.set_read_timeout(HANDSHAKE_TIMEOUT);
+    connection.write_all(b"HelloConn\0")?;
+    connection_handshake(&mut connection, version).context("FDR connection handshake")?;
+    Ok(connection)
+}
+
+fn connection_handshake(connection: &mut MuxStream, version: u8) -> Result<()> {
     if version == 2 {
         let hello = receive(connection)?;
         ensure!(
@@ -86,24 +94,20 @@ pub(super) fn connection_handshake(connection: &mut MuxStream, version: u8) -> R
     } else {
         let mut hello = [0; 10];
         connection.read_exact(&mut hello)?;
-        ensure!(
-            &hello == b"HelloConn\0",
-            "invalid FDR v1 connection handshake"
-        );
+        ensure!(&hello == b"HelloConn\0", "invalid FDR v1 connection handshake");
     }
     Ok(())
 }
+
 fn receive(input: &mut impl Read) -> Result<Value> {
     let mut length = [0; 4];
     input.read_exact(&mut length)?;
     wire::receive_body(input, u32::from_le_bytes(length))
 }
+
 pub(super) fn ping(stream: &mut (impl Read + Write)) -> Result<()> {
     let command = receive(stream)?;
-    ensure!(
-        wire::string(&command, &["Command"])? == "Ping",
-        "unsupported FDR plist command"
-    );
+    ensure!(wire::string(&command, &["Command"])? == "Ping", "unsupported FDR plist command");
     wire::send_binary_le(stream, &wire::dict([("Pong", true.into())]))
 }
 
@@ -117,9 +121,7 @@ pub(super) fn proxy_handshake<S>(
 ) -> Result<(String, u16, S)> {
     ensure!(method_count != 0, "empty FDR SOCKS method list");
     let mut methods = vec![0; usize::from(method_count)];
-    stream
-        .read_exact(&mut methods)
-        .context("reading FDR proxy methods")?;
+    stream.read_exact(&mut methods).context("reading FDR proxy methods")?;
     crate::log!(Trace, "fdr:socks", "Methods: {method_count}");
     if !methods.contains(&0) {
         stream.write_all(&[5, 0xff])?;
@@ -149,23 +151,16 @@ pub(super) fn proxy_handshake<S>(
             .read_exact(&mut address_type)
             .context("reading FDR proxy address type")?;
     }
-    ensure!(
-        address_type[0] == 3 && address_type[1] > 0,
-        "unsupported FDR proxy address format"
-    );
+    ensure!(address_type[0] == 3 && address_type[1] > 0, "unsupported FDR proxy address format");
     let mut address = vec![0; address_type[1] as usize + 2];
-    stream
-        .read_exact(&mut address)
-        .context("reading FDR proxy address")?;
+    stream.read_exact(&mut address).context("reading FDR proxy address")?;
     let n = address.len();
     let host = std::str::from_utf8(&address[..n - 2])?.trim_end_matches('\0');
     let port = u16::from_be_bytes(address[n - 2..].try_into()?);
     validate_proxy_target(host, port)?;
-    crate::log!(
-        Trace,
-        "fdr:socks",
-        "CONNECT {host}:{port}; greeting={greeting}"
-    );
+    crate::log!(Trace, "fdr:socks", "CONNECT {host}:{port}; greeting={greeting}");
+    crate::log!(Debug, "fdr:proxy", "Connecting to {host}:{port}");
+    let connecting = Instant::now();
     let socket = match connect(host, port) {
         Ok(socket) => socket,
         Err(error) => {
@@ -178,29 +173,27 @@ pub(super) fn proxy_handshake<S>(
             return Err(error).context("connecting FDR Apple endpoint");
         }
     };
+    crate::log!(
+        Debug,
+        "fdr:proxy",
+        "{host}:{port}: connected in {:.3} s",
+        connecting.elapsed().as_secs_f64()
+    );
     // Keep the complete CONNECT response in one mux write. restoreOS closes
     // affected channels immediately after the old split response, before TLS.
     // The legacy direct CONNECT already received the 05 00 prefix above.
     let mut reply = if greeting { vec![5, 0] } else { vec![] };
     reply.extend_from_slice(&[0, address_type[0], address_type[1]]);
     reply.extend_from_slice(&address);
-    stream
-        .write_all(&reply)
-        .context("sending FDR SOCKS CONNECT response")?;
+    stream.write_all(&reply).context("sending FDR SOCKS CONNECT response")?;
     crate::log!(Debug, "fdr:socks", "CONNECT {host}:{port} accepted");
     Ok((host.into(), port, socket))
 }
 
 pub fn validate_proxy_target(host: &str, port: u16) -> Result<()> {
-    ensure!(
-        matches!(port, 80 | 443),
-        "unsupported FDR endpoint port {port}"
-    );
+    ensure!(matches!(port, 80 | 443), "unsupported FDR endpoint port {port}");
     let host = host.to_ascii_lowercase();
-    ensure!(
-        crate::net::is_apple_host(&host),
-        "FDR requested a non-Apple endpoint"
-    );
+    ensure!(crate::net::is_apple_host(&host), "FDR requested a non-Apple endpoint");
     Ok(())
 }
 

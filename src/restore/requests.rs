@@ -7,7 +7,6 @@ use std::{
     collections::HashMap,
     sync::mpsc,
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
 const MAX_WORKERS: usize = 16;
@@ -35,37 +34,25 @@ impl AsyncRequests {
 
     pub fn spawn(&mut self, state: &RestoreSession, request: Value) -> Result<()> {
         let kind = wire::data_type(&request)?;
-        let data_type =
+        let (kind, data_type) =
             DataType::parse(kind).with_context(|| format!("unsupported async data type {kind}"))?;
         self.check()?;
-        ensure!(
-            self.workers.len() < MAX_WORKERS,
-            "too many active asynchronous data requests"
-        );
+        ensure!(self.workers.len() < MAX_WORKERS, "too many active asynchronous data requests");
         let port = data_type.data_port(&request, true)?;
-        ensure!(
-            !self.workers.contains_key(&port),
-            "async DataPort {port} is already in use"
-        );
+        ensure!(!self.workers.contains_key(&port), "async DataPort {port} is already in use");
         // HTTP assets do not read the IPSW. Other handlers receive their own
         // archive so ZIP seeks cannot race with another image/component reader.
         let context = state.context.clone();
-        let mut ipsw = if data_type == DataType::Asset {
-            None
-        } else {
-            Some(state.ipsw.reopen()?)
-        };
+        let mut ipsw = (data_type != DataType::Asset).then(|| state.ipsw.reopen()).transpose()?;
         let session = self.session.clone();
         let sender = self.sender.clone();
-        let kind = kind.to_owned();
         crate::log!(Trace, "restored:job", "{kind}: starting; port={port}");
-        let worker = thread::Builder::new()
-            .name(format!("zalivka-{kind}"))
-            .spawn(crate::progress::inherit(move || {
+        let worker = thread::Builder::new().name(format!("zalivka-{kind}")).spawn(
+            crate::progress::inherit(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut stream = session.connect_retry(port, Duration::from_secs(60))?;
+                    let mut stream = session.connect_retry(port, super::DATA_PORT_TIMEOUT)?;
                     if let Some(ipsw) = &mut ipsw {
-                        context.serve_on(ipsw, &session, &mut stream, &request, data_type)
+                        context.serve_on(ipsw, &session, &mut stream, &request, (kind, data_type))
                     } else {
                         serve_asset(&context.assets, &mut stream, &request)
                     }
@@ -88,7 +75,8 @@ impl AsyncRequests {
                 if failed {
                     session.cancel();
                 }
-            }))?;
+            }),
+        )?;
         self.workers.insert(port, worker);
         Ok(())
     }
@@ -110,13 +98,8 @@ impl AsyncRequests {
 
     fn complete(&mut self, port: u16, result: Result<()>) -> Result<()> {
         crate::log!(Trace, "restored:job", "Collecting result; port={port}");
-        let worker = self
-            .workers
-            .remove(&port)
-            .context("unknown async worker completion")?;
-        worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("async worker panicked"))?;
+        let worker = self.workers.remove(&port).context("unknown async worker completion")?;
+        worker.join().map_err(|_| anyhow::anyhow!("async worker panicked"))?;
         result
     }
 }

@@ -38,11 +38,29 @@ fn pac_download_preserves_http_follows_relative_redirects_and_removes_utf8_bom()
             }
         }
     });
-    assert_eq!(
-        proxy_script(&format!("http://{address}/proxy.pac")).unwrap(),
-        script
-    );
+    assert_eq!(proxy_script(&format!("http://{address}/proxy.pac")).unwrap(), script);
     server.join().unwrap();
+}
+
+#[test]
+fn pac_follows_five_redirects_and_rejects_the_sixth() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        for (hop, status) in [301, 302, 303, 307, 308, 302].into_iter().enumerate() {
+            let mut stream = accept(&listener);
+            assert!(read_header(&mut stream).starts_with(&format!("GET /{hop} HTTP/1.1")));
+            write!(
+                stream,
+                "HTTP/1.1 {status} Redirect\r\nLocation: /{}#skip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                hop + 1
+            )
+            .unwrap();
+        }
+    });
+    let error = proxy_script(&format!("http://{address}/0")).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.to_string(), "too many PAC redirects");
 }
 
 #[test]

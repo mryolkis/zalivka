@@ -110,25 +110,15 @@ struct Device {
 impl Device {
     fn send(&self, flags: u8, data: &[u8]) -> io::Result<()> {
         self.output
-            .send(test_mux::tcp(
-                PORT,
-                self.source,
-                self.seq,
-                self.ack,
-                flags,
-                data,
-            ))
+            .send(test_mux::tcp(PORT, self.source, self.seq, self.ack, flags, data))
             .map_err(io::Error::other)
     }
     fn receive(&mut self) -> io::Result<()> {
         loop {
-            let bytes = self
-                .input
-                .recv_timeout(self.read_wait)
-                .map_err(|error| match error {
-                    mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
-                    error => io::Error::other(error),
-                })?;
+            let bytes = self.input.recv_timeout(self.read_wait).map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+                error => io::Error::other(error),
+            })?;
             if !bytes.starts_with(&6u32.to_be_bytes()) {
                 continue;
             }
@@ -242,12 +232,8 @@ fn accept(listener: TcpListener) -> TcpStream {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
                 return stream;
             }
             Err(error)
@@ -312,29 +298,13 @@ fn pac_connect_tls_matrix() {
     // Negative controls: the simulated client sends FIN or RST after CONNECT.
     // They must reproduce the logged zero-byte EOF without a handshake defect.
     for delay_ms in [0, 250] {
-        run_case(
-            true,
-            1,
-            delay_ms,
-            true,
-            server.clone(),
-            client.clone(),
-            Mode::Rust,
-        );
+        run_case(true, 1, delay_ms, true, server.clone(), client.clone(), Mode::Rust);
     }
     // Let another service continuously read/write on the same USB-mux link.
     // Split physical input inside headers and coalesce frames from both peers.
     for greeting in [false, true] {
         for delay_ms in [0, 250, 1250] {
-            run_case(
-                greeting,
-                1,
-                delay_ms,
-                false,
-                server.clone(),
-                client.clone(),
-                Mode::BusyRust,
-            );
+            run_case(greeting, 1, delay_ms, false, server.clone(), client.clone(), Mode::BusyRust);
         }
     }
 }
@@ -344,25 +314,9 @@ fn pac_connect_tls_matrix() {
 fn native_curl_method_list_reproduction() {
     crate::logging::init(crate::logging::Level::Debug);
     let (server, client) = tls_configs();
-    run_case(
-        true,
-        4096,
-        0,
-        false,
-        server.clone(),
-        client.clone(),
-        Mode::NativeCurlNoGssapi,
-    );
+    run_case(true, 4096, 0, false, server.clone(), client.clone(), Mode::NativeCurlNoGssapi);
     for delay_ms in [0, 1250] {
-        run_case(
-            true,
-            4096,
-            delay_ms,
-            false,
-            server.clone(),
-            client.clone(),
-            Mode::NativeCurl,
-        );
+        run_case(true, 4096, delay_ms, false, server.clone(), client.clone(), Mode::NativeCurl);
     }
 }
 
@@ -418,9 +372,7 @@ fn curl_through_device(
         assert_eq!(output.stdout, expected);
     });
     let mut socket = accept(listener);
-    socket
-        .set_read_timeout(Some(Duration::from_millis(5)))
-        .unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
     device.read_wait = Duration::from_millis(5);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut returned = 0;
@@ -432,10 +384,7 @@ fn curl_through_device(
                 device.write_all(&buffer[..n]).unwrap();
             }
             Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
+                if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(error) => panic!("curl bridge read: {error}"),
         }
         match device.read(&mut buffer) {
@@ -484,13 +433,9 @@ fn run_case(
         }
         assert!(header.starts_with(b"CONNECT tbsc.apple.com:443 HTTP/1.1\r\n"));
         thread::sleep(Duration::from_millis(delay_ms));
-        socket
-            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .unwrap();
-        let mut tls = StreamOwned::new(
-            ServerConnection::new(server_config).unwrap(),
-            Counted(socket, 0, 0),
-        );
+        socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+        let mut tls =
+            StreamOwned::new(ServerConnection::new(server_config).unwrap(), Counted(socket, 0, 0));
         if close_before_tls {
             assert!(tls.read(&mut [0]).is_err());
             assert_eq!((tls.sock.1, tls.sock.2), (0, 0));
@@ -530,9 +475,8 @@ fn run_case(
         }
         (tls.sock.1, tls.sock.2)
     });
-    let (pac, pac_server) = pac_server(&format!(
-        "function FindProxyForURL(url, host) {{ return 'PROXY {address}'; }}"
-    ));
+    let (pac, pac_server) =
+        pac_server(&format!("function FindProxyForURL(url, host) {{ return 'PROXY {address}'; }}"));
     let (to_host, host_input) = mpsc::channel();
     let noise_input = to_host.clone();
     let (to_device, device_input) = mpsc::channel();
@@ -644,9 +588,7 @@ fn run_case(
     if let Err(error) = &result {
         eprintln!("FDR_LAB_RELAY_ERROR {error:#}");
     }
-    let main_round_trips = noise_worker
-        .map(|worker| worker.join().unwrap())
-        .unwrap_or(0);
+    let main_round_trips = noise_worker.map(|worker| worker.join().unwrap()).unwrap_or(0);
     assert!(!noise || main_round_trips > 0);
     let segments = device.join().unwrap();
     assert_eq!(

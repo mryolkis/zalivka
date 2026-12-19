@@ -19,7 +19,7 @@ use zalivka::{
 
 #[path = "support/mux.rs"]
 mod test_mux;
-use test_mux::{tcp, version_packet};
+use test_mux::{syn_ack, tcp, version_packet};
 
 #[derive(Default)]
 struct Counts {
@@ -54,19 +54,13 @@ impl SimulatedUsb {
         let service = u16::from_be_bytes(t[2..4].try_into()?);
         let seq = u32::from_be_bytes(t[4..8].try_into()?);
         if t[13] == 2 {
-            self.input.push_back(tcp(service, port, 0, 1, 0x12, &[]));
+            self.input.push_back(syn_ack(service, port));
             if service == 12345 {
                 let commands = [
-                    wire::dict([
-                        ("Command", "Initiate".into()),
-                        ("Checksum Chunks", true.into()),
-                    ]),
+                    wire::dict([("Command", "Initiate".into()), ("Checksum Chunks", true.into())]),
                     wire::dict([("Command", "Payload".into())]),
                 ];
-                let data: Vec<u8> = commands
-                    .iter()
-                    .flat_map(|m| wire::xml(m).unwrap())
-                    .collect();
+                let data: Vec<u8> = commands.iter().flat_map(|m| wire::xml(m).unwrap()).collect();
                 self.input.push_back(tcp(service, port, 1, 1, 0x10, &data));
             }
         } else if service == 12345 && t.len() > 20 {
@@ -170,10 +164,7 @@ fn asr_throughput_with_idle_mux_readers() -> Result<()> {
         for block in image.chunks(131072) {
             ensure!(&payload[..block.len()] == block, "ASR payload changed");
             payload = &payload[block.len()..];
-            ensure!(
-                &payload[..20] == Sha1::digest(block).as_slice(),
-                "ASR checksum changed"
-            );
+            ensure!(&payload[..20] == Sha1::digest(block).as_slice(), "ASR checksum changed");
             payload = &payload[20..];
         }
         ensure!(payload.is_empty(), "extra ASR payload bytes");

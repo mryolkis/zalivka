@@ -26,10 +26,7 @@ pub(crate) struct Negotiate {
 
 impl Negotiate {
     pub(crate) fn new(scheme: &str, proxy_host: &str) -> Result<Self> {
-        ensure!(
-            matches!(scheme, "Negotiate" | "NTLM"),
-            "unsupported SSPI proxy scheme"
-        );
+        ensure!(matches!(scheme, "Negotiate" | "NTLM"), "unsupported SSPI proxy scheme");
         let mut credential = SecHandle::default();
         let package = wide(scheme);
         let status = unsafe {
@@ -54,19 +51,12 @@ impl Negotiate {
         let mut size = name.len() as u32;
         let account = if unsafe { GetUserNameExW(NameSamCompatible, name.as_mut_ptr(), &mut size) }
         {
-            let end = name
-                .iter()
-                .position(|unit| *unit == 0)
-                .unwrap_or(name.len());
+            let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
             String::from_utf16_lossy(&name[..end])
         } else {
             "current Windows account".into()
         };
-        crate::log!(
-            Info,
-            "proxy:auth",
-            "Process account={account}; SPN=HTTP/{proxy_host}"
-        );
+        crate::log!(Info, "proxy:auth", "Process account={account}; SPN=HTTP/{proxy_host}");
         Ok(Self {
             credential,
             context: None,
@@ -80,10 +70,7 @@ impl Negotiate {
             .transpose()
             .context("invalid proxy authentication token encoding")?
             .unwrap_or_default();
-        ensure!(
-            bytes.len() <= 65536,
-            "proxy authentication token exceeds 64 KiB"
-        );
+        ensure!(bytes.len() <= 65536, "proxy authentication token exceeds 64 KiB");
         let mut input = SecBuffer {
             cbBuffer: bytes.len() as u32,
             BufferType: SECBUFFER_TOKEN,
@@ -152,23 +139,13 @@ impl Negotiate {
         self.context = Some(context);
         if matches!(status, SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE) {
             let status = unsafe { CompleteAuthToken(&context, &output_desc) };
-            ensure!(
-                status == SEC_E_OK,
-                "SSPI: CompleteAuthToken failed (0x{:08X})",
-                status as u32
-            );
+            ensure!(status == SEC_E_OK, "SSPI: CompleteAuthToken failed (0x{:08X})", status as u32);
         }
-        ensure!(
-            output.0.cbBuffer <= 65536,
-            "SSPI output token exceeds 64 KiB"
-        );
+        ensure!(output.0.cbBuffer <= 65536, "SSPI output token exceeds 64 KiB");
         if output.0.cbBuffer == 0 {
             return Ok(String::new());
         }
-        ensure!(
-            !output.0.pvBuffer.is_null(),
-            "SSPI returned an empty token buffer"
-        );
+        ensure!(!output.0.pvBuffer.is_null(), "SSPI returned an empty token buffer");
         let token = unsafe {
             std::slice::from_raw_parts(output.0.pvBuffer.cast::<u8>(), output.0.cbBuffer as usize)
         };

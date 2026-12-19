@@ -6,8 +6,10 @@ use crate::{device::DeviceInfo, ipsw::Identity, wire};
 use anyhow::{Context, Result, ensure};
 pub use canary::canary_response;
 pub use containers::payload_ranges;
-pub(crate) use containers::{MAX_PLIST_BUNDLE, plist_prefix, verify_plist_bundle};
-pub(crate) use containers::{container_prefix, payload_ranges_from};
+pub(crate) use containers::{
+    MAX_PLIST_BUNDLE, container_prefix, payload_ranges_from, plist_prefix, take_uarp_row,
+    verify_plist_bundle,
+};
 use plist::Value;
 use std::io::Write;
 
@@ -28,9 +30,7 @@ impl Update {
             let is_ticket = tag != "FirmwareData";
             // ResponseTags can keep completed controllers across updater rounds.
             // Only this request's @Tag=true asks Apple to return that ticket.
-            if is_ticket
-                && wire::optional_boolean(&self.request, &[&format!("@{tag}")])? != Some(true)
-            {
+            if is_ticket && !wire::flag(&self.request, &[&format!("@{tag}")])? {
                 continue;
             }
             let value = fields
@@ -44,9 +44,7 @@ impl Update {
             }
         }
         if let Some(payload) = self.payload {
-            let fields = response
-                .as_dictionary_mut()
-                .context("invalid updater response")?;
+            let fields = response.as_dictionary_mut().context("invalid updater response")?;
             anyhow::ensure!(
                 !fields.contains_key("FirmwareData"),
                 "namespace response unexpectedly contains FirmwareData"
@@ -80,21 +78,14 @@ pub fn prepare(
 }
 
 fn chunk_size(arguments: &Value) -> Result<usize> {
-    Ok(wire::dictionary(arguments)?
-        .get("DataChunkSize")
-        .map(wire::number)
-        .transpose()?
-        .unwrap_or(0)
-        .min(256 * 1024) as usize)
+    Ok(wire::number_or(arguments, &["DataChunkSize"], 0)?.min(256 * 1024) as usize)
 }
 
 /// Optional chunk framing carries tickets first, followed by data and DataDone.
 pub fn send_response(out: &mut impl Write, mut response: Value, arguments: &Value) -> Result<()> {
     let _trace = crate::logging::firmware_transfer();
     let size = chunk_size(arguments)?;
-    let fields = response
-        .as_dictionary_mut()
-        .context("invalid updater response")?;
+    let fields = response.as_dictionary_mut().context("invalid updater response")?;
     let bytes = match fields.get_mut("FirmwareData") {
         Some(Value::Data(bytes)) if size != 0 => std::mem::take(bytes),
         _ => return wire::send(out, &wire::dict([("FirmwareResponseData", response)])),
@@ -108,16 +99,10 @@ pub fn send_response(out: &mut impl Write, mut response: Value, arguments: &Valu
         ]),
     )?;
     for chunk in bytes.chunks(size) {
-        wire::send(
-            out,
-            &wire::dict([("FirmwareResponseData", Value::Data(chunk.to_vec()))]),
-        )?;
+        wire::send(out, &wire::dict([("FirmwareResponseData", Value::Data(chunk.to_vec()))]))?;
     }
     wire::send(
         out,
-        &wire::dict([
-            ("FirmwareResponseData", Value::Data(vec![])),
-            ("DataDone", true.into()),
-        ]),
+        &wire::dict([("FirmwareResponseData", Value::Data(vec![])), ("DataDone", true.into())]),
     )
 }

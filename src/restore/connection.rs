@@ -1,5 +1,5 @@
 //! Restore-service connection and identity checks.
-use super::RESTORED_PORT;
+use super::{RESTORED_PORT, diagnostics};
 use crate::{
     device::DeviceInfo,
     mux::{MuxStream, Session},
@@ -66,14 +66,9 @@ pub(super) fn wait_restored_ecid(
     let mut next_inventory = Instant::now();
     loop {
         if Instant::now() >= next_inventory {
-            match super::diagnostics::usb_snapshot() {
+            match diagnostics::usb_snapshot() {
                 Ok(inventory) if last_inventory.as_ref() != Some(&inventory) => {
-                    super::diagnostics::describe(
-                        "waiting-usb",
-                        &inventory,
-                        crate::logging::Level::Debug,
-                        crate::logging::publish,
-                    );
+                    diagnostics::debug("waiting-usb", &inventory);
                     last_inventory = Some(inventory);
                 }
                 Err(error) => crate::log!(Debug, "restore:usb", "Reading USB inventory: {error:#}"),
@@ -83,56 +78,9 @@ pub(super) fn wait_restored_ecid(
         }
         // Enumeration can fail during re-enumeration or daemon startup. Preserve
         // that diagnostic and retry within the same restore-service deadline.
-        let candidates = match Session::candidates() {
-            Ok(candidates) => candidates,
-            Err(error) => vec![Err(error)],
-        };
+        let candidates = Session::candidates().unwrap_or_else(|error| vec![Err(error)]);
         for candidate in candidates {
-            let result = (|| -> Result<_> {
-                let session = candidate?;
-                let mut stream = session.connect(RESTORED_PORT)?;
-                stream.set_read_timeout(Duration::from_secs(10));
-                wire::send(
-                    &mut stream,
-                    &wire::dict([("Request", "QueryType".into()), ("Label", "zalivka".into())]),
-                )?;
-                let query = wire::receive(&mut stream)?;
-                ensure!(
-                    wire::string(&query, &["Type"])? == "com.apple.mobile.restored",
-                    "not the restored service"
-                );
-                let version = wire::number(wire::get(&query, &["RestoreProtocolVersion"])?)?;
-                let hardware = query_value(&mut stream, "HardwareInfo")?;
-                let hw = wire::get(&hardware, &["HardwareInfo"])?;
-                ensure!(
-                    wire::number(wire::get(hw, &["UniqueChipID"])?)? == ecid,
-                    "restore service ECID mismatch"
-                );
-                if let Some(device) = expected {
-                    ensure!(
-                        wire::number(wire::get(hw, &["ChipID"])?)? == u64::from(device.chip_id),
-                        "restore service chip mismatch"
-                    );
-                    ensure!(
-                        wire::number(wire::get(hw, &["BoardID"])?)? == u64::from(device.board_id),
-                        "restore service board mismatch"
-                    );
-                }
-                super::diagnostics::describe(
-                    "restore-service",
-                    &query,
-                    crate::logging::Level::Debug,
-                    crate::logging::publish,
-                );
-                super::diagnostics::describe(
-                    "HardwareInfo",
-                    hw,
-                    crate::logging::Level::Debug,
-                    crate::logging::publish,
-                );
-                stream.set_read_timeout(Duration::from_secs(300));
-                Ok((session, stream, version))
-            })();
+            let result = candidate.and_then(|session| open_service(session, ecid, expected));
             match result {
                 Ok(result) => return Ok(result),
                 Err(error) => {
@@ -148,13 +96,46 @@ pub(super) fn wait_restored_ecid(
         if Instant::now() >= deadline {
             return Err(last_error
                 .unwrap_or_else(|| anyhow::anyhow!("no USB multiplex device found"))
-                .context(format!(
-                    "restore service did not appear for ECID {:016x}",
-                    ecid
-                )));
+                .context(format!("restore service did not appear for ECID {ecid:016x}")));
         }
         let timeout =
             Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now()));
         events.wait(timeout);
     }
+}
+
+fn open_service(
+    session: Session,
+    ecid: u64,
+    expected: Option<&DeviceInfo>,
+) -> Result<(Session, MuxStream, u64)> {
+    let mut stream = session.connect(RESTORED_PORT)?;
+    stream.set_read_timeout(Duration::from_secs(10));
+    wire::send(
+        &mut stream,
+        &wire::dict([("Request", "QueryType".into()), ("Label", "zalivka".into())]),
+    )?;
+    let query = wire::receive(&mut stream)?;
+    ensure!(
+        wire::string(&query, &["Type"])? == "com.apple.mobile.restored",
+        "not the restored service"
+    );
+    let version = wire::number_at(&query, &["RestoreProtocolVersion"])?;
+    let hardware = query_value(&mut stream, "HardwareInfo")?;
+    let hw = wire::get(&hardware, &["HardwareInfo"])?;
+    ensure!(wire::number_at(hw, &["UniqueChipID"])? == ecid, "restore service ECID mismatch");
+    if let Some(device) = expected {
+        ensure!(
+            wire::number_at(hw, &["ChipID"])? == u64::from(device.chip_id),
+            "restore service chip mismatch"
+        );
+        ensure!(
+            wire::number_at(hw, &["BoardID"])? == u64::from(device.board_id),
+            "restore service board mismatch"
+        );
+    }
+    diagnostics::debug("restore-service", &query);
+    diagnostics::debug("HardwareInfo", hw);
+    stream.set_read_timeout(Duration::from_secs(300));
+    Ok((session, stream, version))
 }

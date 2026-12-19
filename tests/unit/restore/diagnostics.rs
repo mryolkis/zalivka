@@ -1,42 +1,23 @@
 use super::*;
-use std::io::Cursor;
+use crate::test_support::Duplex;
 
 #[test]
 fn diagnostic_rendering_preserves_long_unicode_text_nested_fields_and_gzip_panics() {
-    let panic = format!(
-        "panic(cpu 0): {}\nbacktrace\nlast frame",
-        "Ж🚀".repeat(1400)
-    );
+    let panic = format!("panic(cpu 0): {}\nbacktrace\nlast frame", "Ж🚀".repeat(1400));
     let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     compressed.write_all(panic.as_bytes()).unwrap();
     let value = wire::dict([
         ("PanicLog", Value::Data(compressed.finish().unwrap())),
-        (
-            "Nested",
-            wire::dict([("LastError", "storage initialization".into())]),
-        ),
+        ("Nested", wire::dict([("LastError", "storage initialization".into())])),
     ]);
     let mut records = vec![];
     describe("SavedDebugInfo", &value, Level::Debug, |r| records.push(r));
-    let text = records
-        .iter()
-        .map(|r| r.message.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for needle in [
-        "panic(cpu 0)",
-        "last frame",
-        "Nested.LastError",
-        "storage initialization",
-    ] {
+    let text = records.iter().map(|r| r.message.as_str()).collect::<Vec<_>>().join("\n");
+    for needle in ["panic(cpu 0)", "last frame", "Nested.LastError", "storage initialization"] {
         assert!(text.contains(needle), "missing {needle}");
     }
     assert_eq!(text.matches("Ж🚀").count(), 1400);
-    assert!(
-        records
-            .iter()
-            .all(|r| r.message.is_char_boundary(r.message.len()))
-    );
+    assert!(records.iter().all(|r| r.message.is_char_boundary(r.message.len())));
 }
 
 #[test]
@@ -62,24 +43,6 @@ fn rendering_is_bounded_and_original_binary_and_large_text_remain_in_the_plist()
     assert!(records.iter().any(|r| r.message.contains("binary data;")));
 }
 
-struct Duplex {
-    input: Cursor<Vec<u8>>,
-    output: Vec<u8>,
-}
-impl Read for Duplex {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.input.read(b)
-    }
-}
-impl Write for Duplex {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.output.write(b)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn saved_debug_queries_preserve_responses_and_unsupported_keys_are_nonfatal() {
     let responses = [
@@ -96,10 +59,7 @@ fn saved_debug_queries_preserve_responses_and_unsupported_keys_are_nonfatal() {
     for response in &responses {
         wire::send(&mut input, response).unwrap();
     }
-    let mut stream = Duplex {
-        input: Cursor::new(input),
-        output: vec![],
-    };
+    let mut stream = Duplex::fragmented(input, 3);
     let directory = tempfile::tempdir().unwrap();
     let transcript = tempfile::NamedTempFile::new().unwrap();
     let mut diagnostics = Diagnostics::new(Some(directory.path().join("evidence")));
@@ -131,12 +91,14 @@ fn evidence_write_errors_do_not_change_restore_failure_context() {
     let path = directory.path().join("evidence");
     let mut diagnostics = Diagnostics::new(Some(path.clone()));
     std::fs::remove_dir(path).unwrap();
-    diagnostics.observe(&wire::dict([
-        ("MsgType", "CheckpointMsg".into()),
-        ("CHECKPOINT_NAME", "wait_for_storage".into()),
-        ("CHECKPOINT_COMPLETE", false.into()),
-        ("CHECKPOINT_RESULT", 0u64.into()),
-    ]));
+    diagnostics
+        .observe(&wire::dict([
+            ("MsgType", "CheckpointMsg".into()),
+            ("CHECKPOINT_NAME", "wait_for_storage".into()),
+            ("CHECKPOINT_COMPLETE", false.into()),
+            ("CHECKPOINT_RESULT", 0u64.into()),
+        ]))
+        .unwrap();
     // Saving to a disappeared directory is best effort; the original error lives on.
     let error = anyhow::anyhow!("original USB EOF");
     diagnostics.failure(&error, Some(true));

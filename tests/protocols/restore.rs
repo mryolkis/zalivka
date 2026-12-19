@@ -2,10 +2,7 @@ use super::*;
 
 #[test]
 fn streamed_boot_objects_only_send_done_after_successful_zip_crc_validation() {
-    for compression in [
-        zip::CompressionMethod::Stored,
-        zip::CompressionMethod::Deflated,
-    ] {
+    for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
         for size in [2 * 256 * 1024, 2 * 256 * 1024 + 123] {
             let image: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
             for corrupt in [false, true] {
@@ -17,11 +14,9 @@ fn streamed_boot_objects_only_send_done_after_successful_zip_crc_validation() {
                     crate::test_support::corrupt_crc(file.path(), "rosetta.dmg");
                 }
                 let mut state = restore_state(file.path());
-                manifest_mut(&mut context_mut(&mut state).restore.identity).insert(
-                    "Cryptex1,RosettaOS".into(),
-                    component_entry("rosetta.dmg", &image),
-                );
-                let mut handshake = tcp(62078, 1, 0, 1, 0x12, &[]);
+                manifest_mut(&mut context_mut(&mut state).restore.identity)
+                    .insert("Cryptex1,RosettaOS".into(), component_entry("rosetta.dmg", &image));
+                let mut handshake = syn_ack(62078, 1);
                 handshake[30..32].copy_from_slice(&u16::MAX.to_be_bytes());
                 let (usb, output) = mock_mux(vec![version_packet(), handshake]);
                 let session = Session::new(usb).unwrap();
@@ -31,10 +26,7 @@ fn streamed_boot_objects_only_send_done_after_successful_zip_crc_validation() {
                     &mut main,
                     &wire::dict([
                         ("DataType", "SourceBootObjectV4".into()),
-                        (
-                            "Arguments",
-                            wire::dict([("ImageName", "Cryptex1,RosettaOS".into())]),
-                        ),
+                        ("Arguments", wire::dict([("ImageName", "Cryptex1,RosettaOS".into())])),
                     ]),
                 );
                 assert_eq!(result.is_err(), corrupt);
@@ -54,17 +46,12 @@ fn streamed_boot_objects_only_send_done_after_successful_zip_crc_validation() {
                         assert!(corrupt);
                         break;
                     };
-                    if crate::test_support::boolean(&message, &["FileDataDone"]) {
+                    if boolean(&message, &["FileDataDone"]) {
                         assert!(!done);
                         done = true;
                     } else {
                         assert!(!done);
-                        payload.extend_from_slice(
-                            wire::get(&message, &["FileData"])
-                                .unwrap()
-                                .as_data()
-                                .unwrap(),
-                        );
+                        payload.extend_from_slice(data_field(&message, &["FileData"]));
                     }
                 }
                 assert_eq!(done, !corrupt);
@@ -84,10 +71,9 @@ fn streamed_boot_objects_only_send_done_after_successful_zip_crc_validation() {
 fn restore_capability_tables_match_26a434_compatibility_contract() {
     // Independently extracted from restored_update, including both comparisons
     // in is_host_compatible, rather than only the messages named in one failure.
-    let contract: serde_json::Value = serde_json::from_str(include_str!(
-        "../fixtures/restored-26A434-capabilities.json"
-    ))
-    .unwrap();
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/restored-26A434-capabilities.json"))
+            .unwrap();
     let compatible = |sender: &plist::Dictionary, receiver: &plist::Dictionary| {
         sender.iter().all(|(name, optional)| {
             receiver.contains_key(name) || optional.as_boolean() == Some(true)
@@ -95,10 +81,7 @@ fn restore_capability_tables_match_26a434_compatibility_contract() {
     };
     for behavior in ["Erase", "Update"] {
         let mut id = identity();
-        id.value.as_dictionary_mut().unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap()
-            .insert("RestoreBehavior".into(), behavior.into());
+        info_mut(&mut id.value).insert("RestoreBehavior".into(), behavior.into());
         let request = wire::dict([
             ("Request", "StartRestore".into()),
             ("RestoreOptions", restore::options(&id).unwrap()),
@@ -108,9 +91,10 @@ fn restore_capability_tables_match_26a434_compatibility_contract() {
         frame.set_position(0);
         let request = wire::receive(&mut frame).unwrap();
         for table in ["SupportedMessageTypes", "SupportedDataTypes"] {
-            let device = wire::dict(contract[table].as_object().unwrap().iter().map(
-                |(name, optional)| (name.clone(), Value::Boolean(optional.as_bool().unwrap())),
-            ));
+            let device =
+                wire::dict(contract[table].as_object().unwrap().iter().map(|(name, optional)| {
+                    (name.clone(), Value::Boolean(optional.as_bool().unwrap()))
+                }));
             let device = device.as_dictionary().unwrap();
             assert_eq!(
                 device.len(),
@@ -124,14 +108,8 @@ fn restore_capability_tables_match_26a434_compatibility_contract() {
                 .unwrap()
                 .as_dictionary()
                 .unwrap();
-            assert!(
-                compatible(device, host),
-                "{behavior}: {table}, device to host"
-            );
-            assert!(
-                compatible(host, device),
-                "{behavior}: {table}, host to device"
-            );
+            assert!(compatible(device, host), "{behavior}: {table}, device to host");
+            assert!(compatible(host, device), "{behavior}: {table}, host to device");
             for (name, optional) in host {
                 if let Some(expected) = device.get(name) {
                     assert_eq!(expected, optional, "{behavior}: {table}.{name}");
@@ -150,26 +128,15 @@ fn restore_capability_tables_match_26a434_compatibility_contract() {
             }
         }
         assert!(
-            wire::get(
-                &request,
-                &["RestoreOptions", "SupportedMessageTypes", "FDRSubmit"]
-            )
-            .is_err()
+            wire::get(&request, &["RestoreOptions", "SupportedMessageTypes", "FDRSubmit"]).is_err()
         );
         assert_eq!(
-            wire::get(
-                &request,
-                &["RestoreOptions", "SupportedMessageTypes", "CrashLog"]
-            )
-            .unwrap()
-            .as_boolean(),
+            wire::get(&request, &["RestoreOptions", "SupportedMessageTypes", "CrashLog"])
+                .unwrap()
+                .as_boolean(),
             Some(true)
         );
-        for name in [
-            "AuthInstallCACert",
-            "RecoveryOSIBEC",
-            "OverlayRootDataForKey",
-        ] {
+        for name in ["AuthInstallCACert", "RecoveryOSIBEC", "OverlayRootDataForKey"] {
             assert!(wire::get(&request, &["RestoreOptions", "SupportedDataTypes", name]).is_err());
         }
     }
@@ -179,30 +146,14 @@ fn restore_capability_tables_match_26a434_compatibility_contract() {
 fn revive_selects_only_upgrade_and_omits_formatting_options_and_boot_argument() {
     use zalivka::ipsw::Behavior;
     let mut upgrade = identity();
-    upgrade
-        .value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .extend([
-            ("RestoreBehavior".into(), "Update".into()),
-            ("Variant".into(), "Customer Upgrade Install (IPSW)".into()),
-        ]);
+    info_mut(&mut upgrade.value).extend([
+        ("RestoreBehavior".into(), "Update".into()),
+        ("Variant".into(), "Customer Upgrade Install (IPSW)".into()),
+    ]);
     let file = fixture(Some(upgrade.clone()), false);
     let ipsw = Ipsw::open(file.path()).unwrap();
-    assert_eq!(
-        ipsw.select_behavior(&device_info(), None, Behavior::Update)
-            .unwrap()
-            .index,
-        1
-    );
-    assert!(
-        ipsw.select_behavior(&device_info(), Some(0), Behavior::Update)
-            .is_err()
-    );
+    assert_eq!(ipsw.select_behavior(&device_info(), None, Behavior::Update).unwrap().index, 1);
+    assert!(ipsw.select_behavior(&device_info(), Some(0), Behavior::Update).is_err());
     let erase_only = fixture(None, false);
     assert!(
         Ipsw::open(erase_only.path())
@@ -211,20 +162,10 @@ fn revive_selects_only_upgrade_and_omits_formatting_options_and_boot_argument() 
             .is_err()
     );
     let options = restore::options(&upgrade).unwrap();
-    assert_eq!(
-        wire::string(&options, &["AuthInstallRestoreBehavior"]).unwrap(),
-        "Update"
-    );
-    assert!(!crate::test_support::boolean(
-        &options,
-        &["CreateFilesystemPartitions"]
-    ));
-    assert!(!crate::test_support::boolean(&options, &["FormatForAPFS"]));
-    assert!(
-        !restore::boot_arguments(&upgrade)
-            .unwrap()
-            .contains("reformat")
-    );
+    assert_eq!(wire::string(&options, &["AuthInstallRestoreBehavior"]).unwrap(), "Update");
+    assert!(!boolean(&options, &["CreateFilesystemPartitions"]));
+    assert!(!boolean(&options, &["FormatForAPFS"]));
+    assert!(!restore::boot_arguments(&upgrade).unwrap().contains("reformat"));
     assert!(
         restore::boot_arguments(&identity())
             .unwrap()
@@ -234,22 +175,15 @@ fn revive_selects_only_upgrade_and_omits_formatting_options_and_boot_argument() 
 
 #[test]
 fn only_explicit_successful_final_status_counts() {
-    let message = |status| {
-        wire::dict([
-            ("MsgType", "StatusMsg".into()),
-            ("Status", Value::Integer(status)),
-        ])
-    };
+    let message =
+        |status| wire::dict([("MsgType", "StatusMsg".into()), ("Status", Value::Integer(status))]);
     restore::validate_final_status(&message(0u64.into())).unwrap();
     assert!(restore::validate_final_status(&message(6u64.into())).is_err());
     assert!(
         restore::validate_final_status(&wire::dict([("MsgType", "StatusMsg".into())])).is_err()
     );
     let mut failed = message(0u64.into());
-    failed
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("AMRError".into(), 53u64.into());
+    failed.as_dictionary_mut().unwrap().insert("AMRError".into(), 53u64.into());
     assert!(restore::validate_final_status(&failed).is_err());
 }
 
@@ -272,10 +206,7 @@ fn signed_final_failures_preserve_the_device_error_after_plist_framing() {
             let received = wire::receive(&mut Cursor::new(bytes)).unwrap();
             let error = restore::validate_final_status(&received).unwrap_err();
             let error = format!("{error:#}");
-            assert!(
-                error.contains(&format!("Status={status}, AMRError={amr}")),
-                "{error}"
-            );
+            assert!(error.contains(&format!("Status={status}, AMRError={amr}")), "{error}");
             assert!(error.contains("ipd update failed"), "{error}");
         }
     }
@@ -286,10 +217,7 @@ fn signed_final_failures_preserve_the_device_error_after_plist_framing() {
                 ("Status", 0i64.into()),
                 ("AMRError", 0i64.into()),
             ]);
-            message
-                .as_dictionary_mut()
-                .unwrap()
-                .insert(key.into(), value);
+            message.as_dictionary_mut().unwrap().insert(key.into(), value);
             let error = restore::validate_final_status(&message).unwrap_err();
             assert!(format!("{error:#}").contains(&format!("StatusMsg.{key}")));
         }
@@ -301,70 +229,35 @@ fn personalized_data_enables_early_iboot_dcp_and_keeps_ean_separate() {
     // restored's copy_ibfw_ean checks this key's presence before requesting
     // ImageType=IsiBootEANFirmware. Protocol compatibility alone permits its
     // absence because it is optional, silently skipping early DCP firmware.
-    assert!(crate::test_support::boolean(
-        &restore::supported_data_types(),
-        &["PersonalizedData"]
-    ));
+    assert!(boolean(&restore::supported_data_types(), &["PersonalizedData"]));
     let dcp = im4p(b"dcpf");
     let restore_dcp = im4p(b"rdcp");
     let file = fixture_files(
         None,
         false,
-        &[
-            ("Firmware/dcp.im4p", &dcp),
-            ("Firmware/rdcp.im4p", &restore_dcp),
-        ],
+        &[("Firmware/dcp.im4p", &dcp), ("Firmware/rdcp.im4p", &restore_dcp)],
     );
     let mut state = restore_state(file.path());
     let manifest = manifest_mut(&mut context_mut(&mut state).restore.identity);
     for (name, path, bytes, early, fud, stage1) in [
         ("DCP", "Firmware/dcp.im4p", &dcp, true, false, false),
         ("Ap,DCP2", "Firmware/dcp.im4p", &dcp, false, true, false),
-        (
-            "RestoreDCP",
-            "Firmware/rdcp.im4p",
-            &restore_dcp,
-            false,
-            false,
-            true,
-        ),
+        ("RestoreDCP", "Firmware/rdcp.im4p", &restore_dcp, false, false, true),
     ] {
-        manifest.insert(
-            name.into(),
-            wire::dict([
-                ("Trusted", true.into()),
-                ("Digest", Value::Data(Sha384::digest(bytes).to_vec())),
-                (
-                    "Info",
-                    wire::dict([
-                        ("Path", path.into()),
-                        (
-                            "Img4PayloadType",
-                            String::from_utf8(
-                                bytes[img4::type_offset(bytes).unwrap()..][..4].to_vec(),
-                            )
-                            .unwrap()
-                            .into(),
-                        ),
-                        ("IsiBootEANFirmware", early.into()),
-                        ("IsFUDFirmware", fud.into()),
-                        ("IsLoadedByiBootStage1", stage1.into()),
-                    ]),
-                ),
-            ]),
-        );
+        let mut entry = component_entry(path, bytes);
+        let info = info_mut(&mut entry);
+        info.remove("Personalize");
+        info.insert("IsiBootEANFirmware".into(), early.into());
+        info.insert("IsFUDFirmware".into(), fud.into());
+        info.insert("IsLoadedByiBootStage1".into(), stage1.into());
+        manifest.insert(name.into(), entry);
     }
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for (kind, args) in [
         ("EANData", wire::dict([("EANImageList", true.into())])),
         (
             "PersonalizedData",
-            wire::dict([
-                ("ImageList", true.into()),
-                ("ImageType", "IsiBootEANFirmware".into()),
-            ]),
+            wire::dict([("ImageList", true.into()), ("ImageType", "IsiBootEANFirmware".into())]),
         ),
         (
             "PersonalizedBootObjectV3",
@@ -372,10 +265,7 @@ fn personalized_data_enables_early_iboot_dcp_and_keeps_ean_separate() {
         ),
         (
             "PersonalizedData",
-            wire::dict([
-                ("ImageName", "DCP".into()),
-                ("ImageType", "IsiBootEANFirmware".into()),
-            ]),
+            wire::dict([("ImageName", "DCP".into()), ("ImageType", "IsiBootEANFirmware".into())]),
         ),
     ] {
         state
@@ -397,26 +287,11 @@ fn personalized_data_enables_early_iboot_dcp_and_keeps_ean_separate() {
     );
     let personalized = img4::personalize(&dcp, &ticket()).unwrap();
     let boot_object = wire::receive(&mut replies).unwrap();
-    assert_eq!(
-        wire::get(&boot_object, &["FileData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        personalized
-    );
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut replies).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert_eq!(data_field(&boot_object, &["FileData"]), personalized);
+    assert!(boolean(&wire::receive(&mut replies).unwrap(), &["FileDataDone"]));
     let named = wire::receive(&mut replies).unwrap();
     assert_eq!(wire::string(&named, &["ImageName"]).unwrap(), "DCP");
-    assert_eq!(
-        wire::get(&named, &["ImageData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        personalized
-    );
+    assert_eq!(data_field(&named, &["ImageData"]), personalized);
 }
 
 #[test]
@@ -451,20 +326,12 @@ fn untrusted_input_device_uses_img4_for_fud_and_personalized_boot_objects() {
         .as_boolean(),
         Some(false)
     );
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for (kind, args) in [
         ("FUDData", Value::Dictionary(plist::Dictionary::new())),
         ("FUDData", wire::dict([("ImageName", "InputDevice".into())])),
-        (
-            "PersonalizedBootObjectV3",
-            wire::dict([("ImageName", "InputDevice".into())]),
-        ),
-        (
-            "SourceBootObjectV4",
-            wire::dict([("ImageName", "InputDevice".into())]),
-        ),
+        ("PersonalizedBootObjectV3", wire::dict([("ImageName", "InputDevice".into())])),
+        ("SourceBootObjectV4", wire::dict([("ImageName", "InputDevice".into())])),
     ] {
         state
             .serve(
@@ -489,43 +356,16 @@ fn untrusted_input_device_uses_img4_for_fud_and_personalized_boot_objects() {
     };
     let mut replies = mux_output(&output, 62078);
     let all = wire::receive(&mut replies).unwrap();
-    assert_img4(
-        wire::get(&all, &["FUDImageData", "InputDevice"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-    );
+    assert_img4(data_field(&all, &["FUDImageData", "InputDevice"]));
     let one = wire::receive(&mut replies).unwrap();
     assert_eq!(wire::string(&one, &["ImageName"]).unwrap(), "InputDevice");
-    assert_img4(
-        wire::get(&one, &["FUDImageData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-    );
+    assert_img4(data_field(&one, &["FUDImageData"]));
     let personalized = wire::receive(&mut replies).unwrap();
-    assert_img4(
-        wire::get(&personalized, &["FileData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-    );
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut replies).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert_img4(data_field(&personalized, &["FileData"]));
+    assert!(boolean(&wire::receive(&mut replies).unwrap(), &["FileDataDone"]));
     let source = wire::receive(&mut replies).unwrap();
-    assert_eq!(
-        wire::get(&source, &["FileData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        bytes
-    );
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut replies).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert_eq!(data_field(&source, &["FileData"]), bytes);
+    assert!(boolean(&wire::receive(&mut replies).unwrap(), &["FileDataDone"]));
 }
 
 #[test]
@@ -545,14 +385,10 @@ fn restored_dispatch_transfers_identity_ticket_signed_boot_object_and_asr_image(
     let mut state = restore_state(file.path());
     let initiate = wire::xml(&wire::dict([("Command", "Initiate".into())])).unwrap();
     let payload = wire::xml(&wire::dict([("Command", "Payload".into())])).unwrap();
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(62078, 1, 0, 1, 0x12, &[]),
-        tcp(12345, 2, 0, 1, 0x12, &[]),
+    let (session, mut main, output) = mock_restored([
+        syn_ack(12345, 2),
         tcp(12345, 2, 1, 1, 0x10, &[initiate, payload].concat()),
     ]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
     for kind in [
         "BuildIdentityDict",
         "BuildIdentityDictV2",
@@ -582,23 +418,11 @@ fn restored_dispatch_transfers_identity_ticket_signed_boot_object_and_asr_image(
     assert!(wire::get(&id, &["BuildIdentityDict"]).is_ok());
     assert_eq!(wire::receive(&mut control).unwrap(), id);
     let root = wire::receive(&mut control).unwrap();
-    assert_eq!(
-        wire::get(&root, &["RootTicketData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        ticket()
-    );
+    assert_eq!(data_field(&root, &["RootTicketData"]), ticket());
     let object = wire::receive(&mut control).unwrap();
-    let data = wire::get(&object, &["FileData"])
-        .unwrap()
-        .as_data()
-        .unwrap();
+    let data = data_field(&object, &["FileData"]);
     assert!(data.windows(4).any(|w| w == b"IMG4"));
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut control).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert!(boolean(&wire::receive(&mut control).unwrap(), &["FileDataDone"]));
     assert!(asr.ends_with(&im4p(b"test")));
 }
 
@@ -624,9 +448,7 @@ fn ticket_selection_uses_request_type_with_distinct_macos_identity() {
             assets: net::AssetClient::default(),
         }),
     };
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     let request = |kind: &str, is_recovery| {
         wire::dict([
             ("MsgType", "DataRequestMsg".into()),
@@ -647,103 +469,48 @@ fn ticket_selection_uses_request_type_with_distinct_macos_identity() {
         .unwrap()
         .insert("DataPort".into(), 0u64.into());
     state.serve(&session, &mut main, &root_request).unwrap();
+    state.serve(&session, &mut main, &request("RootTicket", true)).unwrap();
     state
-        .serve(&session, &mut main, &request("RootTicket", true))
+        .serve(&session, &mut main, &request("RecoveryOSRootTicketData", true))
         .unwrap();
     state
-        .serve(
-            &session,
-            &mut main,
-            &request("RecoveryOSRootTicketData", true),
+        .serve(&session, &mut main, &request("PersonalizedBootObjectV3", true))
+        .unwrap();
+    state
+        .serve(&session, &mut main, &request("RecoveryOSFileAssetImage", true))
+        .unwrap();
+    for (name, flag) in [("KernelCache", "IsLoadedByiBoot"), ("iBSS", "IsLoadedByiBootStage1")] {
+        info_mut(
+            &mut manifest_mut(&mut context_mut(&mut state).recovery.as_mut().unwrap().identity)
+                [name],
         )
-        .unwrap();
-    state
-        .serve(
-            &session,
-            &mut main,
-            &request("PersonalizedBootObjectV3", true),
-        )
-        .unwrap();
-    state
-        .serve(
-            &session,
-            &mut main,
-            &request("RecoveryOSFileAssetImage", true),
-        )
-        .unwrap();
-    for (name, flag) in [
-        ("KernelCache", "IsLoadedByiBoot"),
-        ("iBSS", "IsLoadedByiBootStage1"),
-    ] {
-        manifest_mut(&mut context_mut(&mut state).recovery.as_mut().unwrap().identity)[name]
-            .as_dictionary_mut()
-            .unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(flag.into(), true.into());
+        .insert(flag.into(), true.into());
     }
     state
-        .serve(
-            &session,
-            &mut main,
-            &request("RecoveryOSIBootFWFilesImages", true),
-        )
+        .serve(&session, &mut main, &request("RecoveryOSIBootFWFilesImages", true))
         .unwrap();
     context_mut(&mut state).recovery = None;
     assert!(
         state
-            .serve(
-                &session,
-                &mut main,
-                &request("RecoveryOSRootTicketData", true)
-            )
+            .serve(&session, &mut main, &request("RecoveryOSRootTicketData", true))
             .is_err()
     );
     let mut input = mux_output(&output, 62078);
-    let root = wire::receive(&mut input).unwrap();
-    assert_eq!(
-        wire::get(&root, &["RootTicketData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        normal
-    );
-    let root = wire::receive(&mut input).unwrap();
-    assert_eq!(
-        wire::get(&root, &["RootTicketData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        normal
-    );
-    let root = wire::receive(&mut input).unwrap();
-    assert_eq!(
-        wire::get(&root, &["RootTicketData"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        recovery
-    );
+    for expected in [&normal, &normal, &recovery] {
+        let reply = wire::receive(&mut input).unwrap();
+        assert_eq!(data_field(&reply, &["RootTicketData"]), expected);
+    }
     let object = wire::receive(&mut input).unwrap();
-    let data = wire::get(&object, &["FileData"])
-        .unwrap()
-        .as_data()
-        .unwrap();
+    let data = data_field(&object, &["FileData"]);
     let (root, _) = img4::parse(data).unwrap();
     let (_, fields) = img4::parse(root.content).unwrap();
     let (_, fields) = img4::parse(fields).unwrap();
     let (signed_ticket, _) = img4::parse(fields).unwrap();
     assert_eq!(signed_ticket.tag, 0xa0);
     assert_eq!(signed_ticket.content, normal);
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut input).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert!(boolean(&wire::receive(&mut input).unwrap(), &["FileDataDone"]));
     let asset = wire::receive(&mut input).unwrap();
-    let data = wire::get(&asset, &["AdditionalBootImages"])
-        .unwrap()
-        .as_data()
-        .unwrap();
+    let data = data_field(&asset, &["AdditionalBootImages"]);
     let group = wire::receive(&mut input).unwrap();
     let images = wire::get(&group, &["AdditionalBootImages"])
         .unwrap()
@@ -768,15 +535,10 @@ fn ticket_selection_uses_request_type_with_distinct_macos_identity() {
 fn malformed_request_selectors_fail_without_serving_the_primary_identity_or_all_images() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for (kind, arguments) in [
         ("BuildIdentityDict", false.into()),
-        (
-            "BuildIdentityDict",
-            wire::dict([("IsRecoveryOS", "false".into())]),
-        ),
+        ("BuildIdentityDict", wire::dict([("IsRecoveryOS", "false".into())])),
         ("BuildIdentityDict", wire::dict([("Variant", false.into())])),
         ("BuildIdentityDict", wire::dict([("Variant", "".into())])),
         ("FUDData", wire::dict([("ImageName", false.into())])),
@@ -784,17 +546,11 @@ fn malformed_request_selectors_fail_without_serving_the_primary_identity_or_all_
         ("FUDData", wire::dict([("FUDImageList", "false".into())])),
         (
             "PersonalizedData",
-            wire::dict([
-                ("ImageType", "FutureFlag".into()),
-                ("ImageList", 0u64.into()),
-            ]),
+            wire::dict([("ImageType", "FutureFlag".into()), ("ImageList", 0u64.into())]),
         ),
     ] {
         let message = wire::dict([("DataType", kind.into()), ("Arguments", arguments.clone())]);
-        assert!(
-            state.serve(&session, &mut main, &message).is_err(),
-            "{kind}: {arguments:?}"
-        );
+        assert!(state.serve(&session, &mut main, &message).is_err(), "{kind}: {arguments:?}");
     }
     assert!(mux_output(&output, 62078).get_ref().is_empty());
 }
@@ -803,26 +559,12 @@ fn malformed_request_selectors_fail_without_serving_the_primary_identity_or_all_
 fn malformed_manifest_image_selector_is_not_treated_as_false() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for (kind, flag, args) in [
-        (
-            "FUDData",
-            "IsFUDFirmware",
-            wire::dict([("FUDImageList", true.into())]),
-        ),
-        (
-            "PersonalizedData",
-            "FutureFlag",
-            wire::dict([("ImageType", "FutureFlag".into())]),
-        ),
+        ("FUDData", "IsFUDFirmware", wire::dict([("FUDImageList", true.into())])),
+        ("PersonalizedData", "FutureFlag", wire::dict([("ImageType", "FutureFlag".into())])),
     ] {
-        manifest_mut(&mut context_mut(&mut state).restore.identity)["iBSS"]
-            .as_dictionary_mut()
-            .unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap()
+        info_mut(&mut manifest_mut(&mut context_mut(&mut state).restore.identity)["iBSS"])
             .insert(flag.into(), "false".into());
         let message = wire::dict([("DataType", kind.into()), ("Arguments", args)]);
         assert!(state.serve(&session, &mut main, &message).is_err());
@@ -834,9 +576,7 @@ fn malformed_manifest_image_selector_is_not_treated_as_false() {
 fn malformed_global_manifest_metadata_does_not_take_the_optional_path() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for (key, invalid) in [
         ("Variant", Value::Boolean(false)),
         ("Variant", "".into()),
@@ -849,13 +589,8 @@ fn malformed_global_manifest_metadata_does_not_take_the_optional_path() {
             ("GlobalManifestPrefix", "apticket".into()),
             ("GlobalManifestSuffix", "".into()),
         ]);
-        args.as_dictionary_mut()
-            .unwrap()
-            .insert(key.into(), invalid);
-        let message = wire::dict([
-            ("DataType", "SourceBootObjectV4".into()),
-            ("Arguments", args),
-        ]);
+        args.as_dictionary_mut().unwrap().insert(key.into(), invalid);
+        let message = wire::dict([("DataType", "SourceBootObjectV4".into()), ("Arguments", args)]);
         assert!(state.serve(&session, &mut main, &message).is_err(), "{key}");
     }
     assert!(mux_output(&output, 62078).get_ref().is_empty());
@@ -869,9 +604,7 @@ fn malformed_present_recovery_assets_are_errors_instead_of_no_asset_replies() {
         identity: recovery_identity(),
         ticket: wire::dict([("ApImg4Ticket", Value::Data(ticket()))]),
     });
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for entry in [
         Value::Boolean(false),
         wire::dict([(
@@ -885,15 +618,9 @@ fn malformed_present_recovery_assets_are_errors_instead_of_no_asset_replies() {
         for kind in ["RecoveryOSFileAssetImage", "RecoveryOSIBootFWFilesImages"] {
             let message = wire::dict([
                 ("DataType", kind.into()),
-                (
-                    "Arguments",
-                    wire::dict([("FWOverrideKey", "RecoveryOSFutureAsset".into())]),
-                ),
+                ("Arguments", wire::dict([("FWOverrideKey", "RecoveryOSFutureAsset".into())])),
             ]);
-            assert!(
-                state.serve(&session, &mut main, &message).is_err(),
-                "{kind}"
-            );
+            assert!(state.serve(&session, &mut main, &message).is_err(), "{kind}");
         }
     }
     assert!(mux_output(&output, 62078).get_ref().is_empty());
@@ -903,52 +630,25 @@ fn malformed_present_recovery_assets_are_errors_instead_of_no_asset_replies() {
 fn captured_optional_global_manifest_request_completes_and_keeps_the_channel_usable() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    context_mut(&mut state)
-        .restore
-        .identity
-        .value
-        .as_dictionary_mut()
-        .unwrap()["Info"]
-        .as_dictionary_mut()
-        .unwrap()
+    info_mut(&mut context_mut(&mut state).restore.identity.value)
         .insert("VariantSupportsGlobalSigning".into(), true.into());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
-    let request: Value = serde_json::from_str(include_str!(
-        "../fixtures/restored-26A434-global-manifest.json"
-    ))
-    .unwrap();
+    let (session, mut main, output) = mock_restored([]);
+    let request: Value =
+        serde_json::from_str(include_str!("../fixtures/restored-26A434-global-manifest.json"))
+            .unwrap();
     state.serve(&session, &mut main, &request).unwrap();
     let mut required = request.clone();
-    required.as_dictionary_mut().unwrap()["Arguments"]
-        .as_dictionary_mut()
-        .unwrap()
+    dictionary_field_mut(&mut required, "Arguments")
         .insert("GlobalManifestOptional".into(), false.into());
     let error = state.serve(&session, &mut main, &required).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("IPSW is missing required global manifest"),
-        "{error:#}"
-    );
-    required.as_dictionary_mut().unwrap()["Arguments"]
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("GlobalManifestOptional");
+    assert!(error.to_string().contains("IPSW is missing required global manifest"), "{error:#}");
+    dictionary_field_mut(&mut required, "Arguments").remove("GlobalManifestOptional");
     assert!(state.serve(&session, &mut main, &required).is_err());
     state
-        .serve(
-            &session,
-            &mut main,
-            &wire::dict([("DataType", "RootTicket".into())]),
-        )
+        .serve(&session, &mut main, &wire::dict([("DataType", "RootTicket".into())]))
         .unwrap();
     let mut replies = mux_output(&output, 62078);
-    assert_eq!(
-        wire::receive(&mut replies).unwrap(),
-        wire::dict([("FileDataDone", true.into())])
-    );
+    assert_eq!(wire::receive(&mut replies).unwrap(), wire::dict([("FileDataDone", true.into())]));
     assert_eq!(
         wire::receive(&mut replies).unwrap(),
         wire::dict([("RootTicketData", Value::Data(ticket()))])
@@ -965,14 +665,8 @@ fn global_manifests_use_request_variant_prefix_and_suffix_with_protocol_defaults
         None,
         false,
         &[
-            (
-                "Firmware/Manifests/restore/macOS Customer/apticket.j313ap.im4m",
-                normal,
-            ),
-            (
-                "Firmware/Manifests/restore/cryptex1/macOS Customer/apticket.j313ap.im4m",
-                cryptex,
-            ),
+            ("Firmware/Manifests/restore/macOS Customer/apticket.j313ap.im4m", normal),
+            ("Firmware/Manifests/restore/cryptex1/macOS Customer/apticket.j313ap.im4m", cryptex),
             (
                 "Firmware/Manifests/restore/macOS Customer/future/ticket.j313ap.dev.im4m",
                 development,
@@ -984,9 +678,7 @@ fn global_manifests_use_request_variant_prefix_and_suffix_with_protocol_defaults
         identity: recovery_identity(),
         ticket: wire::dict([("ApImg4Ticket", Value::Data(ticket()))]),
     });
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for (variant, prefix, suffix) in [
         ("macOS Customer", None, None),
         ("cryptex1/macOS Customer", None, None),
@@ -998,34 +690,23 @@ fn global_manifests_use_request_variant_prefix_and_suffix_with_protocol_defaults
             ("Variant", variant.into()),
             ("IsRecoveryOS", true.into()),
         ]);
-        for (key, value) in [
-            ("GlobalManifestPrefix", prefix),
-            ("GlobalManifestSuffix", suffix),
-        ] {
+        for (key, value) in [("GlobalManifestPrefix", prefix), ("GlobalManifestSuffix", suffix)] {
             if let Some(value) = value {
-                args.as_dictionary_mut()
-                    .unwrap()
-                    .insert(key.into(), value.into());
+                args.as_dictionary_mut().unwrap().insert(key.into(), value.into());
             }
         }
         state
             .serve(
                 &session,
                 &mut main,
-                &wire::dict([
-                    ("DataType", "SourceBootObjectV4".into()),
-                    ("Arguments", args),
-                ]),
+                &wire::dict([("DataType", "SourceBootObjectV4".into()), ("Arguments", args)]),
             )
             .unwrap();
     }
     let mut replies = mux_output(&output, 62078);
-    for expected in [
-        normal.as_slice(),
-        cryptex.as_slice(),
-        development.as_slice(),
-        normal.as_slice(),
-    ] {
+    for expected in
+        [normal.as_slice(), cryptex.as_slice(), development.as_slice(), normal.as_slice()]
+    {
         assert_eq!(
             wire::get(&wire::receive(&mut replies).unwrap(), &["FileData"])
                 .unwrap()
@@ -1045,9 +726,7 @@ fn global_manifests_use_request_variant_prefix_and_suffix_with_protocol_defaults
 fn optional_global_manifest_completes_without_data_but_required_manifest_must_exist() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     let request = |optional, suffix: &str| {
         wire::dict([
             ("DataType", "SourceBootObjectV4".into()),
@@ -1063,64 +742,26 @@ fn optional_global_manifest_completes_without_data_but_required_manifest_must_ex
             ),
         ])
     };
-    state
-        .serve(&session, &mut main, &request(false, ""))
-        .unwrap();
-    context_mut(&mut state)
-        .restore
-        .identity
-        .value
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
+    state.serve(&session, &mut main, &request(false, "")).unwrap();
+    info_mut(&mut context_mut(&mut state).restore.identity.value)
         .insert("VariantSupportsGlobalSigning".into(), true.into());
-    assert!(
-        state
-            .serve(&session, &mut main, &request(false, ""))
-            .is_err()
-    );
-    state
-        .serve(&session, &mut main, &request(true, ""))
-        .unwrap();
-    assert!(
-        state
-            .serve(&session, &mut main, &request(true, "/../../escape"))
-            .is_err()
-    );
+    assert!(state.serve(&session, &mut main, &request(false, "")).is_err());
+    state.serve(&session, &mut main, &request(true, "")).unwrap();
+    assert!(state.serve(&session, &mut main, &request(true, "/../../escape")).is_err());
     let global = ticket();
     let with_manifest = fixture_files(
         None,
         false,
-        &[(
-            "Firmware/Manifests/restore/macOS Customer/apticket.j313ap.im4m",
-            &global,
-        )],
+        &[("Firmware/Manifests/restore/macOS Customer/apticket.j313ap.im4m", &global)],
     );
     state.ipsw = Ipsw::open(with_manifest.path()).unwrap();
-    state
-        .serve(&session, &mut main, &request(false, ""))
-        .unwrap();
+    state.serve(&session, &mut main, &request(false, "")).unwrap();
     let mut data = mux_output(&output, 62078);
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut data).unwrap(),
-        &["FileDataDone"]
-    ));
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut data).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert!(boolean(&wire::receive(&mut data).unwrap(), &["FileDataDone"]));
+    assert!(boolean(&wire::receive(&mut data).unwrap(), &["FileDataDone"]));
     let file = wire::receive(&mut data).unwrap();
-    assert_eq!(
-        wire::get(&file, &["FileData"]).unwrap().as_data().unwrap(),
-        global
-    );
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut data).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert_eq!(data_field(&file, &["FileData"]), global);
+    assert!(boolean(&wire::receive(&mut data).unwrap(), &["FileDataDone"]));
 }
 
 #[test]
@@ -1132,9 +773,7 @@ fn missing_optional_recovery_assets_are_reported_for_absent_or_unmatched_identit
             identity,
             ticket: wire::dict([("ApImg4Ticket", Value::Data(ticket()))]),
         });
-        let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-        let session = Session::new(usb).unwrap();
-        let mut main = session.connect(62078).unwrap();
+        let (session, mut main, output) = mock_restored([]);
         for (kind, key) in [
             ("RecoveryOSFileAssetImage", "RecoveryOSUnknownComponent"),
             ("RecoveryOSFileAssetImage", "OtherPrefix"),
@@ -1152,10 +791,7 @@ fn missing_optional_recovery_assets_are_reported_for_absent_or_unmatched_identit
         let mut data = mux_output(&output, 62078);
         for _ in 0..3 {
             let reply = wire::receive(&mut data).unwrap();
-            assert!(crate::test_support::boolean(
-                &reply,
-                &["RecoveryOSNoAssetFound"]
-            ));
+            assert!(boolean(&reply, &["RecoveryOSNoAssetFound"]));
             assert!(wire::get(&reply, &["AdditionalBootImages"]).is_err());
         }
     }
@@ -1178,57 +814,29 @@ fn recovery_ticket_has_recovery_images_and_local_policy_uses_device_arguments() 
     let args = wire::dict([
         ("Ap,NextStageIM4MHash", Value::Data(vec![5; 48])),
         ("Ap,RecoveryOSPolicyNonceHash", Value::Data(vec![6; 48])),
-        (
-            "Ap,VolumeUUID",
-            "00112233-4455-6677-8899-aabbccddeeff".into(),
-        ),
+        ("Ap,VolumeUUID", "00112233-4455-6677-8899-aabbccddeeff".into()),
     ]);
     let policy = tss::local_policy_request(&device_info(), &ticket(), Some(&args)).unwrap();
-    assert!(crate::test_support::boolean(&policy, &["Ap,LocalBoot"]));
+    assert!(boolean(&policy, &["Ap,LocalBoot"]));
     assert!(wire::get(&policy, &["ApNonce"]).is_err());
-    assert_eq!(
-        wire::get(&policy, &["Ap,VolumeUUID"])
-            .unwrap()
-            .as_data()
-            .unwrap()
-            .len(),
-        16
-    );
+    assert_eq!(data_field(&policy, &["Ap,VolumeUUID"]).len(), 16);
 }
 
 #[test]
 fn recovery_local_boot_is_only_used_as_a_rule_parameter() {
     let mut id = identity();
-    manifest_mut(&mut id)
-        .get_mut("OS")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("Info")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert(
-            "RestoreRequestRules".into(),
-            Value::Array(vec![wire::dict([
-                ("Conditions", wire::dict([("Ap,LocalBoot", false.into())])),
-                ("Actions", wire::dict([("EPRO", false.into())])),
-            ])]),
-        );
+    info_mut(&mut manifest_mut(&mut id)["OS"]).insert(
+        "RestoreRequestRules".into(),
+        Value::Array(vec![wire::dict([
+            ("Conditions", wire::dict([("Ap,LocalBoot", false.into())])),
+            ("Actions", wire::dict([("EPRO", false.into())])),
+        ])]),
+    );
     let device = device_info();
     let request = tss::recovery_request(&device, &id).unwrap();
     assert!(wire::get(&request, &["Ap,LocalBoot"]).is_err());
-    assert_eq!(
-        wire::get(&request, &["OS", "EPRO"]).unwrap(),
-        &Value::Boolean(false)
-    );
-    assert_eq!(
-        wire::get(&request, &["ApNonce"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        device.ap_nonce
-    );
+    assert_eq!(wire::get(&request, &["OS", "EPRO"]).unwrap(), &Value::Boolean(false));
+    assert_eq!(data_field(&request, &["ApNonce"]), device.ap_nonce);
     assert_eq!(
         wire::get(&request, &["UniqueBuildID"]).unwrap(),
         wire::get(&id.value, &["UniqueBuildID"]).unwrap()
@@ -1248,11 +856,7 @@ fn system_image_metadata_requests_use_manifest_components_and_exact_file_keys() 
     let mut state = restore_state(file.path());
     for (component, path, bytes) in [
         ("SystemVolume", "root.hash", root_hash.as_slice()),
-        (
-            "Ap,SystemVolumeCanonicalMetadata",
-            "canonical.meta",
-            metadata.as_slice(),
-        ),
+        ("Ap,SystemVolumeCanonicalMetadata", "canonical.meta", metadata.as_slice()),
     ] {
         manifest_mut(&mut context_mut(&mut state).restore.identity).insert(
             component.into(),
@@ -1285,16 +889,10 @@ fn system_image_metadata_requests_use_manifest_components_and_exact_file_keys() 
         let entry = entries.remove(old).unwrap();
         entries.insert(new.into(), entry);
     }
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     for kind in ["SystemImageRootHash", "SystemImageCanonicalMetadata"] {
         state
-            .serve(
-                &session,
-                &mut main,
-                &wire::dict([("DataType", kind.into())]),
-            )
+            .serve(&session, &mut main, &wire::dict([("DataType", kind.into())]))
             .unwrap();
     }
     let mut response = mux_output(&output, 62078);
@@ -1304,10 +902,7 @@ fn system_image_metadata_requests_use_manifest_components_and_exact_file_keys() 
     ] {
         let message = wire::receive(&mut response).unwrap();
         assert_eq!(message.as_dictionary().unwrap().len(), 1);
-        assert_eq!(
-            wire::get(&message, &[key]).unwrap().as_data(),
-            Some(expected)
-        );
+        assert_eq!(wire::get(&message, &[key]).unwrap().as_data(), Some(expected));
     }
     assert_eq!(response.position(), response.get_ref().len() as u64);
 }
@@ -1329,23 +924,14 @@ fn both_bootability_requests_stream_both_archive_versions_as_cpio() {
                 (image.as_str(), b"bootability fixture"),
                 (trustcache.as_str(), b"trustcache fixture"),
                 (directory.as_str(), b""),
-                (
-                    "BootabilityBundleV20/Restore/Bootability/ignored",
-                    b"ignored",
-                ),
+                ("BootabilityBundleV20/Restore/Bootability/ignored", b"ignored"),
             ],
             zip::CompressionMethod::Stored,
         );
         let mut state = restore_state(file.path());
-        let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-        let session = Session::new(usb).unwrap();
-        let mut main = session.connect(62078).unwrap();
+        let (session, mut main, output) = mock_restored([]);
         state
-            .serve(
-                &session,
-                &mut main,
-                &wire::dict([("DataType", kind.into())]),
-            )
+            .serve(&session, &mut main, &wire::dict([("DataType", kind.into())]))
             .unwrap();
         let bytes = mux_output(&output, 62078).into_inner();
         let mut entries = std::collections::BTreeMap::new();
@@ -1386,14 +972,7 @@ fn both_bootability_requests_stream_both_archive_versions_as_cpio() {
 fn macos_27_source_v5_and_device_info_preflight_use_their_service_ports() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(62078, 1, 0, 1, 0x12, &[]),
-        tcp(23456, 2, 0, 1, 0x12, &[]),
-        tcp(23457, 3, 0, 1, 0x12, &[]),
-    ]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([syn_ack(23456, 2), syn_ack(23457, 3)]);
     state
         .serve(
             &session,
@@ -1423,30 +1002,15 @@ fn macos_27_source_v5_and_device_info_preflight_use_their_service_ports() {
             .unwrap(),
         im4p(b"test")
     );
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut source).unwrap(),
-        &["FileDataDone"]
-    ));
+    assert!(boolean(&wire::receive(&mut source).unwrap(), &["FileDataDone"]));
     assert_eq!(source.position(), source.get_ref().len() as u64);
     let mut preflight = mux_output(&output, 23457);
-    assert!(
-        wire::receive(&mut preflight)
-            .unwrap()
-            .as_dictionary()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(wire::receive(&mut preflight).unwrap().as_dictionary().unwrap().is_empty());
     assert!(mux_output(&output, 62078).get_ref().is_empty());
     let options = restore::options(&identity()).unwrap();
     for kind in ["SourceBootObjectV5", "DeviceRestoreInfoPreflight"] {
-        assert!(crate::test_support::boolean(
-            &options,
-            &["SupportedDataTypes", kind]
-        ));
-        assert!(crate::test_support::boolean(
-            &options,
-            &["SupportedAsyncDataTypes", kind]
-        ));
+        assert!(boolean(&options, &["SupportedDataTypes", kind]));
+        assert!(boolean(&options, &["SupportedAsyncDataTypes", kind]));
     }
 }
 
@@ -1466,17 +1030,12 @@ fn implemented_async_data_handlers_are_advertised() {
         "SystemImageRootHash",
         "SystemImageCanonicalMetadata",
     ] {
-        assert!(crate::test_support::boolean(
-            &options,
-            &["SupportedAsyncDataTypes", kind]
-        ));
+        assert!(boolean(&options, &["SupportedAsyncDataTypes", kind]));
     }
     assert!(wire::get(&options, &["SupportedAsyncDataTypes", "BasebandData"]).is_err());
     let file = fixture(None, false);
     let state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let _main = session.connect(62078).unwrap();
+    let (session, _main, output) = mock_restored([]);
     let mut requests = restore::AsyncRequests::new(&session);
     for kind in [
         "BasebandData",
@@ -1489,10 +1048,7 @@ fn implemented_async_data_handlers_are_advertised() {
         assert!(wire::get(&options, &["SupportedDataTypes", kind]).is_ok());
         assert!(wire::get(&options, &["SupportedAsyncDataTypes", kind]).is_err());
         let error = requests
-            .spawn(
-                &state,
-                wire::dict([("DataType", kind.into()), ("DataPort", 23456u64.into())]),
-            )
+            .spawn(&state, wire::dict([("DataType", kind.into()), ("DataPort", 23456u64.into())]))
             .unwrap_err();
         assert!(error.to_string().contains("unsupported async data type"));
     }
@@ -1503,9 +1059,7 @@ fn implemented_async_data_handlers_are_advertised() {
 fn unsupported_data_requests_fail_before_opening_a_service_or_cancelling_control() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     let writes = output.lock().unwrap().len();
     for kind in ["UnknownData", "FirmwareUpdaterDataV3", "FileData"] {
         let error = state
@@ -1527,31 +1081,18 @@ fn unsupported_data_requests_fail_before_opening_a_service_or_cancelling_control
 
 #[test]
 fn async_asr_keeps_control_and_component_channels_responsive_with_independent_zip_readers() {
-    for compression in [
-        zip::CompressionMethod::Stored,
-        zip::CompressionMethod::Deflated,
-    ] {
+    for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
         let file = fixture_compression(None, false, &[], compression);
         let mut state = restore_state(file.path());
-        state
-            .ipsw
-            .prepare_filesystem(&state.context.restore.identity)
-            .unwrap();
-        let (input, incoming) = mpsc::channel();
-        let (output, outgoing) = mpsc::channel();
+        state.ipsw.prepare_filesystem(&state.context.restore.identity).unwrap();
+        let (usb, input, outgoing) = live_mux();
         input.send(version_packet()).unwrap();
-        input.send(tcp(62078, 1, 0, 1, 0x12, &[])).unwrap();
-        let session = Session::new(LiveMux {
-            input: incoming,
-            output,
-        })
-        .unwrap();
+        input.send(syn_ack(62078, 1)).unwrap();
+        let session = Session::new(usb).unwrap();
         let mut main = session.connect(62078).unwrap();
         let mut requests = restore::AsyncRequests::new(&session);
-        let asr_request = wire::dict([
-            ("DataType", "SystemImageData".into()),
-            ("DataPort", 12345u64.into()),
-        ]);
+        let asr_request =
+            wire::dict([("DataType", "SystemImageData".into()), ("DataPort", 12345u64.into())]);
         requests.spawn(&state, asr_request.clone()).unwrap();
         assert!(
             Arc::get_mut(&mut state.context).is_none(),
@@ -1565,7 +1106,7 @@ fn async_asr_keeps_control_and_component_channels_responsive_with_independent_zi
                 .to_string()
                 .contains("already in use")
         );
-        input.send(tcp(12345, 2, 0, 1, 0x12, &[])).unwrap();
+        input.send(syn_ack(12345, 2)).unwrap();
         let initiate = wire::xml(&wire::dict([
             ("Command", "Initiate".into()),
             ("Checksum Chunks", true.into()),
@@ -1574,17 +1115,10 @@ fn async_asr_keeps_control_and_component_channels_responsive_with_independent_zi
         input.send(tcp(12345, 2, 1, 1, 0x10, &initiate)).unwrap();
         let info = receive_mux_data(&outgoing, 12345, 1);
         let info = Value::from_reader(Cursor::new(info)).unwrap();
-        assert_eq!(
-            wire::number(wire::get(&info, &["Payload", "Size"]).unwrap()).unwrap(),
-            im4p(b"test").len() as u64
-        );
+        assert_eq!(number_field(&info, &["Payload", "Size"]), im4p(b"test").len() as u64);
         // ASR is still waiting for Payload. Control traffic must be handled now.
         let mut progress = vec![];
-        wire::send(
-            &mut progress,
-            &wire::dict([("MsgType", "ProgressMsg".into())]),
-        )
-        .unwrap();
+        wire::send(&mut progress, &wire::dict([("MsgType", "ProgressMsg".into())])).unwrap();
         input.send(tcp(62078, 1, 1, 1, 0x10, &progress)).unwrap();
         main.set_read_timeout(Duration::from_secs(2));
         assert_eq!(
@@ -1592,11 +1126,7 @@ fn async_asr_keeps_control_and_component_channels_responsive_with_independent_zi
             "ProgressMsg"
         );
         state
-            .serve(
-                &session,
-                &mut main,
-                &wire::dict([("DataType", "ReceiptManifest".into())]),
-            )
+            .serve(&session, &mut main, &wire::dict([("DataType", "ReceiptManifest".into())]))
             .unwrap();
         let mut expected_receipt = vec![];
         wire::send(
@@ -1610,10 +1140,7 @@ fn async_asr_keeps_control_and_component_channels_responsive_with_independent_zi
         let control = receive_mux_data(&outgoing, 62078, expected_receipt.len());
         let receipt = wire::receive(&mut Cursor::new(control)).unwrap();
         assert_eq!(
-            wire::get(&receipt, &["ReceiptManifest"])
-                .unwrap()
-                .as_dictionary()
-                .unwrap(),
+            wire::get(&receipt, &["ReceiptManifest"]).unwrap().as_dictionary().unwrap(),
             identity().manifest().unwrap()
         );
         // A second worker reads a personalized component from the same IPSW.
@@ -1637,7 +1164,7 @@ fn async_asr_keeps_control_and_component_channels_responsive_with_independent_zi
                 && u16::from_be_bytes(packet.payload[2..4].try_into().unwrap()) == 23456
             {
                 let source = u16::from_be_bytes(packet.payload[..2].try_into().unwrap());
-                input.send(tcp(23456, source, 0, 1, 0x12, &[])).unwrap();
+                input.send(syn_ack(23456, source)).unwrap();
                 break;
             }
         }
@@ -1646,20 +1173,10 @@ fn async_asr_keeps_control_and_component_channels_responsive_with_independent_zi
             .personalized(&identity(), "iBSS", &state.context.restore.ticket)
             .unwrap();
         let mut expected_frames = vec![];
-        wire::send_binary(
-            &mut expected_frames,
-            &wire::dict([("FileData", Value::Data(expected))]),
-        )
-        .unwrap();
-        wire::send(
-            &mut expected_frames,
-            &wire::dict([("FileDataDone", true.into())]),
-        )
-        .unwrap();
-        assert_eq!(
-            receive_mux_data(&outgoing, 23456, expected_frames.len()),
-            expected_frames
-        );
+        wire::send_binary(&mut expected_frames, &wire::dict([("FileData", Value::Data(expected))]))
+            .unwrap();
+        wire::send(&mut expected_frames, &wire::dict([("FileDataDone", true.into())])).unwrap();
+        assert_eq!(receive_mux_data(&outgoing, 23456, expected_frames.len()), expected_frames);
         // Complete ASR only after the other channels have both made progress.
         let payload = wire::xml(&wire::dict([("Command", "Payload".into())])).unwrap();
         input
@@ -1685,24 +1202,12 @@ fn async_ticket_requests_keep_restore_and_recovery_signatures_distinct() {
         identity: recovery_identity(),
         ticket: wire::dict([("ApImg4Ticket", Value::Data(recovery_ticket.to_vec()))]),
     });
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(23456, 1, 0, 1, 0x12, &[]),
-        tcp(34567, 2, 0, 1, 0x12, &[]),
-    ]);
+    let (usb, output) = mock_mux(vec![version_packet(), syn_ack(23456, 1), syn_ack(34567, 2)]);
     let session = Session::new(usb).unwrap();
     let mut requests = restore::AsyncRequests::new(&session);
     for (kind, port, expected) in [
-        (
-            "RecoveryOSRootTicketData",
-            23456,
-            recovery_ticket.as_slice(),
-        ),
-        (
-            "RootTicket",
-            34567,
-            tss::ticket(&state.context.restore.ticket).unwrap(),
-        ),
+        ("RecoveryOSRootTicketData", 23456, recovery_ticket.as_slice()),
+        ("RootTicket", 34567, tss::ticket(&state.context.restore.ticket).unwrap()),
     ] {
         requests
             .spawn(
@@ -1716,10 +1221,7 @@ fn async_ticket_requests_keep_restore_and_recovery_signatures_distinct() {
             .unwrap();
         requests.finish().unwrap();
         let reply = wire::receive(&mut mux_output(&output, port)).unwrap();
-        assert_eq!(
-            wire::get(&reply, &["RootTicketData"]).unwrap().as_data(),
-            Some(expected)
-        );
+        assert_eq!(wire::get(&reply, &["RootTicketData"]).unwrap().as_data(), Some(expected));
     }
 }
 
@@ -1738,7 +1240,7 @@ fn async_recovery_asr_selects_recovery_image_and_uses_its_explicit_port() {
     let payload = wire::xml(&wire::dict([("Command", "Payload".into())])).unwrap();
     let (usb, output) = mock_mux(vec![
         version_packet(),
-        tcp(34567, 1, 0, 1, 0x12, &[]),
+        syn_ack(34567, 1),
         tcp(34567, 1, 1, 1, 0x10, &[initiate, payload].concat()),
     ]);
     let session = Session::new(usb).unwrap();
@@ -1746,19 +1248,13 @@ fn async_recovery_asr_selects_recovery_image_and_uses_its_explicit_port() {
     requests
         .spawn(
             &state,
-            wire::dict([
-                ("DataType", "RecoveryOSASRImage".into()),
-                ("DataPort", 34567u64.into()),
-            ]),
+            wire::dict([("DataType", "RecoveryOSASRImage".into()), ("DataPort", 34567u64.into())]),
         )
         .unwrap();
     requests.finish().unwrap();
     let mut data = mux_output(&output, 34567);
     let info = wire::receive_xml(&mut data).unwrap();
-    assert_eq!(
-        wire::number(wire::get(&info, &["Payload", "Size"]).unwrap()).unwrap(),
-        image.len() as u64
-    );
+    assert_eq!(number_field(&info, &["Payload", "Size"]), image.len() as u64);
     let mut body = vec![];
     data.read_to_end(&mut body).unwrap();
     assert_eq!(body, image);
@@ -1768,13 +1264,7 @@ fn async_recovery_asr_selects_recovery_image_and_uses_its_explicit_port() {
 fn async_requests_reject_invalid_ports_and_propagate_worker_failure_to_the_control_channel() {
     let file = fixture(None, false);
     let state = restore_state(file.path());
-    let (usb, _) = mock_mux(vec![
-        version_packet(),
-        tcp(62078, 1, 0, 1, 0x12, &[]),
-        tcp(23456, 2, 0, 1, 0x12, &[]),
-    ]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, _) = mock_restored([syn_ack(23456, 2)]);
     let mut requests = restore::AsyncRequests::new(&session);
     for port in [0, 62078, 65536] {
         assert!(
@@ -1798,10 +1288,7 @@ fn async_requests_reject_invalid_ports_and_propagate_worker_failure_to_the_contr
         requests
             .spawn(
                 &state,
-                wire::dict([
-                    ("DataType", "Unknown".into()),
-                    ("DataPort", 23456u64.into()),
-                ])
+                wire::dict([("DataType", "Unknown".into()), ("DataPort", 23456u64.into()),])
             )
             .is_err()
     );
@@ -1812,10 +1299,7 @@ fn async_requests_reject_invalid_ports_and_propagate_worker_failure_to_the_contr
             wire::dict([
                 ("DataType", "PersonalizedBootObjectV3".into()),
                 ("DataPort", 23456u64.into()),
-                (
-                    "Arguments",
-                    wire::dict([("ImageName", "MissingFirmware".into())]),
-                ),
+                ("Arguments", wire::dict([("ImageName", "MissingFirmware".into())])),
             ]),
         )
         .unwrap();
@@ -1837,23 +1321,13 @@ fn async_requests_reject_invalid_ports_and_propagate_worker_failure_to_the_contr
 fn async_completion_releases_ports_and_leaves_the_control_channel_available() {
     let file = fixture(None, false);
     let state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(62078, 1, 0, 1, 0x12, &[]),
-        tcp(23456, 2, 0, 1, 0x12, &[]),
-        tcp(23456, 3, 0, 1, 0x12, &[]),
-    ]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([syn_ack(23456, 2), syn_ack(23456, 3)]);
     let mut requests = restore::AsyncRequests::new(&session);
     for _ in 0..2 {
         requests
             .spawn(
                 &state,
-                wire::dict([
-                    ("DataType", "RootTicket".into()),
-                    ("DataPort", 23456u64.into()),
-                ]),
+                wire::dict([("DataType", "RootTicket".into()), ("DataPort", 23456u64.into())]),
             )
             .unwrap();
         requests.finish().unwrap();
@@ -1865,84 +1339,65 @@ fn async_completion_releases_ports_and_leaves_the_control_channel_available() {
     for _ in 0..2 {
         let reply = wire::receive(&mut replies).unwrap();
         assert_eq!(
-            wire::get(&reply, &["RootTicketData"])
-                .unwrap()
-                .as_data()
-                .unwrap(),
+            data_field(&reply, &["RootTicketData"]),
             tss::ticket(&state.context.restore.ticket).unwrap()
         );
     }
     assert_eq!(replies.position(), replies.get_ref().len() as u64);
 }
 
-#[test]
-fn nor_formats_preserve_firmware_order_and_separate_llb_and_sep_images() {
-    let bytes = im4p(b"test");
-    let names = [
-        "LLB",
-        "Auxiliary",
-        "iBoot",
-        "RestoreSEP",
-        "SEP",
-        "SepStage1",
-    ];
-    let paths: Vec<_> = names
-        .iter()
-        .map(|name| format!("Firmware/{name}"))
-        .collect();
-    let files: Vec<_> = paths
-        .iter()
-        .map(|path| (path.as_str(), bytes.as_slice()))
-        .collect();
+fn nor_fixture(
+    names: &[&str],
+    bytes: &[u8],
+) -> (tempfile::NamedTempFile, restore::RestoreSession, plist::Dictionary) {
+    let paths: Vec<_> = names.iter().map(|name| format!("Firmware/{name}")).collect();
+    let files: Vec<_> = paths.iter().map(|path| (path.as_str(), bytes)).collect();
     let file = fixture_files(None, false, &files);
     let mut state = restore_state(file.path());
     let manifest = manifest_mut(&mut context_mut(&mut state).restore.identity);
-    for (name, path) in names.into_iter().zip(&paths) {
-        let mut entry = component_entry(path, &bytes);
-        entry
-            .as_dictionary_mut()
-            .unwrap()
-            .get_mut("Info")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(
-                "Img4PayloadType".into(),
-                match name {
-                    "LLB" => "illb",
-                    "iBoot" => "ibot",
-                    "RestoreSEP" => "rsep",
-                    "SEP" => "sepi",
-                    "SepStage1" => "stg1",
-                    _ => "test",
-                }
-                .into(),
-            );
-        entry.as_dictionary_mut().unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(
-                "IsFirmwarePayload".into(),
-                (!matches!(name, "SEP" | "SepStage1")).into(),
-            );
+    for (&name, path) in names.iter().zip(&paths) {
+        let tag = match name {
+            "LLB" => "illb",
+            "iBoot" => "ibot",
+            "RestoreSEP" => "rsep",
+            "SEP" => "sepi",
+            "SepStage1" => "stg1",
+            _ => "test",
+        };
+        let mut entry = component_entry(path, bytes);
+        let info = info_mut(&mut entry);
+        info.insert("Img4PayloadType".into(), tag.into());
+        info.insert("IsFirmwarePayload".into(), (!matches!(name, "SEP" | "SepStage1")).into());
         manifest.insert(name.into(), entry);
     }
-    let id = state.context.restore.identity.clone();
-    let mut expected = plist::Dictionary::new();
-    for name in names {
-        expected.insert(
-            name.into(),
-            Value::Data(
-                state
-                    .ipsw
-                    .personalized(&id, name, &state.context.restore.ticket)
-                    .unwrap(),
-            ),
-        );
+    let signed = &state.context.restore;
+    let expected = names
+        .iter()
+        .map(|&name| {
+            let data = state.ipsw.personalized(&signed.identity, name, &signed.ticket).unwrap();
+            (name, Value::Data(data))
+        })
+        .collect();
+    (file, state, expected)
+}
+
+fn assert_nor_images(reply: &Value, expected: &plist::Dictionary) {
+    for (key, name) in [
+        ("LlbImageData", "LLB"),
+        ("RestoreSEPImageData", "RestoreSEP"),
+        ("SEPImageData", "SEP"),
+    ] {
+        assert_eq!(wire::get(reply, &[key]).unwrap(), &expected[name]);
     }
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    assert_eq!(wire::optional(reply, &["SEPPatchImageData"]).unwrap(), expected.get("SepStage1"));
+}
+
+#[test]
+fn nor_formats_preserve_firmware_order_and_separate_llb_and_sep_images() {
+    let bytes = im4p(b"test");
+    let (_file, mut state, expected) =
+        nor_fixture(&["LLB", "Auxiliary", "iBoot", "RestoreSEP", "SEP", "SepStage1"], &bytes);
+    let (session, mut main, output) = mock_restored([]);
     for named in [false, true] {
         let args = if named {
             wire::dict([("FlashVersion1", true.into())])
@@ -1960,21 +1415,11 @@ fn nor_formats_preserve_firmware_order_and_separate_llb_and_sep_images() {
     let mut output = mux_output(&output, 62078);
     for named in [false, true] {
         let reply = wire::receive(&mut output).unwrap();
-        for (key, name) in [
-            ("LlbImageData", "LLB"),
-            ("RestoreSEPImageData", "RestoreSEP"),
-            ("SEPImageData", "SEP"),
-            ("SEPPatchImageData", "SepStage1"),
-        ] {
-            assert_eq!(wire::get(&reply, &[key]).unwrap(), &expected[name]);
-        }
+        assert_nor_images(&reply, &expected);
         let nor = wire::get(&reply, &["NorImageData"]).unwrap();
         if named {
             let nor = wire::dictionary(nor).unwrap();
-            assert_eq!(
-                nor.keys().map(String::as_str).collect::<Vec<_>>(),
-                ["iBoot", "Auxiliary"]
-            );
+            assert_eq!(nor.keys().map(String::as_str).collect::<Vec<_>>(), ["iBoot", "Auxiliary"]);
             assert_eq!(nor["iBoot"], expected["iBoot"]);
             assert_eq!(nor["Auxiliary"], expected["Auxiliary"]);
         } else {
@@ -1994,58 +1439,8 @@ fn large_nor_reply_crosses_mux_windows_and_allows_the_next_checkpoint() {
     fields.extend(img4::element(0x16, b"large NOR fixture"));
     fields.extend(img4::element(4, &payload));
     let bytes = img4::element(0x30, &fields);
-    let names = ["LLB", "iBoot", "RestoreSEP", "SEP"];
-    let paths: Vec<_> = names
-        .iter()
-        .map(|name| format!("Firmware/{name}"))
-        .collect();
-    let files: Vec<_> = paths
-        .iter()
-        .map(|path| (path.as_str(), bytes.as_slice()))
-        .collect();
-    let file = fixture_files(None, false, &files);
-    let mut state = restore_state(file.path());
-    for (name, path) in names.into_iter().zip(&paths) {
-        let mut entry = component_entry(path, &bytes);
-        entry
-            .as_dictionary_mut()
-            .unwrap()
-            .get_mut("Info")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(
-                "Img4PayloadType".into(),
-                match name {
-                    "LLB" => "illb",
-                    "iBoot" => "ibot",
-                    "RestoreSEP" => "rsep",
-                    "SEP" => "sepi",
-                    _ => "test",
-                }
-                .into(),
-            );
-        entry.as_dictionary_mut().unwrap()["Info"]
-            .as_dictionary_mut()
-            .unwrap()
-            .insert("IsFirmwarePayload".into(), (name != "SEP").into());
-        manifest_mut(&mut context_mut(&mut state).restore.identity).insert(name.into(), entry);
-    }
-    let id = state.context.restore.identity.clone();
-    let mut expected = plist::Dictionary::new();
-    for name in names {
-        expected.insert(
-            name.into(),
-            Value::Data(
-                state
-                    .ipsw
-                    .personalized(&id, name, &state.context.restore.ticket)
-                    .unwrap(),
-            ),
-        );
-    }
-    let (to_device, peer_input) = mpsc::channel::<Vec<u8>>();
-    let (peer_output, to_host) = mpsc::channel();
+    let (_file, mut state, expected) = nor_fixture(&["LLB", "iBoot", "RestoreSEP", "SEP"], &bytes);
+    let (usb, peer_output, peer_input) = live_mux();
     let peer = std::thread::spawn(move || {
         let mut received = Vec::new();
         let mut sequence = 1u32;
@@ -2061,21 +1456,16 @@ fn large_nor_reply_crosses_mux_windows_and_allows_the_next_checkpoint() {
             }
             let tcp_data = packet.payload;
             if tcp_data[13] == 2 {
-                peer_output.send(tcp(62078, 1, 0, 1, 0x12, &[])).unwrap();
+                peer_output.send(syn_ack(62078, 1)).unwrap();
                 continue;
             }
             if tcp_data.len() == 20 {
                 continue;
             }
-            assert_eq!(
-                u32::from_be_bytes(tcp_data[4..8].try_into().unwrap()),
-                sequence
-            );
+            assert_eq!(u32::from_be_bytes(tcp_data[4..8].try_into().unwrap()), sequence);
             sequence += (tcp_data.len() - 20) as u32;
             received.extend_from_slice(&tcp_data[20..]);
-            peer_output
-                .send(tcp(62078, 1, 1, sequence, 0x10, &[]))
-                .unwrap();
+            peer_output.send(tcp(62078, 1, 1, sequence, 0x10, &[])).unwrap();
             if received.len() >= 4 {
                 let length = u32::from_be_bytes(received[..4].try_into().unwrap()) as usize;
                 if received.len() >= length + 4 {
@@ -2109,11 +1499,7 @@ fn large_nor_reply_crosses_mux_windows_and_allows_the_next_checkpoint() {
             }
         }
     });
-    let session = Session::new(LiveMux {
-        input: to_host,
-        output: to_device,
-    })
-    .unwrap();
+    let session = Session::new(usb).unwrap();
     let mut main = session.connect(62078).unwrap();
     main.set_read_timeout(Duration::from_secs(5));
     state
@@ -2127,48 +1513,22 @@ fn large_nor_reply_crosses_mux_windows_and_allows_the_next_checkpoint() {
         )
         .unwrap();
     let checkpoint = wire::receive(&mut main).unwrap();
-    assert_eq!(
-        wire::string(&checkpoint, &["CHECKPOINT_NAME"]).unwrap(),
-        "load_sep_os"
-    );
-    assert!(crate::test_support::boolean(
-        &checkpoint,
-        &["CHECKPOINT_COMPLETE"]
-    ));
+    assert_eq!(wire::string(&checkpoint, &["CHECKPOINT_NAME"]).unwrap(), "load_sep_os");
+    assert!(boolean(&checkpoint, &["CHECKPOINT_COMPLETE"]));
     drop(main);
     drop(session);
     let reply = peer.join().unwrap();
-    for (key, name) in [
-        ("LlbImageData", "LLB"),
-        ("RestoreSEPImageData", "RestoreSEP"),
-        ("SEPImageData", "SEP"),
-    ] {
-        assert_eq!(wire::get(&reply, &[key]).unwrap(), &expected[name]);
-    }
-    assert!(
-        wire::optional(&reply, &["SEPPatchImageData"])
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        wire::get(&reply, &["NorImageData", "iBoot"]).unwrap(),
-        &expected["iBoot"]
-    );
+    assert_nor_images(&reply, &expected);
+    assert_eq!(wire::get(&reply, &["NorImageData", "iBoot"]).unwrap(), &expected["iBoot"]);
 }
 
 #[test]
 fn diagnostic_query_uses_the_existing_stream_and_does_not_start_a_restore() {
-    let reply = wire::dict([(
-        "HardwareInfo",
-        wire::dict([("UniqueChipID", 123u64.into())]),
-    )]);
+    let reply = wire::dict([("HardwareInfo", wire::dict([("UniqueChipID", 123u64.into())]))]);
     let mut frame = Vec::new();
     wire::send_binary(&mut frame, &reply).unwrap();
-    let mut stream = Duplex::new(frame, 1);
-    assert_eq!(
-        restore::query_value(&mut stream, "HardwareInfo").unwrap(),
-        reply
-    );
+    let mut stream = Duplex::fragmented(frame, 1);
+    assert_eq!(restore::query_value(&mut stream, "HardwareInfo").unwrap(), reply);
     let mut request = Cursor::new(stream.output);
     assert_eq!(
         wire::receive(&mut request).unwrap(),
@@ -2212,10 +1572,7 @@ fn receive_mux_data(output: &mpsc::Receiver<Vec<u8>>, port: u16, length: usize) 
 fn identity_independent_requests_do_not_require_recovery_firmware() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![
-        version_packet(),
-        tcp(restore::RESTORED_PORT, 1, 0, 1, 0x12, &[]),
-    ]);
+    let (usb, output) = mock_mux(vec![version_packet(), syn_ack(restore::RESTORED_PORT, 1)]);
     let session = Session::new(usb).unwrap();
     let mut main = session.connect(restore::RESTORED_PORT).unwrap();
     let arguments = wire::dict([("IsRecoveryOS", true.into())]);
@@ -2235,11 +1592,7 @@ fn identity_independent_requests_do_not_require_recovery_firmware() {
     }
     let mut replies = mux_output(&output, restore::RESTORED_PORT);
     for _ in 0..3 {
-        assert!(
-            wire::dictionary(&wire::receive(&mut replies).unwrap())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(wire::dictionary(&wire::receive(&mut replies).unwrap()).unwrap().is_empty());
     }
     assert_eq!(
         wire::receive(&mut replies).unwrap(),
@@ -2267,10 +1620,7 @@ fn identity_independent_requests_do_not_require_recovery_firmware() {
                 ]),
             )
             .unwrap_err();
-        assert!(
-            error.to_string().contains("Apple distribution host"),
-            "{kind}: {error:#}"
-        );
+        assert!(error.to_string().contains("Apple distribution host"), "{kind}: {error:#}");
     }
     // Requests which actually consume recovery firmware must still fail.
     for kind in [
@@ -2294,20 +1644,9 @@ fn identity_independent_requests_do_not_require_recovery_firmware() {
 
 #[test]
 fn cpio_names_must_be_nonempty_relative_archive_paths() {
-    for name in [
-        "",
-        "../escape",
-        "/absolute",
-        "a/../b",
-        "a\\b",
-        "C:/boot",
-        "nul\0name",
-    ] {
+    for name in ["", "../escape", "/absolute", "a/../b", "a\\b", "C:/boot", "nul\0name"] {
         let mut output = vec![];
-        assert!(
-            restore::cpio_header(&mut output, name, 0o100644, 0).is_err(),
-            "{name:?}"
-        );
+        assert!(restore::cpio_header(&mut output, name, 0o100644, 0).is_err(), "{name:?}");
         assert!(output.is_empty());
     }
 }
@@ -2315,32 +1654,20 @@ fn cpio_names_must_be_nonempty_relative_archive_paths() {
 #[test]
 fn bootability_rejects_colliding_or_reserved_names_before_streaming_any_bytes() {
     for reserved in [None, Some("TRAILER!!!"), Some("TRAILER!!!/")] {
-        let mut files = vec![(
-            "BootabilityBundle/Restore/Bootability/file",
-            b"first".as_slice(),
-        )];
+        let mut files = vec![("BootabilityBundle/Restore/Bootability/file", b"first".as_slice())];
         let reserved_path;
         files.push(if let Some(name) = reserved {
             reserved_path = format!("BootabilityBundle/Restore/Bootability/{name}");
             (reserved_path.as_str(), b"hidden".as_slice())
         } else {
-            (
-                "BootabilityBundleV2/Restore/Bootability/file",
-                b"second".as_slice(),
-            )
+            ("BootabilityBundleV2/Restore/Bootability/file", b"second".as_slice())
         });
         let file = fixture_files(None, false, &files);
         let mut state = restore_state(file.path());
-        let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-        let session = Session::new(usb).unwrap();
-        let mut main = session.connect(62078).unwrap();
+        let (session, mut main, output) = mock_restored([]);
         assert!(
             state
-                .serve(
-                    &session,
-                    &mut main,
-                    &wire::dict([("DataType", "BootabilityBundle".into())])
-                )
+                .serve(&session, &mut main, &wire::dict([("DataType", "BootabilityBundle".into())]))
                 .is_err()
         );
         assert!(mux_output(&output, 62078).into_inner().is_empty());

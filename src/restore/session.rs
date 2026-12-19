@@ -20,10 +20,7 @@ use std::{
 };
 
 pub fn validate_final_status(message: &Value) -> Result<()> {
-    ensure!(
-        wire::string(message, &["MsgType"])? == "StatusMsg",
-        "expected a final StatusMsg"
-    );
+    ensure!(wire::string(message, &["MsgType"])? == "StatusMsg", "expected a final StatusMsg");
     let code = wire::get(message, &["Status"])?
         .as_signed_integer()
         .context("invalid StatusMsg.Status: expected signed plist integer")?;
@@ -46,11 +43,8 @@ pub fn validate_final_status(message: &Value) -> Result<()> {
 pub(super) fn acknowledge_final_status(main: &mut impl Write) -> Result<()> {
     // Socket EOF negotiation is not available on our direct USB-mux transport:
     // it uses RST for teardown, not TCP FIN. Do not promise a socket half-close.
-    wire::send(
-        main,
-        &wire::dict([("MsgType", "ReceivedFinalStatusMsg".into())]),
-    )
-    .context("acknowledging final restore status")
+    wire::send(main, &wire::dict([("MsgType", "ReceivedFinalStatusMsg".into())]))
+        .context("acknowledging final restore status")
 }
 
 pub(super) fn finish_final_status(
@@ -70,16 +64,12 @@ pub(super) fn wait_for_restore_close(
     session: &Session,
     timeout: Duration,
 ) -> Result<()> {
-    let previous_timeout = main.read_timeout();
     let deadline = Instant::now() + timeout;
-    let result = (|| {
+    main.with_read_timeout(timeout, |main| {
         let mut buffer = [0; 4096];
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            ensure!(
-                !remaining.is_zero(),
-                "restore channel did not close after final ACK"
-            );
+            ensure!(!remaining.is_zero(), "restore channel did not close after final ACK");
             main.set_read_timeout(remaining);
             match main.read(&mut buffer) {
                 Ok(0) => return Ok(()),
@@ -93,9 +83,7 @@ pub(super) fn wait_for_restore_close(
                 }
             }
         }
-    })();
-    main.set_read_timeout(previous_timeout);
-    result
+    })
 }
 
 /// One connection attempt. Drop request workers before FDR so cancellation
@@ -160,8 +148,7 @@ impl RestoreSession {
     ) -> Result<Value> {
         loop {
             let message = connection.receive(log)?;
-            diagnostics.observe(&message);
-            match wire::string(&message, &["MsgType"])? {
+            match diagnostics.observe(&message)? {
                 "DataRequestMsg" => {
                     self.serve(&connection.session, &mut connection.main, &message)?
                 }
@@ -216,29 +203,26 @@ pub(super) fn run(
     let mut started = false;
     let mut provisioning_error = false;
     let mut protocol = None;
-    let mut queried_diagnostics = false;
     for attempt in 0..=3 {
         let (session, mut main, version) =
             confirm_restore_service(bootx_error.take(), || connect(&state.context.device))
                 .inspect_err(|error| diagnostics.failure(error, None))?;
-        if let Some(previous) = protocol {
+        if let Some(previous) = protocol.replace(version) {
             ensure!(
                 version == previous,
                 "restored protocol changed after reconnection; restart from DFU explicitly"
             );
         }
-        protocol = Some(version);
-        if !started && !queried_diagnostics {
-            queried_diagnostics = true;
-            if let Err(error) = diagnostics.query(&mut main, &mut log) {
-                crate::log!(
-                    Warning,
-                    "diagnostics",
-                    "Reading saved restore logs: {error:#}; reconnecting before StartRestore without repeating diagnostic queries"
-                );
-                session.cancel();
-                continue;
-            }
+        if attempt == 0
+            && let Err(error) = diagnostics.query(&mut main, &mut log)
+        {
+            crate::log!(
+                Warning,
+                "diagnostics",
+                "Reading saved restore logs: {error:#}; reconnecting before StartRestore without repeating diagnostic queries"
+            );
+            session.cancel();
+            continue;
         }
         let outcome = (|| -> Result<_> {
             let mut connection = Connection::new(&session, main)?;
@@ -283,10 +267,7 @@ pub(super) fn run(
                         "restore",
                         "Apple certificate error; Mac activation required"
                     );
-                    crate::progress::Event::ProvisioningWarning {
-                        message: message.into(),
-                    }
-                    .emit();
+                    crate::progress::Event::ProvisioningWarning { message: message.into() }.emit();
                 }
                 return Ok(());
             }

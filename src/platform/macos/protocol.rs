@@ -11,11 +11,7 @@ pub(super) trait Controller {
 
 fn command(controller: &mut impl Controller, name: [u8; 4], args: &[u8]) -> Result<()> {
     let status = controller.command(name, args)?;
-    ensure!(
-        status == 0,
-        "HPM command {} returned {status:#x}",
-        String::from_utf8_lossy(&name)
-    );
+    ensure!(status == 0, "HPM command {} returned {status:#x}", String::from_utf8_lossy(&name));
     Ok(())
 }
 
@@ -65,11 +61,7 @@ pub(super) fn enter_dfu(
                     u32::from_le_bytes(header.try_into()?) == 0x05ac8052,
                     "The connected device did not acknowledge the DFU command; automatic DFU requires an Apple silicon target"
                 );
-                crate::log!(
-                    Info,
-                    "dfu",
-                    "USB-C DFU command acknowledged; waiting for USB DFU"
-                );
+                crate::log!(Info, "dfu", "USB-C DFU command acknowledged; waiting for USB DFU");
                 // Keep DBMa active through the target reboot. Restoring the
                 // controller mode on the ACK can interrupt USB-C negotiation
                 // before the target has actually entered DFU.

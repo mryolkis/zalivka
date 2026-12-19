@@ -19,10 +19,33 @@ use stream::{STREAM_CHUNK, copy_prefetched};
 pub use verify::Verification;
 use zip::ZipArchive;
 
+const MAX_IM4M: u64 = 16 * 1024 * 1024;
 pub const MAX_COMPONENT: u64 = 1024 * 1024 * 1024;
 
 // Universal macOS manifests can exceed 32 MiB. Keep decompressed metadata bounded.
 const MAX_BUILD_MANIFEST: u64 = 256 * 1024 * 1024;
+
+/// A stage-one component may omit IsLoadedByiBoot. A loaded component must
+/// declare its stage explicitly so missing metadata cannot send it to stage two.
+pub(crate) fn iboot_stage(
+    name: &str,
+    entry: &Value,
+    tag: Option<[u8; 4]>,
+) -> Result<Option<usize>> {
+    let loaded = wire::flag(entry, &["Info", "IsLoadedByiBoot"])?;
+    let first = wire::optional_boolean(entry, &["Info", "IsLoadedByiBootStage1"])?;
+    let stage = match (loaded, first) {
+        (_, Some(true)) => 0,
+        (true, Some(false)) => 1,
+        (true, None) => anyhow::bail!("strict restore requires {name} Info.IsLoadedByiBootStage1"),
+        _ => return Ok(None),
+    };
+    ensure!(
+        tag.is_some(),
+        "cannot resolve iBoot firmware payload type for {name}: no manifest override or valid IM4P header"
+    );
+    Ok(Some(stage))
+}
 
 /// Signing-only entries may omit a path; present metadata must still be valid.
 pub(crate) fn component_path(entry: &Value) -> Result<Option<&str>> {
@@ -38,24 +61,23 @@ pub(crate) fn component_path(entry: &Value) -> Result<Option<&str>> {
 /// File digests are required for trusted payloads; fileless signing entries
 /// may request an empty server-generated measurement. Check both consistently.
 pub(crate) fn component_digest(entry: &Value) -> Result<Option<&[u8]>> {
-    let trusted = wire::optional_boolean(entry, &["Trusted"])?.unwrap_or(false);
+    let trusted = wire::flag(entry, &["Trusted"])?;
     let digest = wire::optional(entry, &["Digest"])?
         .map(|value| value.as_data().context("invalid component Digest"))
-        .transpose()?;
+        .transpose()?
+        .filter(|digest| !digest.is_empty());
     ensure!(
-        !trusted
-            || component_path(entry)?.is_none()
-            || digest.is_some_and(|digest| !digest.is_empty()),
+        !trusted || component_path(entry)?.is_none() || digest.is_some(),
         "strict restore requires nonempty component Digest for a trusted file"
     );
-    if let Some(digest) = digest.filter(|digest| !digest.is_empty()) {
+    if let Some(digest) = digest {
         ensure!(
             [20, 32, 48].contains(&digest.len()),
             "unsupported component Digest size {}",
             digest.len()
         );
     }
-    Ok(digest.filter(|digest| !digest.is_empty()))
+    Ok(digest)
 }
 
 pub struct Ipsw {
@@ -70,10 +92,7 @@ impl Ipsw {
     /// File::try_clone shares the seek position and cannot be used here.
     pub fn reopen(&self) -> Result<Self> {
         let mut reopened = Self::open(&self.path)?;
-        ensure!(
-            reopened.manifest == self.manifest,
-            "IPSW BuildManifest changed while restoring"
-        );
+        ensure!(reopened.manifest == self.manifest, "IPSW BuildManifest changed while restoring");
         reopened.manifest = self.manifest.clone();
         reopened.prepared_images = self.prepared_images.clone();
         Ok(reopened)
@@ -95,10 +114,7 @@ impl Ipsw {
         for name in archive.file_names() {
             let name = name?;
             validate_path(&name)?;
-            ensure!(
-                names.insert(name.to_string()),
-                "duplicate IPSW entry {name}"
-            );
+            ensure!(names.insert(name.to_string()), "duplicate IPSW entry {name}");
         }
         crate::log!(Trace, "ipsw:zip", "Files={}", archive.len());
         Ok(archive)
@@ -109,10 +125,7 @@ impl Ipsw {
         let entry = archive
             .by_name("BuildManifest.plist")
             .context("IPSW has no BuildManifest.plist")?;
-        ensure!(
-            entry.size() <= MAX_BUILD_MANIFEST,
-            "BuildManifest too large"
-        );
+        ensure!(entry.size() <= MAX_BUILD_MANIFEST, "BuildManifest too large");
         let manifest = wire::decode_plist(&crate::storage::read_limited(
             entry,
             MAX_BUILD_MANIFEST,
@@ -161,16 +174,8 @@ impl Ipsw {
             .archive
             .by_name(path)
             .with_context(|| format!("missing IPSW component {path}"))?;
-        ensure!(
-            entry.size() <= limit,
-            "IPSW entry exceeds memory limit {limit}"
-        );
-        crate::log!(
-            Trace,
-            "ipsw:read",
-            "{path}: {} B; limit={limit}",
-            entry.size()
-        );
+        ensure!(entry.size() <= limit, "IPSW entry exceeds memory limit {limit}");
+        crate::log!(Trace, "ipsw:read", "{path}: {} B; limit={limit}", entry.size());
         crate::storage::read_limited(
             entry,
             limit,
@@ -181,7 +186,7 @@ impl Ipsw {
     /// Read and verify a namespace bundle once, with its limit checked before allocation.
     pub(crate) fn plist_component(&mut self, id: &Identity, name: &str) -> Result<Vec<u8>> {
         let entry = wire::get(&id.value, &["Manifest", name])?;
-        id.payload_type(name)?;
+        id.entry_type(name, entry)?;
         let expected = component_digest(entry)?
             .context("namespace updater requires a nonempty supported manifest Digest")?;
         let data = self.read_limited(id.path(name)?, crate::firmware::MAX_PLIST_BUNDLE)?;
@@ -200,21 +205,17 @@ impl Ipsw {
 
     pub fn component(&mut self, id: &Identity, name: &str) -> Result<Vec<u8>> {
         let entry = wire::get(&id.value, &["Manifest", name])?;
-        let tag = id.payload_type(name)?;
+        let tag = id.entry_type(name, entry)?;
         let digest = component_digest(entry).with_context(|| format!("checking {name} Digest"))?;
         let data = self.read(id.path(name)?)?;
         if let Some(expected) = digest {
-            let inputs = digest::DigestInput::variants(&data, data.len() as u64, tag)?;
+            let matches = digest::matches_component(&data, tag, expected)?;
             let digests = crate::firmware::verify_plist_bundle(&data)
                 .with_context(|| format!("checking component {name} payload bundle"))?;
-            if let Err(error) =
-                digest::verify_component_digest(inputs, |input| input.matches(&data, expected))
-            {
-                ensure!(
-                    digests.contains(expected),
-                    "component {name} digest mismatch: {error}"
-                );
-            }
+            ensure!(
+                matches || digests.contains(expected),
+                "component {name} digest mismatch: digest verification failed"
+            );
         }
         Ok(data)
     }
@@ -227,7 +228,7 @@ impl Ipsw {
         let bytes = self.component(id, name)?;
         // Trusted is a signing attribute, not the IMG4 transport container.
         // InputDevice is an untrusted IM4P but still needs the IMG4 wrapper.
-        if !wire::optional_boolean(&id.value, &["Manifest", name, "Trusted"])?.unwrap_or(false)
+        if !wire::flag(&id.value, &["Manifest", name, "Trusted"])?
             && img4::type_offset(&bytes).is_none()
         {
             return Ok(bytes);
@@ -267,8 +268,7 @@ impl Ipsw {
 
     pub fn unix_mode(&mut self, path: &str) -> Result<u32> {
         let e = self.archive.by_name(path)?;
-        Ok(e.unix_mode()
-            .unwrap_or(if e.is_dir() { 0o040755 } else { 0o100644 }))
+        Ok(e.unix_mode().unwrap_or(if e.is_dir() { 0o040755 } else { 0o100644 }))
     }
 
     /// Prepare seekable images and validate CRC before uploading any boot firmware.
@@ -281,49 +281,36 @@ impl Ipsw {
         if self.prepared_images.contains_key(path) {
             return Ok(());
         }
-        if self.archive.by_name(path)?.compression() == zip::CompressionMethod::Stored {
-            return self.verify_filesystem_to(id, &mut std::io::sink());
-        }
-        let size = self.size(path)?;
-        crate::storage::require(directory, size)?;
-        let mut image = tempfile::NamedTempFile::new_in(directory)
-            .context("preparing filesystem temporary storage before restore")?;
-        self.verify_filesystem_to(id, &mut image)?;
-        image.flush()?;
-        self.prepared_images.insert(path.into(), Arc::new(image));
-        Ok(())
-    }
-
-    fn verify_filesystem_to(&mut self, id: &Identity, out: &mut impl Write) -> Result<()> {
-        let path = id.path("OS")?;
         let mut entry = self.archive.by_name(path)?;
         let size = entry.size();
+        // Stored entries are already seekable. Only compressed images need a copy.
+        let mut image = if entry.compression() == zip::CompressionMethod::Stored {
+            None
+        } else {
+            crate::storage::require(directory, size)?;
+            Some(
+                tempfile::NamedTempFile::new_in(directory)
+                    .context("preparing filesystem temporary storage before restore")?,
+            )
+        };
         let mut progress =
             crate::progress::Progress::new(format!("Verifying {path}"), Some(size), 0);
-        let mut buffer = vec![0; 1024 * 1024];
-        let mut copied = 0;
-        loop {
-            crate::progress::check_cancelled()?;
-            let n = entry
-                .read(&mut buffer)
-                .with_context(|| format!("checking filesystem {path}"))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buffer[..n])?;
-            copied += n as u64;
-            progress.advance(n as u64);
-        }
-        ensure!(copied == size, "truncated filesystem {path}");
+        progress
+            .read_chunks(&mut entry, |chunk| {
+                image.as_mut().map_or(Ok(()), |file| file.write_all(chunk))
+            })
+            .with_context(|| format!("checking filesystem {path}"))?;
+        ensure!(progress.completed() == size, "truncated filesystem {path}");
         progress.finish();
+        if let Some(mut image) = image {
+            image.flush()?;
+            self.prepared_images.insert(path.into(), Arc::new(image));
+        }
         Ok(())
     }
 
     pub fn files(&self) -> Result<Vec<String>> {
-        self.archive
-            .file_names()
-            .map(|n| Ok(n?.into_owned()))
-            .collect()
+        self.archive.file_names().map(|n| Ok(n?.into_owned())).collect()
     }
 
     /// An independent, bounded cursor over a stored entry or a prepared image.
@@ -340,14 +327,8 @@ impl Ipsw {
                 entry.compression() == zip::CompressionMethod::Stored,
                 "compressed filesystem was not prepared before starting restore"
             );
-            ensure!(
-                entry.compressed_size() == size,
-                "stored ZIP entry size mismatch: {path}"
-            );
-            (
-                File::open(&self.path)?,
-                entry.data_start().context("ZIP entry has no data offset")?,
-            )
+            ensure!(entry.compressed_size() == size, "stored ZIP entry size mismatch: {path}");
+            (File::open(&self.path)?, entry.data_start().context("ZIP entry has no data offset")?)
         };
         ImageReader::new(file, start, size, expected_crc)
             .with_context(|| format!("opening filesystem image {path}"))
@@ -377,14 +358,12 @@ impl Ipsw {
         wire::optional_boolean(&id.value, &["Info", "RequiresNonceSlot"])?;
         for (name, entry) in id.manifest()? {
             component_digest(entry).with_context(|| format!("checking {name} Digest"))?;
-            let tag = id.payload_type(name)?;
+            let tag = id.entry_type(name, entry)?;
             img4::nonce_slot(&id.value, tag)?;
+            iboot_stage(name, entry, tag)?;
             if let Some(info) = wire::dictionary(entry)?.get("Info") {
-                let info = wire::dictionary(info)?;
                 for key in [
                     "Personalize",
-                    "IsLoadedByiBoot",
-                    "IsLoadedByiBootStage1",
                     "IsFirmwarePayload",
                     "IsSecondaryFirmwarePayload",
                     "IsFUDFirmware",
@@ -392,25 +371,9 @@ impl Ipsw {
                     "IsiBootEANFirmware",
                     "IsiBootNonEssentialFirmware",
                 ] {
-                    if let Some(value) = info.get(key) {
-                        ensure!(
-                            value.as_boolean().is_some(),
-                            "invalid {name} Info.{key}: expected boolean"
-                        );
-                    }
+                    wire::optional_boolean(info, &[key])
+                        .with_context(|| format!("invalid {name} Info.{key}: expected boolean"))?;
                 }
-                let loaded = info.get("IsLoadedByiBoot").and_then(Value::as_boolean) == Some(true);
-                let stage1 = info
-                    .get("IsLoadedByiBootStage1")
-                    .and_then(Value::as_boolean);
-                ensure!(
-                    !loaded || stage1.is_some(),
-                    "strict restore requires {name} Info.IsLoadedByiBootStage1"
-                );
-                ensure!(
-                    !(loaded || stage1 == Some(true)) || tag.is_some(),
-                    "cannot resolve iBoot firmware payload type for {name}: no manifest override or valid IM4P header"
-                );
             }
             if let Some(path) = component_path(entry)
                 .with_context(|| format!("invalid manifest component {name}"))?
@@ -419,14 +382,8 @@ impl Ipsw {
                     .archive
                     .by_name(path)
                     .with_context(|| format!("IPSW is missing {name}: {path}"))?;
-                ensure!(
-                    !file.is_dir(),
-                    "IPSW component {name} is a directory: {path}"
-                );
-                ensure!(
-                    name != "OS" || file.size() != 0,
-                    "IPSW filesystem image is empty: {path}"
-                );
+                ensure!(!file.is_dir(), "IPSW component {name} is a directory: {path}");
+                ensure!(name != "OS" || file.size() != 0, "IPSW filesystem image is empty: {path}");
             }
         }
         id.path("OS")?;
@@ -467,7 +424,7 @@ impl Ipsw {
         id.measurement_types.clear();
         let mut unresolved = Vec::new();
         for (name, entry) in id.manifest()? {
-            if id.payload_type(name)?.is_none()
+            if id.entry_type(name, entry)?.is_none()
                 && let Some(digest) = component_digest(entry)?
             {
                 unresolved.push((name.clone(), digest.to_vec()));
@@ -482,7 +439,7 @@ impl Ipsw {
         if !self.contains(&path) {
             return Ok(());
         }
-        let bytes = self.read_limited(&path, 16 * 1024 * 1024)?;
+        let bytes = self.read_limited(&path, MAX_IM4M)?;
         let manifest = img4::Manifest::parse(&bytes)
             .with_context(|| format!("parsing global AP manifest {path}"))?;
         manifest
@@ -512,15 +469,10 @@ pub fn validate_path(path: &str) -> Result<()> {
         "unsafe archive path {path:?}"
     );
     ensure!(
-        Path::new(path)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_))),
+        Path::new(path).components().all(|c| matches!(c, Component::Normal(_))),
         "unsafe archive path {path:?}"
     );
-    ensure!(
-        !path.split('/').any(|p| p == "." || p == ".."),
-        "unsafe archive path {path:?}"
-    );
+    ensure!(!path.split('/').any(|p| p == "." || p == ".."), "unsafe archive path {path:?}");
     Ok(())
 }
 

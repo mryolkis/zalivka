@@ -11,76 +11,54 @@ const GREEN: Color32 = Color32::from_rgb(24, 117, 88);
 pub(super) const RED: Color32 = Color32::from_rgb(193, 58, 68);
 
 pub(super) fn configure(ctx: &egui::Context) {
-    apply_preference(
-        ctx,
-        preference_file()
-            .as_deref()
-            .map(read_preference)
-            .unwrap_or_default(),
-    );
+    apply_preference(ctx, preference_file().as_deref().map(read_preference).unwrap_or_default());
     ctx.style_mut_of(egui::Theme::Light, |style| {
-        style.visuals = egui::Visuals::light();
-        style.visuals.panel_fill = BG;
-        style.visuals.window_fill = Color32::WHITE;
-        style.visuals.override_text_color = Some(INK);
-        style.visuals.weak_text_color = Some(MUTED);
-        style.visuals.error_fg_color = RED;
-        style.visuals.widgets.inactive.bg_fill = Color32::WHITE;
-        style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(237, 242, 253);
-        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(237, 242, 253);
-        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BLUE);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(225, 234, 253);
-        style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(225, 234, 253);
-        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+        let v = &mut style.visuals;
+        *v = egui::Visuals::light();
+        v.panel_fill = BG;
+        v.window_fill = Color32::WHITE;
+        v.override_text_color = Some(INK);
+        v.weak_text_color = Some(MUTED);
+        v.error_fg_color = RED;
+
+        let widgets = &mut v.widgets;
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
+        widgets.noninteractive.bg_stroke = widgets.inactive.bg_stroke;
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BLUE);
+        widgets.inactive.bg_fill = Color32::WHITE;
+        widgets.hovered.bg_fill = Color32::from_rgb(237, 242, 253);
+        widgets.active.bg_fill = Color32::from_rgb(225, 234, 253);
     });
     ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_rgb(16, 22, 31);
-        style.visuals.window_fill = Color32::from_rgb(24, 32, 44);
-        style.visuals.extreme_bg_color = Color32::from_rgb(12, 17, 25);
-        style.visuals.override_text_color = Some(Color32::from_rgb(230, 236, 246));
-        style.visuals.weak_text_color = Some(Color32::from_rgb(166, 179, 199));
-        style.visuals.error_fg_color = Color32::from_rgb(255, 136, 150);
-        style.visuals.hyperlink_color = Color32::from_rgb(132, 179, 255);
-        style.visuals.widgets.noninteractive.bg_fill = style.visuals.window_fill;
-        style.visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(52, 65, 84));
-        for (widget, fill) in [
-            (
-                &mut style.visuals.widgets.inactive,
-                Color32::from_rgb(33, 44, 60),
-            ),
-            (
-                &mut style.visuals.widgets.hovered,
-                Color32::from_rgb(44, 62, 86),
-            ),
-            (
-                &mut style.visuals.widgets.active,
-                Color32::from_rgb(53, 78, 113),
-            ),
-            (
-                &mut style.visuals.widgets.open,
-                Color32::from_rgb(33, 44, 60),
-            ),
-        ] {
-            widget.bg_fill = fill;
-            widget.weak_bg_fill = fill;
-        }
+        let v = &mut style.visuals;
+        *v = egui::Visuals::dark();
+        v.panel_fill = Color32::from_rgb(16, 22, 31);
+        v.window_fill = Color32::from_rgb(24, 32, 44);
+        v.extreme_bg_color = Color32::from_rgb(12, 17, 25);
+        v.override_text_color = Some(Color32::from_rgb(230, 236, 246));
+        v.weak_text_color = Some(Color32::from_rgb(166, 179, 199));
+        v.error_fg_color = Color32::from_rgb(255, 136, 150);
+        v.hyperlink_color = Color32::from_rgb(132, 179, 255);
+
+        let widgets = &mut v.widgets;
+        widgets.noninteractive.bg_fill = v.window_fill;
+        widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 65, 84));
+        widgets.inactive.bg_fill = Color32::from_rgb(33, 44, 60);
+        widgets.hovered.bg_fill = Color32::from_rgb(44, 62, 86);
+        widgets.active.bg_fill = Color32::from_rgb(53, 78, 113);
+        widgets.open.bg_fill = widgets.inactive.bg_fill;
+        widgets.open.weak_bg_fill = widgets.open.bg_fill;
     });
     ctx.all_styles_mut(|style| {
         style.visuals.selection.bg_fill = BLUE;
         style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        for widget in [
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-            &mut style.visuals.widgets.noninteractive,
-            &mut style.visuals.widgets.open,
-        ] {
+        let widgets = &mut style.visuals.widgets;
+        for widget in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            widget.weak_bg_fill = widget.bg_fill;
             widget.corner_radius = 8.into();
         }
+        widgets.noninteractive.corner_radius = 8.into();
+        widgets.open.corner_radius = 8.into();
         style.spacing.item_spacing = Vec2::new(10.0, 8.0);
         style.spacing.button_padding = Vec2::new(15.0, 9.0);
         style.spacing.interact_size.y = 34.0;
@@ -91,9 +69,7 @@ pub(super) fn configure(ctx: &egui::Context) {
             (egui::TextStyle::Heading, 25.0),
             (egui::TextStyle::Small, 12.0),
         ] {
-            style
-                .text_styles
-                .insert(text, egui::FontId::proportional(size));
+            style.text_styles.insert(text, egui::FontId::proportional(size));
         }
     });
     #[cfg(windows)]
@@ -129,9 +105,7 @@ impl Tone {
 }
 
 fn preference_file() -> Option<PathBuf> {
-    zalivka::storage::config_directory()
-        .ok()
-        .map(|root| root.join("theme"))
+    zalivka::storage::config_directory().ok().map(|root| root.join("theme"))
 }
 
 fn read_preference(path: &Path) -> egui::ThemePreference {

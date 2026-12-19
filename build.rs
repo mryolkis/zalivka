@@ -18,10 +18,7 @@ fn main() {
     let package_version = env::var("CARGO_PKG_VERSION").expect("package version");
     let release_version = env::var("ZALIVKA_RELEASE_VERSION").ok();
     if let Some(version) = &release_version {
-        assert_eq!(
-            version, &package_version,
-            "release and package versions differ"
-        );
+        assert_eq!(version, &package_version, "release and package versions differ");
     }
     #[cfg(feature = "gui")]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -47,29 +44,18 @@ fn main() {
     assert!(compiler.status.success(), "reading compiler version failed");
     let compiler = String::from_utf8(compiler.stdout).expect("UTF-8 compiler version");
     println!("cargo:rustc-env=ZALIVKA_COMPILER={}", compiler.trim());
-    println!(
-        "cargo:rustc-env=ZALIVKA_TARGET={}",
-        env::var("TARGET").expect("target")
-    );
-    println!(
-        "cargo:rustc-env=ZALIVKA_PROFILE={}",
-        env::var("PROFILE").expect("profile")
-    );
+    println!("cargo:rustc-env=ZALIVKA_TARGET={}", env::var("TARGET").expect("target"));
+    println!("cargo:rustc-env=ZALIVKA_PROFILE={}", env::var("PROFILE").expect("profile"));
     for input in inputs {
         println!("cargo:rerun-if-changed={input}");
     }
     // Source paths and HEAD cover source changes, staging and commits. Merely
     // refreshing Git's stat cache must not rebuild the executable.
-    if let Some(path) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    if let Some(path) = git(&["rev-parse", "--git-path", "packed-refs"]) {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"])
-        && let Some(path) = git(&["rev-parse", "--git-path", &reference])
-    {
-        println!("cargo:rerun-if-changed={path}");
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    for reference in ["HEAD", "packed-refs"].into_iter().chain(branch.as_deref()) {
+        if let Some(path) = git(&["rev-parse", "--git-path", reference]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
     let revision = git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let mut status = vec!["status", "--porcelain", "--untracked-files=normal", "--"];

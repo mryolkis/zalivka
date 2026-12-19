@@ -46,10 +46,8 @@ fn late_setup_failure_preserves_the_error_and_publishes_the_restart_requirement(
         });
         let result = context.run(|| {
             Outcome {
-                result: Err(anyhow::anyhow!(
-                    "device verification failed after installation"
-                ))
-                .context("Windows setup"),
+                result: Err(anyhow::anyhow!("device verification failed after installation"))
+                    .context("Windows setup"),
                 reboot,
             }
             .finish()
@@ -74,12 +72,9 @@ fn uac_preserves_success_failure_and_restart_for_both_driver_actions() {
     use std::sync::{Arc, Mutex};
 
     for action in [Action::Prepare, Action::Reset] {
-        for (succeeded, reboot, code) in [
-            (true, false, 0),
-            (false, false, 1),
-            (true, true, 3010),
-            (false, true, 3017),
-        ] {
+        for (succeeded, reboot, code) in
+            [(true, false, 0), (false, false, 1), (true, true, 3010), (false, true, 3017)]
+        {
             // The same outcome travels directly in an administrator process
             // or through the helper's exit code in an ordinary process.
             let native = Outcome {

@@ -22,8 +22,8 @@ fn snapshot() -> Snapshot {
 }
 
 fn synthetic_device(identity: &Value, mode: Mode) -> DeviceInfo {
-    let chip = wire::number(wire::get(identity, &["ApChipID"]).unwrap()).unwrap();
-    let board = wire::number(wire::get(identity, &["ApBoardID"]).unwrap()).unwrap();
+    let chip = number_field(identity, &["ApChipID"]);
+    let board = number_field(identity, &["ApBoardID"]);
     let mut device = DeviceInfo::parse(
         &format!("ECID:123456789ABCD CPID:{chip:04X} BDID:{board:02X} SDOM:01 CPFM:03"),
         mode,
@@ -53,11 +53,7 @@ fn m4_m5_catalog_and_identity_selection_follow_the_captured_metadata() {
         (
             "BuildIdentities",
             Value::Array(
-                snapshot
-                    .models
-                    .iter()
-                    .flat_map(|model| model.identities.clone())
-                    .collect(),
+                snapshot.models.iter().flat_map(|model| model.identities.clone()).collect(),
             ),
         ),
     ]);
@@ -116,26 +112,11 @@ fn m4_m5_signing_uses_dfu_defaults_missing_from_current_manifests() {
             }
             let device = synthetic_device(&value, Mode::Dfu);
             let id = Identity::new(0, value);
-            for request in [
-                tss::request(&device, &id),
-                tss::recovery_request(&device, &id),
-            ] {
+            for request in [tss::request(&device, &id), tss::recovery_request(&device, &id)] {
                 let request = request.unwrap();
-                assert_eq!(
-                    wire::get(&request, &["UID_MODE"]).unwrap().as_boolean(),
-                    Some(false)
-                );
-                assert_eq!(
-                    wire::number(wire::get(&request, &["Ap,SikaFuse"]).unwrap()).unwrap(),
-                    0
-                );
-                assert_eq!(
-                    wire::get(&request, &["ApNonce"])
-                        .unwrap()
-                        .as_data()
-                        .unwrap(),
-                    device.ap_nonce
-                );
+                assert_eq!(wire::get(&request, &["UID_MODE"]).unwrap().as_boolean(), Some(false));
+                assert_eq!(number_field(&request, &["Ap,SikaFuse"]), 0);
+                assert_eq!(data_field(&request, &["ApNonce"]), device.ap_nonce);
             }
         }
     }

@@ -1,15 +1,17 @@
 use super::*;
-use std::ffi::c_void;
-use windows_sys::Win32::Foundation::HANDLE;
+use crate::platform::windows::failed_ioctl;
+use std::{ffi::c_void, fs::File, io::Write, os::windows::fs::OpenOptionsExt};
+use windows_sys::Win32::Foundation::{
+    ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, HANDLE, SetLastError,
+};
 
 #[test]
 fn kis_driver_info_decodes_its_own_layout_and_checks_the_device() {
     let mut bytes = vec![0; 1028];
     bytes[..4].copy_from_slice(&[0xac, 5, 0x27, 0x12]);
-    for (offset, text) in [
-        (8, "NONC:01020304 SNON:05060708"),
-        (263, "ECID:2A CPID:8142 BDID:22 CPFM:03"),
-    ] {
+    for (offset, text) in
+        [(8, "NONC:01020304 SNON:05060708"), (263, "ECID:2A CPID:8142 BDID:22 CPFM:03")]
+    {
         bytes[offset..offset + text.len()].copy_from_slice(text.as_bytes());
     }
     let info = kis_info(&bytes).unwrap();
@@ -48,18 +50,16 @@ unsafe extern "system" fn read_pipe(
     }
 }
 
-fn connected_pipe(label: &str) -> (AppleUsb, OwnedHandle) {
+fn pipe_server(label: &str) -> (AppleUsb, String) {
     use windows_sys::Win32::{
         Storage::FileSystem::PIPE_ACCESS_DUPLEX, System::Pipes::CreateNamedPipeW,
     };
-    let name: Vec<u16> = format!(r"\\.\pipe\zalivka-{label}-{}", std::process::id())
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let name = format!(r"\\.\pipe\zalivka-{label}-{}", std::process::id());
+    let wide = crate::platform::windows::wide(&name);
     // SAFETY: live NUL-terminated name; optional arguments are null.
     let server = unsafe {
         CreateNamedPipeW(
-            name.as_ptr(),
+            wide.as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             0,
             1,
@@ -69,65 +69,42 @@ fn connected_pipe(label: &str) -> (AppleUsb, OwnedHandle) {
             ptr::null(),
         )
     };
-    assert!(server != INVALID_HANDLE_VALUE);
+    assert!(server != INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
     // SAFETY: freshly created owned handle.
     let device = AppleUsb {
         handle: Arc::new(unsafe { OwnedHandle::from_raw_handle(server) }),
+        submit: connect_pipe,
     };
-    let connect = IoctlRequest::begin(&device, 0, &[], 0, connect_pipe).unwrap();
-    // SAFETY: same live pipe name; client uses synchronous writes.
-    let client = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            0,
-            ptr::null_mut(),
-        )
-    };
-    assert!(client != INVALID_HANDLE_VALUE);
-    // SAFETY: freshly opened owned client handle.
-    let client = unsafe { OwnedHandle::from_raw_handle(client) };
+    (device, name)
+}
+
+fn connected_pipe(label: &str) -> (AppleUsb, File) {
+    let (mut device, name) = pipe_server(label);
+    let connect = IoctlRequest::begin(&device, 0, &[], 0).unwrap();
+    let client = File::options().write(true).share_mode(0).open(name).unwrap();
     connect.finish(Duration::from_secs(1)).unwrap();
+    device.submit = read_pipe;
     (device, client)
 }
 
-unsafe extern "system" fn removed_device(
-    _handle: HANDLE,
-    _code: u32,
-    _input: *const c_void,
-    _input_size: u32,
-    _output: *mut c_void,
-    _output_size: u32,
-    _returned: *mut u32,
-    _overlapped: *mut OVERLAPPED,
-) -> i32 {
-    unsafe { SetLastError(windows_sys::Win32::Foundation::ERROR_DEVICE_NOT_CONNECTED) };
-    0
+fn pipe_read(device: &AppleUsb) -> Result<IoctlRequest<'static>> {
+    IoctlRequest::begin(device, pipe_ioctl(1, true)?, &[], 4096)
 }
 
 #[test]
 fn immediate_input_submission_failure_preserves_device_removal_for_reconnect() {
-    let (device, _client) = connected_pipe("removed-device");
-    let error = device.read_using(1, 4096, removed_device).err().unwrap();
+    let (mut device, _client) = connected_pipe("removed-device");
+    device.submit = failed_ioctl::<ERROR_DEVICE_NOT_CONNECTED>;
+    let error = pipe_read(&device).err().unwrap();
     assert!(crate::mux::is_device_removal(&error));
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-        Some(1167)
-    );
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().raw_os_error(), Some(1167));
 }
 
 #[test]
 fn input_submission_outlives_service_workers_without_cancelling_or_losing_data() {
-    use windows_sys::Win32::Storage::FileSystem::WriteFile;
-    let (device, client) = connected_pipe("persistent-reader");
-    let mut reader = BulkReader::new_using(device.clone(), 1, read_pipe).unwrap();
-    for bytes in [
-        b"first packet".as_slice(),
-        b"packet after another worker exit",
-    ] {
+    let (device, mut client) = connected_pipe("persistent-reader");
+    let mut reader = BulkReader::new(device.clone(), 1).unwrap();
+    for bytes in [b"first packet".as_slice(), b"packet after another worker exit"] {
         reader = std::thread::spawn(move || {
             assert!(reader.read().unwrap().is_empty());
             reader
@@ -138,20 +115,7 @@ fn input_submission_outlives_service_workers_without_cancelling_or_losing_data()
         // still owns the Windows I/O. Direct submission would be cancelled.
         let ready = reader.input_ready().unwrap();
         assert!(!ready.wait(Duration::from_millis(10)).unwrap());
-        let mut sent = 0;
-        // SAFETY: synchronous client write from a live byte slice.
-        assert_ne!(
-            unsafe {
-                WriteFile(
-                    client.as_raw_handle(),
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
-                    &mut sent,
-                    ptr::null_mut(),
-                )
-            },
-            0
-        );
+        client.write_all(bytes).unwrap();
         assert!(ready.wait(Duration::from_secs(1)).unwrap());
         assert_eq!(reader.read().unwrap(), bytes);
         // Consumption immediately rearms on the persistent thread. Old
@@ -161,35 +125,21 @@ fn input_submission_outlives_service_workers_without_cancelling_or_losing_data()
     }
     drop(reader); // Cancel/drain the idle read before its submitting thread exits.
     // The same device handle remains usable after endpoint shutdown.
-    let mut next = device.read_using(1, 4096, read_pipe).unwrap();
+    let mut next = pipe_read(&device).unwrap();
     assert!(next.poll(Duration::ZERO).unwrap().is_none());
 }
 
 #[test]
 fn read_event_wakes_on_completion_and_remains_valid_after_retiring_request() {
-    use windows_sys::Win32::Storage::FileSystem::WriteFile;
-    let (device, client) = connected_pipe("read-event");
-    let mut read = device.read_using(1, 4096, read_pipe).unwrap();
+    let (device, mut client) = connected_pipe("read-event");
+    let mut read = pipe_read(&device).unwrap();
     let ready = read.input_ready();
     assert!(!ready.wait(Duration::ZERO).unwrap());
     assert!(!ready.wait(Duration::from_millis(1)).unwrap());
     let bytes = b"ACK wakes sender while shared mux is unlocked";
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(5));
-        let mut sent = 0;
-        // SAFETY: synchronous write from a live static byte slice.
-        assert_ne!(
-            unsafe {
-                WriteFile(
-                    client.as_raw_handle(),
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
-                    &mut sent,
-                    ptr::null_mut(),
-                )
-            },
-            0
-        );
+        client.write_all(bytes).unwrap();
         client
     });
     assert!(ready.wait(Duration::from_secs(1)).unwrap());
@@ -198,7 +148,7 @@ fn read_event_wakes_on_completion_and_remains_valid_after_retiring_request() {
     drop(read);
     // A different reader may retire/rearm before the waiting writer resumes.
     // Its old notification must retain a valid, still-signaled event handle.
-    let next = device.read_using(1, 4096, read_pipe).unwrap();
+    let next = pipe_read(&device).unwrap();
     let next_ready = next.input_ready();
     assert!(ready.wait(Duration::ZERO).unwrap());
     assert!(!next_ready.wait(Duration::ZERO).unwrap());
@@ -209,58 +159,32 @@ fn read_event_wakes_on_completion_and_remains_valid_after_retiring_request() {
 
 #[test]
 fn persistent_read_survives_idle_polls_and_drains_on_drop_without_losing_bytes() {
-    use windows_sys::Win32::Storage::FileSystem::WriteFile;
-    let (device, client) = connected_pipe("persistent-read");
-    let mut read = device.read_using(1, 4096, read_pipe).unwrap();
+    let (device, mut client) = connected_pipe("persistent-read");
+    let mut read = pipe_read(&device).unwrap();
     for timeout in [Duration::ZERO, Duration::from_millis(1), Duration::ZERO] {
         assert!(read.poll(timeout).unwrap().is_none());
         assert!(read.pending);
     }
     let bytes = b"complete packet after several idle polls";
-    let mut sent = 0;
-    // SAFETY: synchronous client and live input buffer.
-    assert_ne!(
-        unsafe {
-            WriteFile(
-                client.as_raw_handle(),
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                &mut sent,
-                ptr::null_mut(),
-            )
-        },
-        0
-    );
+    client.write_all(bytes).unwrap();
     assert_eq!(read.poll(Duration::from_secs(1)).unwrap().unwrap(), bytes);
     drop(read);
-    let mut cancelled = device.read_using(1, 4096, read_pipe).unwrap();
+    let mut cancelled = pipe_read(&device).unwrap();
     assert!(cancelled.poll(Duration::from_millis(1)).unwrap().is_none());
     drop(cancelled);
     // The same handle works after cancellation; the next packet is intact.
-    let mut next = device.read_using(1, 4096, read_pipe).unwrap();
-    assert_ne!(
-        unsafe {
-            WriteFile(
-                client.as_raw_handle(),
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                &mut sent,
-                ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let mut next = pipe_read(&device).unwrap();
+    client.write_all(bytes).unwrap();
     assert_eq!(next.poll(Duration::from_secs(1)).unwrap().unwrap(), bytes);
 }
-use windows_sys::Win32::Foundation::{ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, SetLastError};
 
 #[test]
 fn raw_read_reports_worker_exit_cancellation_and_keeps_the_handle_usable() {
-    use windows_sys::Win32::{Foundation::ERROR_BROKEN_PIPE, Storage::FileSystem::WriteFile};
-    let (device, client) = connected_pipe("worker-exit");
+    use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+    let (device, mut client) = connected_pipe("worker-exit");
     let worker_device = device.clone();
     let mut read = std::thread::spawn(move || {
-        let mut read = worker_device.read_using(1, 4096, read_pipe).unwrap();
+        let mut read = pipe_read(&worker_device).unwrap();
         assert!(read.poll(Duration::ZERO).unwrap().is_none());
         read
     })
@@ -276,28 +200,15 @@ fn raw_read_reports_worker_exit_cancellation_and_keeps_the_handle_usable() {
     assert!(!read.pending);
     drop(read);
 
-    let mut next = device.read_using(1, 4096, read_pipe).unwrap();
+    let mut next = pipe_read(&device).unwrap();
     let bytes = b"restored message after ASR worker exit";
-    let mut sent = 0;
-    // SAFETY: synchronous client write from a live immutable byte slice.
-    assert_ne!(
-        unsafe {
-            WriteFile(
-                client.as_raw_handle(),
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                &mut sent,
-                ptr::null_mut(),
-            )
-        },
-        0
-    );
+    client.write_all(bytes).unwrap();
     assert_eq!(next.poll(Duration::from_secs(1)).unwrap().unwrap(), bytes);
     drop(next);
 
     // A genuine pipe failure is still returned, rather than converted to an
     // empty successful read together with the recoverable cancellation.
-    let mut broken = device.read_using(1, 4096, read_pipe).unwrap();
+    let mut broken = pipe_read(&device).unwrap();
     assert!(broken.poll(Duration::ZERO).unwrap().is_none());
     drop(client);
     let error = broken.poll(Duration::from_secs(1)).unwrap_err();
@@ -308,7 +219,7 @@ fn raw_read_reports_worker_exit_cancellation_and_keeps_the_handle_usable() {
     assert!(!broken.pending);
 }
 
-fn event_device() -> AppleUsb {
+fn event_device(submit: Ioctl) -> AppleUsb {
     // A harmless handle for injected IOCTL calls; no USB device is opened.
     // SAFETY: unnamed event, no optional pointer arguments.
     let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
@@ -316,10 +227,11 @@ fn event_device() -> AppleUsb {
     AppleUsb {
         // SAFETY: CreateEventW returned a new owned handle.
         handle: Arc::new(unsafe { OwnedHandle::from_raw_handle(event) }),
+        submit,
     }
 }
 
-unsafe extern "system" fn reset_ok(
+unsafe extern "system" fn reset_reply<const BYTES: u32>(
     handle: HANDLE,
     code: u32,
     input: *const c_void,
@@ -343,125 +255,51 @@ unsafe extern "system" fn reset_ok(
         unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
         return 0;
     }
-    // SAFETY: returned is the checked writable output count supplied by ioctl_using.
-    unsafe { *returned = 0 };
+    // SAFETY: returned is the checked writable output count supplied by IoctlRequest.
+    unsafe { *returned = BYTES };
     1
 }
 
 #[test]
 fn device_reset_submits_the_apple_ioctl_with_null_buffers_and_an_event() {
-    assert!(
-        event_device()
-            .ioctl_using(RESET, &[], 0, TIMEOUT, reset_ok)
-            .unwrap()
-            .is_empty()
-    );
+    event_device(reset_reply::<0>).reset().unwrap();
 }
 
 #[test]
 fn device_reset_preserves_os_failure_and_rejects_an_invalid_response_length() {
-    unsafe extern "system" fn os_error(
-        _: HANDLE,
-        _: u32,
-        _: *const c_void,
-        _: u32,
-        _: *mut c_void,
-        _: u32,
-        _: *mut u32,
-        _: *mut OVERLAPPED,
-    ) -> i32 {
-        unsafe { SetLastError(ERROR_GEN_FAILURE) };
-        0
-    }
-    unsafe extern "system" fn invalid_response(
-        h: HANDLE,
-        c: u32,
-        i: *const c_void,
-        il: u32,
-        o: *mut c_void,
-        ol: u32,
-        n: *mut u32,
-        ov: *mut OVERLAPPED,
-    ) -> i32 {
-        let ok = unsafe { reset_ok(h, c, i, il, o, ol, n, ov) };
-        if ok != 0 {
-            // SAFETY: reset_ok has validated this output count.
-            unsafe { *n = 1 };
-        }
-        ok
-    }
-    let device = event_device();
-    let error = device
-        .ioctl_using(RESET, &[], 0, TIMEOUT, os_error)
-        .unwrap_err();
+    let error = event_device(failed_ioctl::<ERROR_GEN_FAILURE>).reset().unwrap_err();
     assert_eq!(
         error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
         Some(ERROR_GEN_FAILURE as i32)
     );
     assert!(format!("{error:#}").contains("0x22000c"));
-    let error = device
-        .ioctl_using(RESET, &[], 0, TIMEOUT, invalid_response)
-        .unwrap_err();
+    let error = event_device(reset_reply::<1>).reset().unwrap_err();
     assert!(format!("{error:#}").contains("invalid transfer length"));
 }
 
 #[test]
 fn synchronous_ioctl_waits_for_the_same_overlapped_input_completion() {
-    use windows_sys::Win32::Storage::FileSystem::WriteFile;
-    let (device, client) = connected_pipe("synchronous-input");
+    let (device, mut client) = connected_pipe("synchronous-input");
     let bytes = b"packet received through the synchronous IOCTL path";
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(10));
-        let mut sent = 0;
-        // SAFETY: synchronous write from a live byte slice.
-        assert_ne!(
-            unsafe {
-                WriteFile(
-                    client.as_raw_handle(),
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
-                    &mut sent,
-                    ptr::null_mut(),
-                )
-            },
-            0
-        );
+        client.write_all(bytes).unwrap();
         client
     });
-    assert_eq!(
-        device
-            .ioctl_using(0, &[], 4096, Duration::from_secs(1), read_pipe)
-            .unwrap(),
-        bytes
-    );
+    assert_eq!(device.ioctl(0, &[], 4096, Duration::from_secs(1)).unwrap(), bytes);
     drop(writer.join().unwrap());
 }
 
 #[test]
 fn cancelling_one_request_keeps_other_reads_and_the_shared_handle_alive() {
-    use windows_sys::Win32::Storage::FileSystem::WriteFile;
-    let (device, client) = connected_pipe("independent-requests");
-    let first = device.read_using(1, 4096, read_pipe).unwrap();
-    let mut second = device.read_using(1, 4096, read_pipe).unwrap();
+    let (device, mut client) = connected_pipe("independent-requests");
+    let first = pipe_read(&device).unwrap();
+    let mut second = pipe_read(&device).unwrap();
     drop(first);
     drop(device);
     assert!(second.poll(Duration::ZERO).unwrap().is_none());
     let bytes = b"only the abandoned request was cancelled";
-    let mut sent = 0;
-    // SAFETY: synchronous write from a live byte slice. The second request
-    // retains the server handle even after the AppleUsb wrapper is dropped.
-    assert_ne!(
-        unsafe {
-            WriteFile(
-                client.as_raw_handle(),
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                &mut sent,
-                ptr::null_mut(),
-            )
-        },
-        0
-    );
+    client.write_all(bytes).unwrap();
     assert_eq!(second.poll(Duration::from_secs(1)).unwrap().unwrap(), bytes);
 }
 
@@ -469,7 +307,7 @@ fn cancelling_one_request_keeps_other_reads_and_the_shared_handle_alive() {
 fn failed_synchronous_completion_preserves_the_error_without_cancelling_again() {
     use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
     let (device, client) = connected_pipe("failed-synchronous-completion");
-    let request = device.read_using(1, 4096, read_pipe).unwrap();
+    let request = pipe_read(&device).unwrap();
     drop(client);
     let error = request.finish(Duration::from_secs(1)).unwrap_err();
     assert_eq!(
@@ -481,13 +319,11 @@ fn failed_synchronous_completion_preserves_the_error_without_cancelling_again() 
 
 #[test]
 fn endpoint_submission_failure_preserves_device_removal_and_shuts_down() {
-    let mut reader = BulkReader::new_using(event_device(), 1, removed_device).unwrap();
+    let mut reader =
+        BulkReader::new(event_device(failed_ioctl::<ERROR_DEVICE_NOT_CONNECTED>), 1).unwrap();
     let error = reader.read().unwrap_err();
     assert!(crate::mux::is_device_removal(&error));
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-        Some(1167)
-    );
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().raw_os_error(), Some(1167));
     assert!(reader.input_ready().is_none());
     drop(reader);
 }
@@ -498,26 +334,11 @@ fn selects_only_the_requested_device_and_interface() {
     let child = r"USB\VID_05AC&PID_1281&MI_01\CHILD";
     assert!(matches_instance(parent, None, &parent.to_lowercase(), 0));
     assert!(matches_instance(child, Some(parent), parent, 1));
-    assert!(matches_instance(
-        &child.to_lowercase(),
-        Some(parent),
-        parent,
-        1
-    ));
+    assert!(matches_instance(&child.to_lowercase(), Some(parent), parent, 1));
     assert!(!matches_instance(child, Some(parent), parent, 0));
-    assert!(!matches_instance(
-        child,
-        Some(r"USB\VID_05AC&PID_1281\ECID_B"),
-        parent,
-        1
-    ));
+    assert!(!matches_instance(child, Some(r"USB\VID_05AC&PID_1281\ECID_B"), parent, 1));
     assert!(!matches_instance(parent, None, parent, 1));
-    assert!(!matches_instance(
-        r"USB\VID_05AC&PID_1281&MI_01X\CHILD",
-        Some(parent),
-        parent,
-        1
-    ));
+    assert!(!matches_instance(r"USB\VID_05AC&PID_1281&MI_01X\CHILD", Some(parent), parent, 1));
 }
 
 #[test]
@@ -525,18 +346,10 @@ fn kis_selects_the_rsm_child_of_the_requested_usb_device() {
     let usb = r"USB\VID_05AC&PID_1881\ECID_A";
     let rsm = r"KIS\VID_05AC&PID_0001\PORTAL_1";
     assert!(matches_kis_instance(rsm, Some(usb), usb));
-    assert!(matches_kis_instance(
-        &rsm.to_lowercase(),
-        Some(&usb.to_lowercase()),
-        usb
-    ));
+    assert!(matches_kis_instance(&rsm.to_lowercase(), Some(&usb.to_lowercase()), usb));
     assert!(matches_kis_instance(r"KIS\PORTAL\1", Some(usb), usb));
     assert!(matches_kis_instance(usb, None, usb));
-    assert!(!matches_kis_instance(
-        rsm,
-        Some(r"USB\VID_05AC&PID_1881\ECID_B"),
-        usb
-    ));
+    assert!(!matches_kis_instance(rsm, Some(r"USB\VID_05AC&PID_1881\ECID_B"), usb));
     assert!(!matches_kis_instance(rsm, None, usb));
     assert!(!matches_kis_instance(r"HID\PORTAL\1", Some(usb), usb));
 }
@@ -586,45 +399,15 @@ unsafe extern "system" fn connect_pipe(
 
 #[test]
 fn cancels_and_drains_a_pending_ioctl_before_returning() {
-    use windows_sys::Win32::{
-        Storage::FileSystem::PIPE_ACCESS_DUPLEX, System::Pipes::CreateNamedPipeW,
-    };
-    // A real pending Windows I/O request, without requiring USB hardware.
-    // No client connects, so the deadline must cancel and drain the request.
-    let name: Vec<u16> = format!(r"\\.\pipe\zalivka-ioctl-test-{}", std::process::id())
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: name is NUL terminated, other pointers are optional nulls.
-    let handle = unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            0,
-            1,
-            4096,
-            4096,
-            0,
-            ptr::null(),
-        )
-    };
-    assert!(
-        handle != INVALID_HANDLE_VALUE,
-        "{}",
-        io::Error::last_os_error()
-    );
-    // SAFETY: CreateNamedPipeW returned a new owned handle, closed at test exit.
-    let device = AppleUsb {
-        handle: Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) }),
-    };
-    let error = device
-        .ioctl_using(0, &[], 0, Duration::from_millis(10), connect_pipe)
-        .unwrap_err();
+    // With no client, Windows must cancel and drain a real pending I/O request.
+    let (mut device, _) = pipe_server("ioctl-test");
+    let error = device.ioctl(0, &[], 0, Duration::from_millis(10)).unwrap_err();
     assert_eq!(
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::TimedOut,
         "{error:#}"
     );
     // The handle remains usable after cancellation; invalid IOCTL fails promptly.
+    device.submit = DeviceIoControl;
     assert!(device.ioctl(0, &[], 0, Duration::from_secs(1)).is_err());
 }

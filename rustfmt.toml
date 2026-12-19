@@ -1,0 +1,4 @@
+fn_call_width = 90
+array_width = 80
+chain_width = 75
+struct_lit_width = 40

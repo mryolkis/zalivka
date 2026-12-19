@@ -20,9 +20,7 @@ pub fn enter_dfu() -> Result<()> {
         "Automatic DFU entry requires an Apple silicon host and target"
     );
     ensure!(
-        !crate::usb::detect()?
-            .iter()
-            .any(|device| device.mode.can_restore()),
+        !crate::usb::detect()?.iter().any(|device| device.mode.can_restore()),
         "A Mac is already in DFU mode"
     );
     if hpm::is_root() {

@@ -33,12 +33,7 @@ impl Status {
             poll_ms: u32::from_le_bytes([b[1], b[2], b[3], 0]),
             state: b[4],
         };
-        ensure!(
-            status.status == 0,
-            "DFU error {} in state {}",
-            status.status,
-            status.state
-        );
+        ensure!(status.status == 0, "DFU error {} in state {}", status.status, status.state);
         Ok(status)
     }
 }
@@ -54,13 +49,17 @@ fn wait_download(usb: &mut impl RecoveryTransport) -> Result<()> {
         if s.state == 5 {
             return Ok(());
         }
-        ensure!(
-            matches!(s.state, 3 | 4),
-            "unexpected DFU download state {}",
-            s.state
-        );
+        ensure!(matches!(s.state, 3 | 4), "unexpected DFU download state {}", s.state);
         ensure!(Instant::now() < deadline, "DFU download status timed out");
         std::thread::sleep(Duration::from_millis(u64::from(s.poll_ms).clamp(1, 1000)));
+    }
+}
+
+fn block_size(mode: Mode) -> usize {
+    if mode == Mode::PortDfu {
+        64
+    } else {
+        BLOCK_SIZE
     }
 }
 
@@ -68,16 +67,9 @@ fn wait_download(usb: &mut impl RecoveryTransport) -> Result<()> {
 /// Full blocks borrow the input. Only the final block and suffix need storage.
 pub fn packets(data: &[u8], mode: Mode) -> Result<impl Iterator<Item = (u16, Cow<'_, [u8]>)>> {
     ensure!(!data.is_empty(), "cannot send an empty DFU image");
-    let block_size = if mode == Mode::PortDfu {
-        64
-    } else {
-        BLOCK_SIZE
-    };
+    let block_size = block_size(mode);
     let blocks = data.len().div_ceil(block_size);
-    ensure!(
-        blocks <= u16::MAX as usize,
-        "DFU image exceeds block index range"
-    );
+    ensure!(blocks <= u16::MAX as usize, "DFU image exceeds block index range");
     let index = (blocks - 1) as u16;
     let (prefix, last) = data.split_at(usize::from(index) * block_size);
     let (last, continuation) = if mode == Mode::PortDfu {
@@ -90,15 +82,9 @@ pub fn packets(data: &[u8], mode: Mode) -> Result<impl Iterator<Item = (u16, Cow
         checksum.update(&SUFFIX);
         suffix[SUFFIX.len()..].copy_from_slice(&(!checksum.finalize()).to_le_bytes());
         if last.len() + suffix.len() <= block_size {
-            let mut bytes = Vec::with_capacity(last.len() + suffix.len());
-            bytes.extend_from_slice(last);
-            bytes.extend_from_slice(&suffix);
-            (Cow::Owned(bytes), None)
+            (Cow::Owned([last, &suffix].concat()), None)
         } else {
-            (
-                Cow::Borrowed(last),
-                Some((index, Cow::Owned(suffix.to_vec()))),
-            )
+            (Cow::Borrowed(last), Some((index, Cow::Owned(suffix.to_vec()))))
         }
     };
     Ok(prefix
@@ -120,31 +106,12 @@ pub fn upload(
     if mode == Mode::Dfu && usb.upload_dfu(data, finish)? {
         return Ok(());
     }
-    let mut progress = crate::progress::Progress::new(
-        if mode == Mode::Recovery {
-            "USB Recovery transfer"
-        } else {
-            "USB DFU transfer"
-        },
-        Some(data.len() as u64),
-        0,
-    );
     if mode == Mode::Recovery {
-        usb.control_out(0x41, 0, 0, 0, &[])?;
-        for burst in data.chunks(8 * 0x8000) {
-            let packets: Vec<_> = burst.chunks(0x8000).collect();
-            usb.bulk_out_batch(&packets)?;
-            progress.advance(burst.len() as u64);
-        }
-        if data.len().is_multiple_of(512) {
-            usb.bulk_out(&[])?;
-        }
-        progress.finish();
-        return Ok(());
+        return upload_recovery(usb, data);
     }
-    let state = usb
-        .control_in(0xa1, 5, 0, 0, 1)
-        .context("DFU GETSTATE before upload")?;
+    let mut progress =
+        crate::progress::Progress::new("USB DFU transfer", Some(data.len() as u64), 0);
+    let state = usb.control_in(0xa1, 5, 0, 0, 1).context("DFU GETSTATE before upload")?;
     ensure!(state.len() == 1, "invalid DFU GETSTATE reply");
     crate::log!(Debug, "dfu", "State before upload: {}", state[0]);
     match state[0] {
@@ -160,14 +127,13 @@ pub fn upload(
     let mut remaining = data.len();
     while let Some((block, bytes)) = packets.next() {
         let offset = data.len() - remaining;
-        usb.control_out(0x21, 1, block, 0, &bytes)
-            .with_context(|| {
-                format!(
-                    "DFU DNLOAD block {block}; offset={offset}/{}; packet={} B",
-                    data.len(),
-                    bytes.len()
-                )
-            })?;
+        usb.control_out(0x21, 1, block, 0, &bytes).with_context(|| {
+            format!(
+                "DFU DNLOAD block {block}; offset={offset}/{}; packet={} B",
+                data.len(),
+                bytes.len()
+            )
+        })?;
         let sent = remaining.min(bytes.len());
         progress.advance(sent as u64);
         remaining -= sent;
@@ -185,12 +151,7 @@ pub fn upload(
     }
     progress.finish();
     if finish {
-        let block_size = if mode == Mode::PortDfu {
-            64
-        } else {
-            BLOCK_SIZE
-        };
-        let block = data.len().div_ceil(block_size) as u16;
+        let block = data.len().div_ceil(block_size(mode)) as u16;
         crate::log!(Debug, "dfu", "Finishing upload: zero-length block {block}");
         usb.control_out(0x21, 1, block, 0, &[])
             .with_context(|| format!("DFU final zero-length DNLOAD block {block}"))?;
@@ -202,11 +163,25 @@ pub fn upload(
     Ok(())
 }
 
+fn upload_recovery(usb: &mut impl RecoveryTransport, data: &[u8]) -> Result<()> {
+    const PACKET_SIZE: usize = 0x8000;
+    let mut progress =
+        crate::progress::Progress::new("USB Recovery transfer", Some(data.len() as u64), 0);
+    usb.control_out(0x41, 0, 0, 0, &[])?;
+    for burst in data.chunks(8 * PACKET_SIZE) {
+        let packets: Vec<_> = burst.chunks(PACKET_SIZE).collect();
+        usb.bulk_out_batch(&packets)?;
+        progress.advance(burst.len() as u64);
+    }
+    if data.len().is_multiple_of(512) {
+        usb.bulk_out(&[])?;
+    }
+    progress.finish();
+    Ok(())
+}
+
 pub fn command(usb: &mut impl RecoveryTransport, command: &str, execute: bool) -> Result<()> {
-    ensure!(
-        !command.contains('\0') && command.len() < 255,
-        "invalid iBoot command"
-    );
+    ensure!(!command.contains('\0') && command.len() < 255, "invalid iBoot command");
     let mut bytes = command.as_bytes().to_vec();
     bytes.push(0);
     usb.control_out(0x40, u8::from(execute), 0, 0, &bytes)
@@ -215,10 +190,7 @@ pub fn command(usb: &mut impl RecoveryTransport, command: &str, execute: bool) -
 
 pub fn getenv(usb: &mut impl RecoveryTransport, name: &str) -> Result<String> {
     ensure!(
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
         "invalid iBoot environment variable name"
     );
     command(usb, &format!("getenv {name}"), false)?;
@@ -234,11 +206,7 @@ pub fn getenv(usb: &mut impl RecoveryTransport, name: &str) -> Result<String> {
 /// Its USB completion alone cannot confirm that the restore service has booted.
 pub fn boot_kernel(usb: &mut impl RecoveryTransport) -> Result<()> {
     if let Err(error) = usb.control_out(0x21, 1, 0, 0, &[]) {
-        crate::log!(
-            Debug,
-            "boot",
-            "Kernel notification failed; sending bootx: {error:#}"
-        );
+        crate::log!(Debug, "boot", "Kernel notification failed; sending bootx: {error:#}");
     }
     crate::log!(Debug, "boot", "Starting kernel with bootx");
     command(usb, "bootx", true)

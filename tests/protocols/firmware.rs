@@ -47,10 +47,7 @@ fn both_updater_formats_validate_the_envelope_before_loading_firmware() {
         for (message_type, expected) in [
             (None, "MessageArgType"),
             (Some(true.into()), "expected plist string"),
-            (
-                Some("OtherMessage".into()),
-                "invalid firmware updater message type",
-            ),
+            (Some("OtherMessage".into()), "invalid firmware updater message type"),
         ] {
             let mut args = arguments.clone();
             let fields = args.as_dictionary_mut().unwrap();
@@ -89,72 +86,32 @@ fn metadata_updater_cannot_contradict_connected_ap_fields() {
         ("ApSecurityMode", false.into()),
     ] {
         let mut args = modern_updater_args("UnknownController");
-        args.as_dictionary_mut()
-            .unwrap()
-            .get_mut("DeviceGeneratedRequest")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(key.into(), value);
+        dictionary_field_mut(&mut args, "DeviceGeneratedRequest").insert(key.into(), value);
         assert!(
             zalivka::firmware::prepare(&mut ipsw, &identity(), &device_info(), &args).is_err(),
             "accepted conflicting {key}"
         );
     }
     let mut args = modern_updater_args("UnknownController");
-    let generated = args
-        .as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedRequest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap();
+    let generated = dictionary_field_mut(&mut args, "DeviceGeneratedRequest");
     generated.insert("ApChipID".into(), "0X8103".into());
     generated.insert("ApBoardID".into(), "0x0A".into());
     let update = zalivka::firmware::prepare(&mut ipsw, &identity(), &device_info(), &args).unwrap();
-    assert_eq!(
-        wire::string(update.request(), &["ApChipID"]).unwrap(),
-        "0X8103"
-    );
-    assert_eq!(
-        wire::string(update.request(), &["ApBoardID"]).unwrap(),
-        "0x0A"
-    );
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedRequest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("ApChipID");
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedTags")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert(
-            "BuildIdentityTags".into(),
-            Value::Array(vec!["ApChipID".into()]),
-        );
+    assert_eq!(wire::string(update.request(), &["ApChipID"]).unwrap(), "0X8103");
+    assert_eq!(wire::string(update.request(), &["ApBoardID"]).unwrap(), "0x0A");
+    dictionary_field_mut(&mut args, "DeviceGeneratedRequest").remove("ApChipID");
+    dictionary_field_mut(&mut args, "DeviceGeneratedTags")
+        .insert("BuildIdentityTags".into(), Value::Array(vec!["ApChipID".into()]));
     let mut id = identity();
     id.value
         .as_dictionary_mut()
         .unwrap()
         .insert("ApChipID".into(), 0xffffu64.into());
     assert!(zalivka::firmware::prepare(&mut ipsw, &id, &device_info(), &args).is_err());
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedRequest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
+    dictionary_field_mut(&mut args, "DeviceGeneratedRequest")
         .insert("ApChipID".into(), "0X8103".into());
     let update = zalivka::firmware::prepare(&mut ipsw, &id, &device_info(), &args).unwrap();
-    assert_eq!(
-        wire::string(update.request(), &["ApChipID"]).unwrap(),
-        "0X8103"
-    );
+    assert_eq!(wire::string(update.request(), &["ApChipID"]).unwrap(), "0X8103");
 }
 
 #[test]
@@ -164,47 +121,20 @@ fn all_updaters_forward_explicit_requests_and_preserve_complete_service_payloads
     device.chip_fuse_mode = Some(1);
     let file = fixture(None, false);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
-    for name in [
-        "SE",
-        "AppleTCON",
-        "PS190",
-        "Rose",
-        "T200",
-        "Centauri",
-        "Cryptex1",
-        "FutureController",
-    ] {
+    for name in test_support::UPDATER_NAMES {
         let mut args = modern_updater_args(name);
-        let fields = args.as_dictionary_mut().unwrap();
-        fields
-            .get_mut("DeviceGeneratedTags")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(
-                "BuildIdentityTags".into(),
-                Value::Array(vec!["UniqueBuildID".into()]),
-            );
-        fields
-            .get_mut("DeviceGeneratedTags")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
-            .insert(
-                "ResponseTags".into(),
-                Value::Array(vec!["Controller,Ticket".into(), "FirmwareData".into()]),
-            );
-        let generated = fields
-            .get_mut("DeviceGeneratedRequest")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap();
+        let tags = dictionary_field_mut(&mut args, "DeviceGeneratedTags");
+        tags.insert("BuildIdentityTags".into(), Value::Array(vec!["UniqueBuildID".into()]));
+        tags.insert(
+            "ResponseTags".into(),
+            Value::Array(vec!["Controller,Ticket".into(), "FirmwareData".into()]),
+        );
+        let generated = dictionary_field_mut(&mut args, "DeviceGeneratedRequest");
         generated.insert("Future,OpaqueParameter".into(), "preserve me".into());
         generated.insert("ApProductionMode".into(), false.into());
-        for payload in [
-            Value::Data(vec![1, 2, 3]),
-            wire::dict([("new payload shape", true.into())]),
-        ] {
+        for payload in
+            [Value::Data(vec![1, 2, 3]), wire::dict([("new payload shape", true.into())])]
+        {
             let update = zalivka::firmware::prepare(&mut ipsw, &id, &device, &args).unwrap();
             let request = wire::dictionary(update.request()).unwrap();
             assert_eq!(
@@ -217,10 +147,7 @@ fn all_updaters_forward_explicit_requests_and_preserve_complete_service_payloads
                 assert_eq!(&request[key], value);
             }
             for absent in ["@BBTicket", "UnrequestedInfo", "RequiresUIDMode"] {
-                assert!(
-                    !request.contains_key(absent),
-                    "{name}: unexpected default {absent}"
-                );
+                assert!(!request.contains_key(absent), "{name}: unexpected default {absent}");
             }
             let response = wire::dict([
                 ("Controller,Ticket", Value::Data(vec![42])),
@@ -241,16 +168,8 @@ fn absent_selected_identity_fields_are_omitted_without_defaults() {
     let file = fixture(None, false);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     let mut args = modern_updater_args("FutureController");
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedTags")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert(
-            "BuildIdentityTags".into(),
-            Value::Array(vec!["MissingTag".into()]),
-        );
+    dictionary_field_mut(&mut args, "DeviceGeneratedTags")
+        .insert("BuildIdentityTags".into(), Value::Array(vec!["MissingTag".into()]));
     let update = zalivka::firmware::prepare(&mut ipsw, &identity(), &device_info(), &args).unwrap();
     assert!(wire::get(update.request(), &["MissingTag"]).is_err());
     for (key, value) in
@@ -265,46 +184,25 @@ fn device_generated_fields_override_selected_identity_fields_without_type_change
     let file = fixture(None, false);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     let mut args = modern_updater_args("UnknownController");
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedRequest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .extend([
-            ("ApSecurityDomain".into(), "0x02".into()),
-            ("UniqueBuildID".into(), Value::Data(vec![0x37; 20])),
-        ]);
+    dictionary_field_mut(&mut args, "DeviceGeneratedRequest").extend([
+        ("ApSecurityDomain".into(), "0x02".into()),
+        ("UniqueBuildID".into(), Value::Data(vec![0x37; 20])),
+    ]);
     let update = zalivka::firmware::prepare(&mut ipsw, &identity(), &device_info(), &args).unwrap();
     assert_eq!(
         wire::get(update.request(), &["ApSecurityDomain"]).unwrap(),
         &Value::String("0x02".into())
     );
-    assert_eq!(
-        wire::get(update.request(), &["UniqueBuildID"])
-            .unwrap()
-            .as_data()
-            .unwrap(),
-        &[0x37; 20]
-    );
+    assert_eq!(data_field(update.request(), &["UniqueBuildID"]), &[0x37; 20]);
     // With the override absent, the selected, existing identity field is copied.
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedRequest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("UniqueBuildID");
+    dictionary_field_mut(&mut args, "DeviceGeneratedRequest").remove("UniqueBuildID");
     let id = identity();
     let update = zalivka::firmware::prepare(&mut ipsw, &id, &device_info(), &args).unwrap();
     assert_eq!(
         wire::get(update.request(), &["UniqueBuildID"]).unwrap(),
         wire::get(&id.value, &["UniqueBuildID"]).unwrap()
     );
-    assert_eq!(
-        wire::number(wire::get(update.request(), &["ApBoardID"]).unwrap()).unwrap(),
-        u64::from(device_info().board_id)
-    );
+    assert_eq!(number_field(update.request(), &["ApBoardID"]), u64::from(device_info().board_id));
 }
 
 #[test]
@@ -312,13 +210,7 @@ fn common_updater_fields_use_actual_hardware_and_fuses_without_ap_ticket_default
     let file = fixture(None, false);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     let mut args = modern_updater_args("UnlistedUpdater");
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedRequest")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("ApChipID");
+    dictionary_field_mut(&mut args, "DeviceGeneratedRequest").remove("ApChipID");
     let mut device = device_info();
     device.chip_id = 0x9912;
     device.board_id = 0x78;
@@ -327,24 +219,14 @@ fn common_updater_fields_use_actual_hardware_and_fuses_without_ap_ticket_default
     for fuse in 0..4 {
         device.chip_fuse_mode = Some(fuse);
         let update = zalivka::firmware::prepare(&mut ipsw, &identity(), &device, &args).unwrap();
+        assert_eq!(number_field(update.request(), &["ApChipID"]), 0x9912);
+        assert_eq!(number_field(update.request(), &["ApBoardID"]), 0x78);
         assert_eq!(
-            wire::number(wire::get(update.request(), &["ApChipID"]).unwrap()).unwrap(),
-            0x9912
-        );
-        assert_eq!(
-            wire::number(wire::get(update.request(), &["ApBoardID"]).unwrap()).unwrap(),
-            0x78
-        );
-        assert_eq!(
-            wire::get(update.request(), &["ApProductionMode"])
-                .unwrap()
-                .as_boolean(),
+            wire::get(update.request(), &["ApProductionMode"]).unwrap().as_boolean(),
             Some(fuse & 2 != 0)
         );
         assert_eq!(
-            wire::get(update.request(), &["ApSecurityMode"])
-                .unwrap()
-                .as_boolean(),
+            wire::get(update.request(), &["ApSecurityMode"]).unwrap().as_boolean(),
             Some(fuse & 1 != 0)
         );
         for absent in ["@ApImg4Ticket", "@BBTicket", "ApNonce", "ApECID"] {
@@ -367,9 +249,7 @@ fn captured_cryptex_request_preserves_optional_absence_and_returns_ticket_withou
     let mut args = wire::get(&message, &["Arguments"]).unwrap().clone();
     let file = fixture(None, false);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let generated = wire::get(&args, &["DeviceGeneratedRequest"])
-        .unwrap()
-        .clone();
+    let generated = wire::get(&args, &["DeviceGeneratedRequest"]).unwrap().clone();
     for name in ["Cryptex1", "UnlistedFutureUpdater"] {
         args.as_dictionary_mut()
             .unwrap()
@@ -397,24 +277,14 @@ fn captured_cryptex_request_preserves_optional_absence_and_returns_ticket_withou
         ] {
             assert!(wire::get(update.request(), &[absent]).is_err());
         }
-        assert_eq!(
-            wire::get(update.request(), &["Cryptex1,Nonce"])
-                .unwrap()
-                .as_data()
-                .unwrap()
-                .len(),
-            32
-        );
+        assert_eq!(data_field(update.request(), &["Cryptex1,Nonce"]).len(), 32);
         let response = wire::dict([("Cryptex1,Ticket", Value::Data(ticket()))]);
         let response = update.finish(response).unwrap();
         let mut bytes = vec![];
         zalivka::firmware::send_response(&mut bytes, response.clone(), &args).unwrap();
         let mut stream = Cursor::new(bytes);
         let frame = wire::receive(&mut stream).unwrap();
-        assert_eq!(
-            wire::get(&frame, &["FirmwareResponseData"]).unwrap(),
-            &response
-        );
+        assert_eq!(wire::get(&frame, &["FirmwareResponseData"]).unwrap(), &response);
         assert!(wire::get(&frame, &["DataSize"]).is_err());
         assert_eq!(stream.position(), stream.get_ref().len() as u64);
     }
@@ -453,17 +323,12 @@ fn requested_tickets_require_nonempty_data_and_structured_firmware_is_preserved(
     ] {
         let update =
             zalivka::firmware::prepare(&mut ipsw, &identity(), &device_info(), &args).unwrap();
-        let error = update
-            .finish(wire::dict([("Controller,Ticket", invalid)]))
-            .unwrap_err();
+        let error = update.finish(wire::dict([("Controller,Ticket", invalid)])).unwrap_err();
         assert!(format!("{error:#}").contains("Controller,Ticket"));
     }
     let response = wire::dict([
         ("Controller,Ticket", Value::Data(vec![42])),
-        (
-            "FirmwareData",
-            wire::dict([("FuturePayload", Value::Data(vec![1]))]),
-        ),
+        ("FirmwareData", wire::dict([("FuturePayload", Value::Data(vec![1]))])),
     ]);
     let update = zalivka::firmware::prepare(&mut ipsw, &identity(), &device_info(), &args).unwrap();
     assert_eq!(update.finish(response.clone()).unwrap(), response);
@@ -497,10 +362,7 @@ fn controller_retry_accepts_only_the_tickets_requested_in_the_current_round() {
         zalivka::firmware::send_response(&mut bytes, response.clone(), args).unwrap();
         let mut input = Cursor::new(bytes);
         let frame = wire::receive(&mut input).unwrap();
-        assert_eq!(
-            wire::get(&frame, &["FirmwareResponseData"]).unwrap(),
-            &response
-        );
+        assert_eq!(wire::get(&frame, &["FirmwareResponseData"]).unwrap(), &response);
         assert_eq!(input.position(), input.get_ref().len() as u64);
         let fields = wire::dictionary(&response).unwrap();
         assert_eq!(fields.contains_key("USBPortController1,Ticket"), round == 0);
@@ -525,12 +387,9 @@ fn controller_retry_still_rejects_missing_or_invalid_active_tickets() {
     let device = DeviceInfo::parse("CPID:6030 BDID:04 ECID:1 CPFM:03", Mode::Dfu).unwrap();
     for controller in 2..=4 {
         let tag = format!("USBPortController{controller},Ticket");
-        for invalid in [
-            None,
-            Some(Value::Data(vec![])),
-            Some(false.into()),
-            Some("not a ticket".into()),
-        ] {
+        for invalid in
+            [None, Some(Value::Data(vec![])), Some(false.into()), Some("not a ticket".into())]
+        {
             let mut response = original.clone();
             let fields = response.as_dictionary_mut().unwrap();
             if let Some(invalid) = invalid {
@@ -548,9 +407,7 @@ fn controller_retry_still_rejects_missing_or_invalid_active_tickets() {
 #[test]
 fn inactive_ticket_flags_allow_omission_but_do_not_allow_invalid_response_envelopes() {
     let mut args = modern_updater_args("FutureController");
-    args.as_dictionary_mut().unwrap()["DeviceGeneratedRequest"]
-        .as_dictionary_mut()
-        .unwrap()
+    dictionary_field_mut(&mut args, "DeviceGeneratedRequest")
         .insert("@Controller,Ticket".into(), false.into());
     let file = fixture(None, false);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
@@ -566,17 +423,10 @@ fn inactive_ticket_flags_allow_omission_but_do_not_allow_invalid_response_envelo
 
 #[test]
 fn ftab_index_preserves_payload_ranges_and_rejects_bad_offsets() {
-    use crate::test_support::Ftab;
-    let mut header = [0; 48];
-    header[..4].copy_from_slice(&1u32.to_le_bytes());
-    header[4..8].fill(255);
-    header[32..36].copy_from_slice(b"rkos");
-    header[36..40].copy_from_slice(b"ftab");
-    let table = Ftab {
-        header,
-        entries: vec![(*b"rkos", vec![1, 2, 3], 0), (*b"rrko", vec![4, 5], 7)],
-    };
-    let bytes = table.encode();
+    let mut bytes =
+        test_support::ftab(b"rkos", &[(*b"rkos", &[1, 2, 3], 0), (*b"rrko", &[4, 5], 7)]);
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    bytes[4..8].fill(255);
     // A streaming reader has the complete index, without the payload bytes.
     assert_eq!(
         zalivka::firmware::payload_ranges(&bytes[..80], bytes.len() as u64).unwrap(),
@@ -602,15 +452,8 @@ fn ftab_index_preserves_payload_ranges_and_rejects_bad_offsets() {
 
 #[test]
 fn container_indexes_must_fit_the_declared_file_even_without_payloads() {
-    use crate::test_support::Ftab;
     use zalivka::firmware::payload_ranges;
-    let mut header = [0; 48];
-    header[36..40].copy_from_slice(b"ftab");
-    let table = Ftab {
-        header,
-        entries: vec![],
-    };
-    let bytes = table.encode();
+    let bytes = test_support::ftab(&[0; 4], &[]);
     assert!(payload_ranges(&bytes, 48).unwrap().is_empty());
     assert!(payload_ranges(&bytes, 47).is_err());
 
@@ -632,26 +475,16 @@ fn container_indexes_must_fit_the_declared_file_even_without_payloads() {
 #[test]
 fn nested_payloads_keep_their_parsed_tags_when_layout_entries_change_order() {
     use zalivka::firmware::payload_ranges;
-    let mut layout = centauri_table(vec![(*b"msww", vec![], 0)]);
-    layout[52..56].copy_from_slice(&640u32.to_le_bytes());
-    layout[56..60].copy_from_slice(&0x20_0000u32.to_le_bytes());
-    let nested = centauri_table(vec![(*b"rkos", vec![1, 2, 3], 0)]);
-    for entries in [
-        vec![(*b"2ftb", layout.clone(), 0), (*b"FIRM", nested.clone(), 0)],
-        vec![(*b"FIRM", nested, 0), (*b"2ftb", layout.clone(), 0)],
-    ] {
-        let nested_index = entries
-            .iter()
-            .position(|entry| entry.0 == *b"FIRM")
-            .unwrap();
+    let layout = centauri_layout();
+    let nested = centauri_table(&[(*b"rkos", &[1, 2, 3], 0)]);
+    let system = (*b"FIRM", nested.as_slice(), 0);
+    let table = (*b"2ftb", layout.as_slice(), 0);
+    for (nested_index, entries) in [[system, table], [table, system]].iter().enumerate() {
         let bytes = centauri_table(entries);
         let mut expected = payload_ranges(&bytes[..80], bytes.len() as u64).unwrap();
         let start = expected[nested_index].start + 64;
         expected.push(start..start + 3);
-        assert_eq!(
-            payload_ranges(&bytes, bytes.len() as u64).unwrap(),
-            expected
-        );
+        assert_eq!(payload_ranges(&bytes, bytes.len() as u64).unwrap(), expected);
     }
 }
 
@@ -659,17 +492,9 @@ fn nested_payloads_keep_their_parsed_tags_when_layout_entries_change_order() {
 fn updater_v2_validates_signing_requests_and_v3_is_a_capability_marker() {
     let file = fixture(None, false);
     let mut state = restore_state(file.path());
-    let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-    let session = Session::new(usb).unwrap();
-    let mut main = session.connect(62078).unwrap();
+    let (session, mut main, output) = mock_restored([]);
     let mut args = modern_updater_args("NewController");
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedTags")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .remove("ResponseTags");
+    dictionary_field_mut(&mut args, "DeviceGeneratedTags").remove("ResponseTags");
     // Neither version may submit an incomplete signing request or send any
     // firmware. The V2 request must reach the same schema validation as V1.
     for kind in ["FirmwareUpdaterData", "FirmwareUpdaterDataV2"] {
@@ -679,10 +504,7 @@ fn updater_v2_validates_signing_requests_and_v3_is_a_capability_marker() {
         assert!(format!("{error:#}").contains("ResponseTags"));
     }
     assert!(mux_output(&output, 62078).get_ref().is_empty());
-    assert!(crate::test_support::boolean(
-        &restore::supported_data_types(),
-        &["FirmwareUpdaterDataV3"]
-    ));
+    assert!(boolean(&restore::supported_data_types(), &["FirmwareUpdaterDataV3"]));
     let message = wire::dict([
         ("DataType", "FirmwareUpdaterDataV3".into()),
         ("Arguments", modern_updater_args("NewController")),
@@ -702,9 +524,7 @@ fn canary_v3_self_test_roundtrips_both_loops_without_tss_or_binary_chunking() {
         for modern in [true, false] {
             let file = fixture(None, false);
             let mut state = restore_state(file.path());
-            let (usb, output) = mock_mux(vec![version_packet(), tcp(62078, 1, 0, 1, 0x12, &[])]);
-            let session = Session::new(usb).unwrap();
-            let mut stream = session.connect(62078).unwrap();
+            let (session, mut stream, output) = mock_restored([]);
             let mut args = wire::dict([
                 ("MessageArgType", "FirmwareResponseData".into()),
                 ("MessageArgUpdaterName", "Canary".into()),
@@ -713,25 +533,16 @@ fn canary_v3_self_test_roundtrips_both_loops_without_tss_or_binary_chunking() {
             ]);
             if modern {
                 args.as_dictionary_mut().unwrap().extend([
-                    (
-                        "DeviceGeneratedRequest".into(),
-                        wire::dict([("QueryLoop0", query.into())]),
-                    ),
+                    ("DeviceGeneratedRequest".into(), wire::dict([("QueryLoop0", query.into())])),
                     (
                         "DeviceGeneratedTags".into(),
                         wire::dict([
-                            (
-                                "BuildIdentityTags",
-                                Value::Array(vec!["TestFirmware".into()]),
-                            ),
+                            ("BuildIdentityTags", Value::Array(vec!["TestFirmware".into()])),
                             (
                                 "ResponseTags",
                                 Value::Array(vec!["Test,Ticket,1".into(), "Test,Ticket,2".into()]),
                             ),
-                            (
-                                "LoopInstance",
-                                if query { "InstanceA" } else { "InstanceB" }.into(),
-                            ),
+                            ("LoopInstance", if query { "InstanceA" } else { "InstanceB" }.into()),
                         ]),
                     ),
                 ]);
@@ -740,32 +551,17 @@ fn canary_v3_self_test_roundtrips_both_loops_without_tss_or_binary_chunking() {
                 .serve(
                     &session,
                     &mut stream,
-                    &wire::dict([
-                        ("DataType", "FirmwareUpdaterData".into()),
-                        ("Arguments", args),
-                    ]),
+                    &wire::dict([("DataType", "FirmwareUpdaterData".into()), ("Arguments", args)]),
                 )
                 .unwrap();
             let mut wire_data = mux_output(&output, 62078);
             let response = wire::receive(&mut wire_data).unwrap();
             let test = [if query { 1 } else { 2 }; 4];
             assert_eq!(
-                wire::get(
-                    &response,
-                    &["FirmwareResponseData", "Test,Ticket,1", "Test,Ticket,1"]
-                )
-                .unwrap()
-                .as_data()
-                .unwrap(),
+                data_field(&response, &["FirmwareResponseData", "Test,Ticket,1", "Test,Ticket,1"]),
                 test
             );
-            assert_eq!(
-                wire::get(&response, &["FirmwareResponseData", "Test,Ticket,2"])
-                    .unwrap()
-                    .as_data()
-                    .unwrap(),
-                test
-            );
+            assert_eq!(data_field(&response, &["FirmwareResponseData", "Test,Ticket,2"]), test);
             for name in ["FirmwareEntry1", "FirmwareEntry2"] {
                 assert_eq!(
                     wire::string(&response, &["FirmwareResponseData", "FirmwareData", name])
@@ -780,19 +576,13 @@ fn canary_v3_self_test_roundtrips_both_loops_without_tss_or_binary_chunking() {
 
 #[test]
 fn canary_cannot_return_test_tickets_under_production_tag_names() {
-    let mut args = updater_args(
-        "Canary",
-        wire::dict([("QueryLoop0", true.into())]),
-        &["ApImg4Ticket"],
-    );
+    let mut args =
+        updater_args("Canary", wire::dict([("QueryLoop0", true.into())]), &["ApImg4Ticket"]);
     assert!(zalivka::firmware::canary_response(&args).is_err());
+    args.as_dictionary_mut().unwrap().remove("DeviceGeneratedTags");
     args.as_dictionary_mut()
         .unwrap()
-        .remove("DeviceGeneratedTags");
-    args.as_dictionary_mut().unwrap().insert(
-        "DeviceGeneratedRequest".into(),
-        wire::dict([("QueryLoop0", false.into())]),
-    );
+        .insert("DeviceGeneratedRequest".into(), wire::dict([("QueryLoop0", false.into())]));
     assert!(zalivka::firmware::canary_response(&args).is_err());
     args.as_dictionary_mut().unwrap().insert(
         "DeviceGeneratedRequest".into(),
@@ -803,10 +593,8 @@ fn canary_cannot_return_test_tickets_under_production_tag_names() {
 
 #[test]
 fn centauri_layout_index_is_hashable_without_treating_device_addresses_as_file_offsets() {
-    let mut layout = centauri_table(vec![(*b"msww", vec![], 0)]);
-    layout[52..56].copy_from_slice(&640u32.to_le_bytes());
-    layout[56..60].copy_from_slice(&0x20_0000u32.to_le_bytes());
-    let original = centauri_table(vec![(*b"rkos", vec![1, 2, 3], 0), (*b"2ftb", layout, 0)]);
+    let layout = centauri_layout();
+    let original = centauri_table(&[(*b"rkos", &[1, 2, 3], 0), (*b"2ftb", &layout, 0)]);
     let ranges = zalivka::firmware::payload_ranges(&original, original.len() as u64).unwrap();
     assert_eq!(ranges.len(), 2);
     let firmware = &original[ranges[0].start as usize..ranges[0].end as usize];
@@ -814,14 +602,36 @@ fn centauri_layout_index_is_hashable_without_treating_device_addresses_as_file_o
     // Exercise the same component digest path used with the actual IPSW.
     let mut id = identity();
     let mut entry = component_entry("centauri.bin", &original);
-    entry.as_dictionary_mut().unwrap().insert(
-        "Digest".into(),
-        Value::Data(Sha384::digest(firmware).to_vec()),
-    );
+    entry
+        .as_dictionary_mut()
+        .unwrap()
+        .insert("Digest".into(), Value::Data(Sha384::digest(firmware).to_vec()));
     manifest_mut(&mut id).insert("Wireless1,RTKitOS".into(), entry);
     let file = fixture_files(Some(id.clone()), false, &[("centauri.bin", &original)]);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     assert_eq!(ipsw.component(&id, "Wireless1,RTKitOS").unwrap(), original);
+}
+
+#[track_caller]
+fn assert_firmware_chunks(bytes: Vec<u8>, ticket: &str, expected: &[u8], limit: usize) {
+    let mut stream = Cursor::new(bytes);
+    let header = wire::receive(&mut stream).unwrap();
+    assert_eq!(number_field(&header, &["DataSize"]), expected.len() as u64);
+    assert_eq!(data_field(&header, &["FirmwareResponseData", ticket]), &[42]);
+    assert!(wire::get(&header, &["FirmwareResponseData", "FirmwareData"]).is_err());
+    let mut received = vec![];
+    loop {
+        let frame = wire::receive(&mut stream).unwrap();
+        let data = data_field(&frame, &["FirmwareResponseData"]);
+        if boolean(&frame, &["DataDone"]) {
+            assert!(data.is_empty());
+            break;
+        }
+        assert!(!data.is_empty() && data.len() <= limit);
+        received.extend_from_slice(data);
+    }
+    assert_eq!(received, expected);
+    assert_eq!(stream.position(), stream.get_ref().len() as u64);
 }
 
 #[test]
@@ -839,36 +649,12 @@ fn firmware_chunk_stream_sends_tickets_size_bounded_chunks_and_an_explicit_end()
             &wire::dict([("DataChunkSize", requested.into())]),
         )
         .unwrap();
-        let mut stream = Cursor::new(bytes);
-        let header = wire::receive(&mut stream).unwrap();
-        assert_eq!(
-            wire::number(wire::get(&header, &["DataSize"]).unwrap()).unwrap(),
-            payload.len() as u64
+        assert_firmware_chunks(
+            bytes,
+            "Controller,Ticket",
+            &payload,
+            requested.min(262144) as usize,
         );
-        assert_eq!(
-            wire::get(&header, &["FirmwareResponseData", "Controller,Ticket"])
-                .unwrap()
-                .as_data()
-                .unwrap(),
-            &[42]
-        );
-        assert!(wire::get(&header, &["FirmwareResponseData", "FirmwareData"]).is_err());
-        let mut received = vec![];
-        loop {
-            let frame = wire::receive(&mut stream).unwrap();
-            let data = wire::get(&frame, &["FirmwareResponseData"])
-                .unwrap()
-                .as_data()
-                .unwrap();
-            if crate::test_support::boolean(&frame, &["DataDone"]) {
-                assert!(data.is_empty());
-                break;
-            }
-            assert!(!data.is_empty() && data.len() <= requested.min(262144) as usize);
-            received.extend_from_slice(data);
-        }
-        assert_eq!(received, payload);
-        assert_eq!(stream.position(), stream.get_ref().len() as u64);
     }
 }
 
@@ -882,10 +668,7 @@ fn firmware_chunk_compatibility_covers_legacy_structured_and_empty_payloads() {
         ] {
             let mut response = wire::dict([("Controller,Ticket", Value::Data(vec![42]))]);
             if let Some(data) = data.clone() {
-                response
-                    .as_dictionary_mut()
-                    .unwrap()
-                    .insert("FirmwareData".into(), data);
+                response.as_dictionary_mut().unwrap().insert("FirmwareData".into(), data);
             }
             let args = wire::dict(size.map(|n| ("DataChunkSize", (n as u64).into())));
             let mut bytes = vec![];
@@ -895,11 +678,7 @@ fn firmware_chunk_compatibility_covers_legacy_structured_and_empty_payloads() {
             }
             let mut stream = Cursor::new(bytes);
             assert_eq!(
-                wire::get(
-                    &wire::receive(&mut stream).unwrap(),
-                    &["FirmwareResponseData"]
-                )
-                .unwrap(),
+                wire::get(&wire::receive(&mut stream).unwrap(), &["FirmwareResponseData"]).unwrap(),
                 &response
             );
             assert_eq!(stream.position(), stream.get_ref().len() as u64);
@@ -918,10 +697,7 @@ fn firmware_chunk_compatibility_covers_legacy_structured_and_empty_payloads() {
             .unwrap(),
         0
     );
-    assert!(crate::test_support::boolean(
-        &wire::receive(&mut stream).unwrap(),
-        &["DataDone"]
-    ));
+    assert!(boolean(&wire::receive(&mut stream).unwrap(), &["DataDone"]));
     assert_eq!(stream.position(), stream.get_ref().len() as u64);
     for invalid in [Value::Boolean(true), (-1i64).into(), "invalid".into()] {
         let mut bytes = vec![];
@@ -956,10 +732,7 @@ fn firmware_chunk_failure_does_not_emit_a_successful_end_marker() {
             Ok(())
         }
     }
-    let mut out = FailedWriter {
-        bytes: vec![],
-        frames_left: 2,
-    }; // Header and first chunk, independent of write boundaries.
+    let mut out = FailedWriter { bytes: vec![], frames_left: 2 }; // Header and first chunk, independent of write boundaries.
     assert!(
         zalivka::firmware::send_response(
             &mut out,
@@ -971,13 +744,10 @@ fn firmware_chunk_failure_does_not_emit_a_successful_end_marker() {
     let mut stream = Cursor::new(out.bytes);
     assert!(wire::get(&wire::receive(&mut stream).unwrap(), &["DataSize"]).is_ok());
     assert_eq!(
-        wire::get(
-            &wire::receive(&mut stream).unwrap(),
-            &["FirmwareResponseData"]
-        )
-        .unwrap()
-        .as_data()
-        .unwrap(),
+        wire::get(&wire::receive(&mut stream).unwrap(), &["FirmwareResponseData"])
+            .unwrap()
+            .as_data()
+            .unwrap(),
         &[1]
     );
     assert_eq!(stream.position(), stream.get_ref().len() as u64);
@@ -988,10 +758,7 @@ fn updater_args(name: &str, info: Value, tags: &[&str]) -> Value {
         ("MessageArgType", "FirmwareResponseData".into()),
         ("MessageArgUpdaterName", name.into()),
         ("MessageArgInfo", info),
-        (
-            "DeviceGeneratedRequest",
-            wire::dict([("@Test,Ticket", true.into())]),
-        ),
+        ("DeviceGeneratedRequest", wire::dict([("@Test,Ticket", true.into())])),
         (
             "DeviceGeneratedTags",
             wire::dict([(
@@ -1020,20 +787,14 @@ fn modern_updater_args(name: &str) -> Value {
             ("ApChipID", u64::from(device_info().chip_id).into()),
         ]),
     );
-    args.as_dictionary_mut()
-        .unwrap()
-        .get_mut("DeviceGeneratedTags")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert(
-            "BuildIdentityTags".into(),
-            Value::Array(vec![
-                "UniqueBuildID".into(),
-                "ApSecurityDomain".into(),
-                "RequiresUIDMode".into(),
-            ]),
-        );
+    dictionary_field_mut(&mut args, "DeviceGeneratedTags").insert(
+        "BuildIdentityTags".into(),
+        Value::Array(vec![
+            "UniqueBuildID".into(),
+            "ApSecurityDomain".into(),
+            "RequiresUIDMode".into(),
+        ]),
+    );
     args
 }
 
@@ -1042,10 +803,7 @@ fn namespace_bundle(namespace: &str) -> (Identity, Value, Vec<u8>) {
     let digest = sha2::Sha256::digest(&payload).to_vec();
     let bundle = wire::xml(&wire::dict([(
         "arbitrary wrapper",
-        wire::dict([
-            ("Payload", Value::Data(payload)),
-            ("Digest", Value::Data(digest.clone())),
-        ]),
+        wire::dict([("Payload", Value::Data(payload)), ("Digest", Value::Data(digest.clone()))]),
     )]))
     .unwrap();
     let mut id = identity();
@@ -1057,10 +815,7 @@ fn namespace_bundle(namespace: &str) -> (Identity, Value, Vec<u8>) {
         format!("{namespace},ArbitraryComponent"),
         wire::dict([
             ("Digest", Value::Data(digest)),
-            (
-                "Info",
-                wire::dict([("Path", "arbitrary/path.plist".into())]),
-            ),
+            ("Info", wire::dict([("Path", "arbitrary/path.plist".into())])),
         ]),
     );
     let args = wire::dict([
@@ -1072,14 +827,8 @@ fn namespace_bundle(namespace: &str) -> (Identity, Value, Vec<u8>) {
                 (format!("{namespace},ProductionMode"), false.into()),
                 (format!("{namespace},SecurityDomain"), 1u64.into()),
                 (format!("{namespace},ECID"), Value::Data(vec![0x32; 16])),
-                (
-                    format!("{namespace},UpdateNonce"),
-                    Value::Data(vec![0x57; 32]),
-                ),
-                (
-                    format!("{namespace},FutureParameter"),
-                    "forward unchanged".into(),
-                ),
+                (format!("{namespace},UpdateNonce"), Value::Data(vec![0x57; 32])),
+                (format!("{namespace},FutureParameter"), "forward unchanged".into()),
             ]),
         ),
     ]);
@@ -1090,11 +839,7 @@ fn namespace_bundle(namespace: &str) -> (Identity, Value, Vec<u8>) {
 fn namespace_bundles_bind_metadata_and_stream_original_bytes_without_updater_names() {
     for namespace in ["Baobab", "UnlistedNamespace"] {
         let (id, args, bundle) = namespace_bundle(namespace);
-        let file = fixture_files(
-            Some(id.clone()),
-            false,
-            &[("arbitrary/path.plist", &bundle)],
-        );
+        let file = fixture_files(Some(id.clone()), false, &[("arbitrary/path.plist", &bundle)]);
         let mut ipsw = Ipsw::open(file.path()).unwrap();
         assert!(ipsw.verify_all_with_options(&Default::default()).is_ok());
         for name in [None, Some("AppleTCON"), Some("UnknownUpdater")] {
@@ -1106,29 +851,17 @@ fn namespace_bundles_bind_metadata_and_stream_original_bytes_without_updater_nam
             }
             let update = zalivka::firmware::prepare(&mut ipsw, &id, &device_info(), &args).unwrap();
             let request = wire::dictionary(update.request()).unwrap();
-            assert!(crate::test_support::boolean(
-                update.request(),
-                &[&format!("@{namespace},Ticket")]
-            ));
-            assert!(crate::test_support::boolean(
-                update.request(),
-                &["@BBTicket"]
-            ));
+            assert!(boolean(update.request(), &[&format!("@{namespace},Ticket")]));
+            assert!(boolean(update.request(), &["@BBTicket"]));
             assert_eq!(request[&format!("{namespace},BoardID")], 7u64.into());
             for (key, value) in
                 wire::dictionary(wire::get(&args, &["MessageArgInfo"]).unwrap()).unwrap()
             {
                 assert_eq!(&request[key], value);
             }
-            let entry = wire::get(
-                update.request(),
-                &[&format!("{namespace},ArbitraryComponent")],
-            )
-            .unwrap();
-            assert_eq!(
-                wire::get(entry, &["EPRO"]).unwrap().as_boolean(),
-                Some(false)
-            );
+            let entry =
+                wire::get(update.request(), &[&format!("{namespace},ArbitraryComponent")]).unwrap();
+            assert_eq!(wire::get(entry, &["EPRO"]).unwrap().as_boolean(), Some(false));
             assert!(wire::get(entry, &["Info"]).is_err());
             let ticket = format!("{namespace},Ticket");
             let response = update
@@ -1136,35 +869,7 @@ fn namespace_bundles_bind_metadata_and_stream_original_bytes_without_updater_nam
                 .unwrap();
             let mut bytes = vec![];
             zalivka::firmware::send_response(&mut bytes, response, &args).unwrap();
-            let mut stream = Cursor::new(bytes);
-            let header = wire::receive(&mut stream).unwrap();
-            assert_eq!(
-                wire::get(&header, &["FirmwareResponseData", &ticket])
-                    .unwrap()
-                    .as_data()
-                    .unwrap(),
-                &[42]
-            );
-            assert_eq!(
-                wire::number(wire::get(&header, &["DataSize"]).unwrap()).unwrap(),
-                bundle.len() as u64
-            );
-            let mut received = vec![];
-            loop {
-                let frame = wire::receive(&mut stream).unwrap();
-                let data = wire::get(&frame, &["FirmwareResponseData"])
-                    .unwrap()
-                    .as_data()
-                    .unwrap();
-                assert!(data.len() <= 131072);
-                received.extend_from_slice(data);
-                if crate::test_support::boolean(&frame, &["DataDone"]) {
-                    assert!(data.is_empty());
-                    break;
-                }
-            }
-            assert_eq!(received, bundle);
-            assert_eq!(stream.position(), stream.get_ref().len() as u64);
+            assert_firmware_chunks(bytes, &ticket, &bundle, 131072);
         }
     }
 }
@@ -1172,11 +877,7 @@ fn namespace_bundles_bind_metadata_and_stream_original_bytes_without_updater_nam
 #[test]
 fn namespace_inference_refuses_missing_conflicting_ambiguous_or_partial_metadata() {
     let (id, args, bundle) = namespace_bundle("New");
-    let file = fixture_files(
-        Some(id.clone()),
-        false,
-        &[("arbitrary/path.plist", &bundle)],
-    );
+    let file = fixture_files(Some(id.clone()), false, &[("arbitrary/path.plist", &bundle)]);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     for case in 0..11 {
         let mut id = id.clone();
@@ -1264,20 +965,13 @@ fn namespace_inference_refuses_missing_conflicting_ambiguous_or_partial_metadata
 #[test]
 fn namespace_payloads_require_a_valid_ticket_and_verified_bundle() {
     let (id, args, bundle) = namespace_bundle("New");
-    let file = fixture_files(
-        Some(id.clone()),
-        false,
-        &[("arbitrary/path.plist", &bundle)],
-    );
+    let file = fixture_files(Some(id.clone()), false, &[("arbitrary/path.plist", &bundle)]);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     for response in [
         wire::dict([] as [(&str, Value); 0]),
         wire::dict([("New,Ticket", Value::Data(vec![]))]),
         wire::dict([("New,Ticket", true.into())]),
-        wire::dict([
-            ("New,Ticket", Value::Data(vec![42])),
-            ("FirmwareData", Value::Data(vec![1])),
-        ]),
+        wire::dict([("New,Ticket", Value::Data(vec![42])), ("FirmwareData", Value::Data(vec![1]))]),
     ] {
         assert!(
             zalivka::firmware::prepare(&mut ipsw, &id, &device_info(), &args)
@@ -1310,10 +1004,7 @@ fn namespace_payloads_require_a_valid_ticket_and_verified_bundle() {
         .unwrap()
         .as_dictionary_mut()
         .unwrap()
-        .insert(
-            "Digest".into(),
-            Value::Data(sha2::Sha256::digest(b"raw").to_vec()),
-        );
+        .insert("Digest".into(), Value::Data(sha2::Sha256::digest(b"raw").to_vec()));
     let file = fixture_files(Some(id.clone()), false, &[("arbitrary/path.plist", b"raw")]);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     assert!(ipsw.component(&id, "New,ArbitraryComponent").is_ok());
@@ -1332,15 +1023,8 @@ fn namespace_bundle_integrity_checks_agree_even_when_the_outer_hash_is_valid() {
     manifest_mut(&mut id)["New,ArbitraryComponent"]
         .as_dictionary_mut()
         .unwrap()
-        .insert(
-            "Digest".into(),
-            Value::Data(sha2::Sha256::digest(&corrupt).to_vec()),
-        );
-    let file = fixture_files(
-        Some(id.clone()),
-        false,
-        &[("arbitrary/path.plist", &corrupt)],
-    );
+        .insert("Digest".into(), Value::Data(sha2::Sha256::digest(&corrupt).to_vec()));
+    let file = fixture_files(Some(id.clone()), false, &[("arbitrary/path.plist", &corrupt)]);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     assert!(ipsw.component(&id, "New,ArbitraryComponent").is_err());
     assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
@@ -1353,15 +1037,8 @@ fn namespace_bundle_limit_is_checked_before_reading_and_raw_manifest_hashes_are_
     manifest_mut(&mut id)["New,ArbitraryComponent"]
         .as_dictionary_mut()
         .unwrap()
-        .insert(
-            "Digest".into(),
-            Value::Data(sha2::Sha256::digest(&bundle).to_vec()),
-        );
-    let file = fixture_files(
-        Some(id.clone()),
-        false,
-        &[("arbitrary/path.plist", &bundle)],
-    );
+        .insert("Digest".into(), Value::Data(sha2::Sha256::digest(&bundle).to_vec()));
+    let file = fixture_files(Some(id.clone()), false, &[("arbitrary/path.plist", &bundle)]);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
     assert!(zalivka::firmware::prepare(&mut ipsw, &id, &device_info(), &args).is_ok());
     assert!(ipsw.component(&id, "New,ArbitraryComponent").is_ok());
@@ -1377,9 +1054,7 @@ fn namespace_bundle_limit_is_checked_before_reading_and_raw_manifest_hashes_are_
     );
     drop(oversized);
     let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let error = ipsw
-        .verify_all_with_options(&Default::default())
-        .unwrap_err();
+    let error = ipsw.verify_all_with_options(&Default::default()).unwrap_err();
     assert!(format!("{error:#}").contains("exceeds memory limit"));
     let error = zalivka::firmware::prepare(&mut ipsw, &id, &device_info(), &args)
         .err()
@@ -1387,13 +1062,18 @@ fn namespace_bundle_limit_is_checked_before_reading_and_raw_manifest_hashes_are_
     assert!(format!("{error:#}").contains("exceeds memory limit"));
 }
 
-fn centauri_table(entries: Vec<([u8; 4], Vec<u8>, u32)>) -> Vec<u8> {
-    let mut header = [0; 48];
-    header[..4].copy_from_slice(&0x1a00_0000u32.to_le_bytes());
-    header[4..8].fill(255);
-    header[32..36].copy_from_slice(b"rkos");
-    header[36..40].copy_from_slice(b"ftab");
-    crate::test_support::Ftab { header, entries }.encode()
+fn centauri_table(entries: &[([u8; 4], &[u8], u32)]) -> Vec<u8> {
+    let mut bytes = test_support::ftab(b"rkos", entries);
+    bytes[..4].copy_from_slice(&0x1a00_0000u32.to_le_bytes());
+    bytes[4..8].fill(255);
+    bytes
+}
+
+fn centauri_layout() -> Vec<u8> {
+    let mut layout = centauri_table(&[(*b"msww", &[], 0)]);
+    layout[52..56].copy_from_slice(&640u32.to_le_bytes());
+    layout[56..60].copy_from_slice(&0x20_0000u32.to_le_bytes());
+    layout
 }
 
 #[test]
@@ -1401,16 +1081,10 @@ fn canary_rejects_duplicate_firmware_data_response_tags() {
     let mut args = updater_args(
         "Canary",
         wire::dict([("QueryLoop0", true.into())]),
-        &[
-            "Test,Ticket,1",
-            "Test,Ticket,2",
-            "FirmwareData",
-            "FirmwareData",
-        ],
+        &["Test,Ticket,1", "Test,Ticket,2", "FirmwareData", "FirmwareData"],
     );
-    args.as_dictionary_mut().unwrap().insert(
-        "DeviceGeneratedRequest".into(),
-        wire::dict([("QueryLoop0", true.into())]),
-    );
+    args.as_dictionary_mut()
+        .unwrap()
+        .insert("DeviceGeneratedRequest".into(), wire::dict([("QueryLoop0", true.into())]));
     assert!(zalivka::firmware::canary_response(&args).is_err());
 }

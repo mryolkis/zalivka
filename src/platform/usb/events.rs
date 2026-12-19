@@ -19,11 +19,7 @@ impl DeviceEvents {
         Self(
             nusb::watch_devices()
                 .inspect_err(|error| {
-                    crate::log!(
-                        Warning,
-                        "usb:watch",
-                        "USB notifications unavailable: {error:#}"
-                    );
+                    crate::log!(Warning, "usb:watch", "USB notifications unavailable: {error:#}");
                 })
                 .ok(),
         )
@@ -35,9 +31,7 @@ impl DeviceEvents {
 
     /// Drain queued notifications and wake the caller when another one arrives.
     pub fn poll(&mut self, waker: &Waker) -> bool {
-        self.0
-            .as_mut()
-            .is_some_and(|watch| poll_changes(watch, waker))
+        self.0.as_mut().is_some_and(|watch| poll_changes(watch, waker))
     }
 
     /// Wait for a change or the retry timeout, tolerating spurious wakeups.

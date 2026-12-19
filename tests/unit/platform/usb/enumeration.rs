@@ -2,17 +2,16 @@ use super::*;
 
 #[test]
 fn target_selection_skips_unreadable_neighbours_and_cached_other_ecids() {
-    let selected = find_ecid(
-        42,
-        [(Some(7), 0), (None, 1), (None, 2), (None, 3)].into_iter(),
-        |candidate| match candidate {
-            0 => panic!("known unrelated devices must not be opened"),
-            1 => anyhow::bail!("neighbour disconnected"),
-            2 => Ok((13, "another device")),
-            _ => Ok((42, "target")),
-        },
-    )
-    .unwrap();
+    let selected =
+        find_ecid(42, [(Some(7), 0), (None, 1), (None, 2), (None, 3)].into_iter(), |candidate| {
+            match candidate {
+                0 => panic!("known unrelated devices must not be opened"),
+                1 => anyhow::bail!("neighbour disconnected"),
+                2 => Ok((13, "another device")),
+                _ => Ok((42, "target")),
+            }
+        })
+        .unwrap();
     assert_eq!(selected, "target");
 }
 

@@ -42,10 +42,7 @@ fn run_setup(command: &mut Command) -> Result<()> {
         Some(127) => bail!(
             "Could not obtain administrator authorization. Check that a Polkit authentication agent is running in your desktop session"
         ),
-        _ => bail!(
-            "Linux USB setup failed ({}); see the journal for details",
-            output.status
-        ),
+        _ => bail!("Linux USB setup failed ({}); see the journal for details", output.status),
     }
 }
 
@@ -91,8 +88,7 @@ fn install_with(path: &Path, reload: &mut Command) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(directory)
             .context("writing udev rule (requires root)")?;
         file.write_all(UDEV_RULES.as_bytes())?;
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.as_file().set_permissions(std::fs::Permissions::from_mode(0o644))?;
         if replace {
             file.persist(path).context("upgrading bundled udev rule")?;
         } else {

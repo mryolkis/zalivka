@@ -1,19 +1,21 @@
 use super::*;
+use crate::test_support::number_field;
 use std::{os::unix::net::UnixListener, sync::mpsc, thread};
+use tempfile::TempDir;
 
-fn listener() -> (tempfile::TempDir, UnixListener) {
+fn socket_path(dir: &TempDir) -> PathBuf {
+    dir.path().join("usbmuxd")
+}
+
+fn listener() -> (TempDir, UnixListener) {
     let dir = tempfile::tempdir().unwrap();
-    let listener = UnixListener::bind(dir.path().join("usbmuxd")).unwrap();
+    let listener = UnixListener::bind(socket_path(&dir)).unwrap();
     (dir, listener)
 }
 
 fn read_request(socket: &mut UnixStream, kind: &str) -> Value {
-    socket
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    socket
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut header = [0; 16];
     socket.read_exact(&mut header).unwrap();
     assert_eq!(&header[4..], &[1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0]);
@@ -40,10 +42,7 @@ fn packet(value: Value) -> Vec<u8> {
 }
 
 fn result(code: u64) -> Vec<u8> {
-    packet(wire::dict([
-        ("MessageType", "Result".into()),
-        ("Number", code.into()),
-    ]))
+    packet(wire::dict([("MessageType", "Result".into()), ("Number", code.into())]))
 }
 
 fn devices(ids: &[(u32, &str)]) -> Vec<u8> {
@@ -62,16 +61,12 @@ fn devices(ids: &[(u32, &str)]) -> Vec<u8> {
     )]))
 }
 
-fn session(path: &Path) -> Session {
-    Session(Arc::new(Shared {
-        path: path.to_owned(),
-        device_id: 42,
-        cancelled: AtomicBool::new(false),
-    }))
+fn session(dir: &TempDir) -> Session {
+    Session::new(&socket_path(dir), 42)
 }
 
-fn facade(session: &Session) -> crate::mux::Session {
-    crate::mux::Session::from_system(session.clone())
+fn facade(dir: &TempDir) -> crate::mux::Session {
+    crate::mux::Session::from_system(session(dir))
 }
 
 #[test]
@@ -84,16 +79,10 @@ fn lists_only_usb_devices_and_reports_missing_daemon() {
             .write_all(&devices(&[(42, "USB"), (99, "Network"), (43, "USB")]))
             .unwrap();
     });
-    let sessions = candidates_at(&dir.path().join("usbmuxd")).unwrap();
-    assert_eq!(
-        sessions.iter().map(|s| s.0.device_id).collect::<Vec<_>>(),
-        [42, 43]
-    );
+    let sessions = candidates_at(&socket_path(&dir)).unwrap();
+    assert_eq!(sessions.iter().map(|s| s.0.device_id).collect::<Vec<_>>(), [42, 43]);
     server.join().unwrap();
-    let error = format!(
-        "{:#}",
-        candidates_at(&dir.path().join("missing")).err().unwrap()
-    );
+    let error = format!("{:#}", candidates_at(&dir.path().join("missing")).err().unwrap());
     assert!(error.contains("system usbmuxd"));
     assert!(error.contains("check service and USB rules"));
 }
@@ -104,14 +93,8 @@ fn connect_preserves_coalesced_service_bytes_and_independent_channels() {
     let server = thread::spawn(move || {
         let (mut main, _) = listener.accept().unwrap();
         let request = read_request(&mut main, "Connect");
-        assert_eq!(
-            wire::number(wire::get(&request, &["DeviceID"]).unwrap()).unwrap(),
-            42
-        );
-        assert_eq!(
-            wire::number(wire::get(&request, &["PortNumber"]).unwrap()).unwrap(),
-            u64::from(62078u16.to_be())
-        );
+        assert_eq!(number_field(&request, &["DeviceID"]), 42);
+        assert_eq!(number_field(&request, &["PortNumber"]), u64::from(62078u16.to_be()));
         let mut reply = result(0);
         reply.extend(b"restored");
         // Fragment the header; coalesce its final bytes with the service data.
@@ -119,10 +102,7 @@ fn connect_preserves_coalesced_service_bytes_and_independent_channels() {
         main.write_all(&reply[7..]).unwrap();
         let (mut data, _) = listener.accept().unwrap();
         let request = read_request(&mut data, "Connect");
-        assert_eq!(
-            wire::number(wire::get(&request, &["PortNumber"]).unwrap()).unwrap(),
-            u64::from(12345u16.to_be())
-        );
+        assert_eq!(number_field(&request, &["PortNumber"]), u64::from(12345u16.to_be()));
         data.write_all(&result(0)).unwrap();
         let mut bytes = [0; 7];
         data.read_exact(&mut bytes).unwrap();
@@ -132,7 +112,7 @@ fn connect_preserves_coalesced_service_bytes_and_independent_channels() {
         main.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"done");
     });
-    let session = facade(&session(&dir.path().join("usbmuxd")));
+    let session = facade(&dir);
     let mut main = session.connect(62078).unwrap();
     let mut data = session.connect(12345).unwrap();
     let mut bytes = [0; 8];
@@ -144,6 +124,7 @@ fn connect_preserves_coalesced_service_bytes_and_independent_channels() {
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
+    assert!(data.has_pending_input().unwrap());
     // Pending AEA input interrupts a write without consuming it or sending bytes.
     assert_eq!(data.write_until_input(b"must-not-send").unwrap(), None);
     let mut bytes = [0; 11];
@@ -163,18 +144,10 @@ fn retries_service_refusal_but_reports_other_daemon_results() {
             socket.write_all(&result(code)).unwrap();
         }
     });
-    let session = facade(&session(&dir.path().join("usbmuxd")));
-    session
-        .connect_retry(12345, Duration::from_secs(3))
-        .unwrap();
-    let error = session
-        .connect_retry(12345, Duration::from_secs(3))
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::NotFound
-    );
+    let session = facade(&dir);
+    session.connect_retry(12345, Duration::from_secs(3)).unwrap();
+    let error = session.connect_retry(12345, Duration::from_secs(3)).err().unwrap();
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::NotFound);
     server.join().unwrap();
 }
 
@@ -196,11 +169,7 @@ fn rejects_malformed_daemon_frames_before_entering_service_mode() {
             }
             socket.write_all(&reply).unwrap();
         });
-        assert!(
-            facade(&session(&dir.path().join("usbmuxd")))
-                .connect(12345)
-                .is_err()
-        );
+        assert!(facade(&dir).connect(12345).is_err());
         server.join().unwrap();
     }
 }
@@ -221,37 +190,22 @@ fn read_timeout_can_resume_and_cancel_wakes_all_service_readers() {
         ready_tx.send(()).unwrap();
         stop_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     });
-    let session = facade(&session(&dir.path().join("usbmuxd")));
+    let session = facade(&dir);
     let mut a = session.connect(12345).unwrap();
     let mut b = session.connect(23456).unwrap();
     ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     a.set_read_timeout(Duration::from_millis(10));
-    assert_eq!(
-        a.read(&mut [0]).unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
+    assert_eq!(a.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::TimedOut);
     a.set_read_timeout(Duration::from_secs(300));
     assert_eq!(a.read_timeout(), Duration::from_secs(300));
     let reader_a = thread::spawn(move || a.read(&mut [0]));
     let reader_b = thread::spawn(move || b.read(&mut [0]));
     let started = Instant::now();
     session.cancel();
-    assert!(
-        reader_a
-            .join()
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("cancelled")
-    );
-    assert!(
-        reader_b
-            .join()
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("cancelled")
-    );
+    for reader in [reader_a, reader_b] {
+        let error = reader.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    }
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(session.connect(34567).is_err());
     stop_tx.send(()).unwrap();
@@ -272,7 +226,7 @@ fn service_eof_and_daemon_outage_do_not_confirm_device_removal() {
             socket.write_all(&devices(ids)).unwrap();
         }
     });
-    let session = facade(&session(&dir.path().join("usbmuxd")));
+    let session = facade(&dir);
     let mut stream = session.connect(12345).unwrap();
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     assert_eq!(
@@ -304,10 +258,8 @@ fn pending_key_request_interrupts_a_full_socket_and_cancel_wakes_blocked_writer(
         socket.write_all(b"K").unwrap();
         stop_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     });
-    let session = session(&dir.path().join("usbmuxd"));
-    let mut stream = session
-        .connect(12345, Instant::now() + Duration::from_secs(3))
-        .unwrap();
+    let session = session(&dir);
+    let mut stream = session.connect(12345, Instant::now() + Duration::from_secs(3)).unwrap();
     let bytes = vec![0xa5; 64 * 1024];
     let mut queued = 0;
     loop {
@@ -335,14 +287,7 @@ fn pending_key_request_interrupts_a_full_socket_and_cancel_wakes_blocked_writer(
     let writer = thread::spawn(move || stream.write_all(b"blocked"));
     let started = Instant::now();
     session.cancel();
-    assert!(
-        writer
-            .join()
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("cancelled")
-    );
+    assert!(writer.join().unwrap().unwrap_err().to_string().contains("cancelled"));
     assert!(started.elapsed() < Duration::from_secs(1));
     stop_tx.send(()).unwrap();
     server.join().unwrap();
@@ -359,7 +304,7 @@ fn cancel_interrupts_an_unanswered_connect_request() {
         ready_tx.send(()).unwrap();
         stop_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     });
-    let session = facade(&session(&dir.path().join("usbmuxd")));
+    let session = facade(&dir);
     let worker_session = session.clone();
     let worker = thread::spawn(move || worker_session.connect(12345).err().unwrap());
     ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -373,18 +318,18 @@ fn cancel_interrupts_an_unanswered_connect_request() {
 
 #[test]
 fn stopped_daemon_is_not_retried_as_a_service_refusal() {
-    let (dir, listener) = listener();
-    drop(listener);
-    let session = facade(&session(&dir.path().join("usbmuxd")));
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, socket};
+
+    // Leave a stale socket path without ever listening. A parallel fork can
+    // briefly retain a dropped listener and accept a connection that then resets.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    bind(&socket, &SocketAddrUnix::new(socket_path(&dir)).unwrap()).unwrap();
+    drop(socket);
+    let session = facade(&dir);
     let started = Instant::now();
-    let error = session
-        .connect_retry(12345, Duration::from_secs(3))
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::NotConnected
-    );
+    let error = session.connect_retry(12345, Duration::from_secs(3)).err().unwrap();
+    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::NotConnected);
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
@@ -399,10 +344,8 @@ fn full_socket_write_observes_deadline() {
         // Leave image data unread so the writer must wait for socket space.
         stop_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     });
-    let session = session(&dir.path().join("usbmuxd"));
-    let mut stream = session
-        .connect(12345, Instant::now() + Duration::from_secs(3))
-        .unwrap();
+    let session = session(&dir);
+    let mut stream = session.connect(12345, Instant::now() + Duration::from_secs(3)).unwrap();
     rustix::net::sockopt::set_socket_send_buffer_size(&stream.socket, 8192).unwrap();
     let payload = vec![0xa5; 1024 * 1024];
     stream.deadline = Some(Instant::now() + Duration::from_millis(100));
@@ -430,10 +373,8 @@ fn small_socket_buffer_throughput() {
         socket.read_exact(&mut received).unwrap();
         assert_eq!(received, expected);
     });
-    let session = session(&dir.path().join("usbmuxd"));
-    let mut stream = session
-        .connect(12345, Instant::now() + Duration::from_secs(3))
-        .unwrap();
+    let session = session(&dir);
+    let mut stream = session.connect(12345, Instant::now() + Duration::from_secs(3)).unwrap();
     rustix::net::sockopt::set_socket_send_buffer_size(&stream.socket, 8192).unwrap();
     let started = Instant::now();
     stream.write_all(&payload).unwrap();

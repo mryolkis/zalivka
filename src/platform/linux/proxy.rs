@@ -15,11 +15,10 @@ pub(crate) fn for_url(uri: &Uri) -> Result<Vec<Option<Proxy>>> {
         if slot.is_none() {
             *slot = Some(libproxy::ProxyFactory::new().context("initializing libproxy")?);
         }
-        let values = slot
-            .as_ref()
-            .unwrap()
-            .get_proxies(&uri.to_string())
-            .map_err(|error| anyhow::anyhow!("resolving Linux system proxy/PAC/WPAD: {error:?}"))?;
+        let values =
+            slot.as_ref().unwrap().get_proxies(&uri.to_string()).map_err(|error| {
+                anyhow::anyhow!("resolving Linux system proxy/PAC/WPAD: {error:?}")
+            })?;
         crate::platform::proxy::routes_from_strings(values)
     })
 }

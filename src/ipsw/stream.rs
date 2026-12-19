@@ -18,7 +18,7 @@ pub(super) fn copy_prefetched(mut input: impl Read + Send, out: &mut impl Write)
             .name("ipsw-read-ahead".into())
             .spawn_scoped(
                 scope,
-                crate::progress::inherit(move || -> std::io::Result<u64> {
+                crate::progress::inherit(move || -> io::Result<u64> {
                     let mut total = 0;
                     loop {
                         let mut block = vec![0; STREAM_CHUNK];
@@ -29,27 +29,15 @@ pub(super) fn copy_prefetched(mut input: impl Read + Send, out: &mut impl Write)
                         block.truncate(filled);
                         total += filled as u64;
                         sender.send(block).map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "IPSW stream consumer closed",
-                            )
+                            io::Error::new(io::ErrorKind::BrokenPipe, "IPSW stream consumer closed")
                         })?;
                     }
                 }),
             )
             .context("starting IPSW reader")?;
-        let written: std::io::Result<()> = (|| {
-            for block in &receiver {
-                out.write_all(&block)?;
-            }
-            Ok(())
-        })();
-        // Unblock a reader waiting on a full queue before joining after an
-        // output failure. Preserve that original failure over queue closure.
-        drop(receiver);
-        let read = reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("IPSW reader panicked"));
+        // Consuming the receiver unblocks the producer on write errors before we join it.
+        let written = receiver.into_iter().try_for_each(|block| out.write_all(&block));
+        let read = reader.join().map_err(|_| anyhow::anyhow!("IPSW reader panicked"));
         written?;
         // EOF (including ZIP CRC validation) must succeed before the caller
         // can signal FileDataDone, even if every payload block was written.
@@ -84,9 +72,7 @@ impl ImageReader {
     pub(super) fn new(mut file: File, start: u64, size: u64, expected_crc: u32) -> Result<Self> {
         let backing_size = file.metadata()?.len();
         ensure!(
-            start
-                .checked_add(size)
-                .is_some_and(|end| end <= backing_size),
+            start.checked_add(size).is_some_and(|end| end <= backing_size),
             "filesystem image extends beyond its backing file"
         );
         file.seek(SeekFrom::Start(start))?;
@@ -103,10 +89,7 @@ impl ImageReader {
     pub(super) fn copy_to(self, out: &mut impl Write) -> Result<u64> {
         // FileData consumes 8-KiB frames; keep filesystem reads much larger,
         // especially when the archive lives across the Windows filesystem bridge.
-        Ok(std::io::copy(
-            &mut BufReader::with_capacity(STREAM_CHUNK, self),
-            out,
-        )?)
+        Ok(io::copy(&mut BufReader::with_capacity(STREAM_CHUNK, self), out)?)
     }
 
     pub fn size(&self) -> u64 {
@@ -114,23 +97,18 @@ impl ImageReader {
     }
 }
 impl Read for ImageReader {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        let limit = b
-            .len()
-            .min((self.size - self.position).min(usize::MAX as u64) as usize);
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let limit = b.len().min((self.size - self.position).min(usize::MAX as u64) as usize);
         let n = self.file.read(&mut b[..limit])?;
         if n == 0 && limit != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated filesystem image",
-            ));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated filesystem image"));
         }
         self.position += n as u64;
         if let Some(crc) = &mut self.crc {
             crc.update(&b[..n]);
             if self.position == self.size && crc.clone().finalize() != self.expected_crc {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
                     "filesystem image CRC mismatch",
                 ));
             }
@@ -139,14 +117,14 @@ impl Read for ImageReader {
     }
 }
 impl Seek for ImageReader {
-    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         let n = match from {
             SeekFrom::Start(n) => i128::from(n),
             SeekFrom::Current(n) => i128::from(self.position) + i128::from(n),
             SeekFrom::End(n) => i128::from(self.size) + i128::from(n),
         };
         if n < 0 || n > i128::from(self.size) {
-            return Err(std::io::Error::other("image seek out of bounds"));
+            return Err(io::Error::other("image seek out of bounds"));
         }
         self.file.seek(SeekFrom::Start(self.start + n as u64))?;
         if n == 0 {

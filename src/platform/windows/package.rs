@@ -1,5 +1,5 @@
 //! Find, extract and install signed driver packages through Windows SetupAPI.
-use super::DeviceInfoSet;
+use super::{DeviceInfoSet, check_win32};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -47,18 +47,8 @@ impl Driver {
     fn files(self) -> &'static [&'static str] {
         match self {
             Self::Usb => &FILES,
-            Self::Kis => &[
-                "AppleKIS.inf",
-                "applekis.cat",
-                "AppleKIS.sys",
-                "AppleKISInterface.dll",
-            ],
-            Self::Rsm => &[
-                "AppleRSM.inf",
-                "applersm.cat",
-                "AppleRSM.sys",
-                "AppleRSMInterface.dll",
-            ],
+            Self::Kis => &["AppleKIS.inf", "applekis.cat", "AppleKIS.sys", "AppleKISInterface.dll"],
+            Self::Rsm => &["AppleRSM.inf", "applersm.cat", "AppleRSM.sys", "AppleRSMInterface.dll"],
         }
     }
 
@@ -90,9 +80,7 @@ impl Driver {
         inf.file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case(self.files()[0]))
             && inf.parent().is_some_and(|directory| {
-                self.files()
-                    .iter()
-                    .all(|name| directory.join(name).is_file())
+                self.files().iter().all(|name| directory.join(name).is_file())
             })
     }
 
@@ -100,6 +88,11 @@ impl Driver {
         let (bytes, expected) = self.archive(arch)?;
         unpack(directory, bytes, expected, self.files())
     }
+}
+
+fn inf_path(buffer: &[u16]) -> Result<PathBuf> {
+    let end = buffer.iter().position(|&c| c == 0).context("INF path is not terminated")?;
+    Ok(OsString::from_wide(&buffer[..end]).into())
 }
 
 fn driver_store_inf(published: &Path) -> Result<Option<PathBuf>> {
@@ -126,11 +119,7 @@ fn driver_store_inf(published: &Path) -> Result<Option<PathBuf>> {
         }
         return Err(error).context("Finding INF in DriverStore using SetupAPI");
     }
-    let end = path
-        .iter()
-        .position(|c| *c == 0)
-        .context("INF path is not terminated")?;
-    Ok(Some(OsString::from_wide(&path[..end]).into()))
+    inf_path(&path).map(Some)
 }
 
 pub(super) fn installed() -> Result<HashSet<Driver>> {
@@ -148,32 +137,25 @@ fn installed_for_class(class: &GUID, found: &mut HashSet<Driver>) -> Result<()> 
     // An empty class set works without a connected device. SetupAPI selects the
     // platform's driver models from published INFs, including ExcludeFromSelect.
     let set = unsafe { SetupDiCreateDeviceInfoList(class, ptr::null_mut()) };
-    ensure!(
-        set != INVALID_HANDLE_VALUE as isize,
-        "USB driver list: {}",
-        std::io::Error::last_os_error()
-    );
+    check_win32(set != INVALID_HANDLE_VALUE as isize, "USB driver list")?;
     let set = DeviceInfoSet(set);
     let mut parameters = SP_DEVINSTALL_PARAMS_W {
         cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
         ..Default::default()
     };
-    ensure!(
+    check_win32(
         unsafe { SetupDiGetDeviceInstallParamsW(set.0, ptr::null(), &mut parameters) } != 0,
-        "USB driver list parameters: {}",
-        std::io::Error::last_os_error()
-    );
+        "USB driver list parameters",
+    )?;
     parameters.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
-    ensure!(
+    check_win32(
         unsafe { SetupDiSetDeviceInstallParamsW(set.0, ptr::null(), &parameters) } != 0,
-        "Configuring USB driver list: {}",
-        std::io::Error::last_os_error()
-    );
-    ensure!(
+        "Configuring USB driver list",
+    )?;
+    check_win32(
         unsafe { SetupDiBuildDriverInfoList(set.0, ptr::null_mut(), SPDIT_CLASSDRIVER) } != 0,
-        "Enumerating installed USB drivers: {}",
-        std::io::Error::last_os_error()
-    );
+        "Enumerating installed USB drivers",
+    )?;
     let mut seen = HashSet::new();
     for index in 0.. {
         let mut driver = SP_DRVINFO_DATA_V2_W {
@@ -212,12 +194,7 @@ fn installed_for_class(class: &GUID, found: &mut HashSet<Driver>) -> Result<()> 
                 return Err(error).context("Reading USB driver INF");
             }
         }
-        let end = detail
-            .InfFileName
-            .iter()
-            .position(|c| *c == 0)
-            .context("INF name is not terminated")?;
-        let published = PathBuf::from(OsString::from_wide(&detail.InfFileName[..end]));
+        let published = inf_path(&detail.InfFileName)?;
         if !seen.insert(published.clone()) {
             continue;
         }
@@ -235,22 +212,12 @@ fn installed_for_class(class: &GUID, found: &mut HashSet<Driver>) -> Result<()> 
             }
         }
     }
-    crate::log!(
-        Debug,
-        "drivers",
-        "Apple driver packages found so far: {found:?}"
-    );
+    crate::log!(Debug, "drivers", "Apple driver packages found so far: {found:?}");
     Ok(())
 }
 
 fn unpack(directory: &Path, bytes: &[u8], expected: &str, files: &[&str]) -> Result<PathBuf> {
-    crate::log!(
-        Trace,
-        "drivers:cab",
-        "{}; size={} B; SHA-256={expected}",
-        files[0],
-        bytes.len()
-    );
+    crate::log!(Trace, "drivers:cab", "{}; size={} B; SHA-256={expected}", files[0], bytes.len());
     ensure!(
         Sha256::digest(bytes).as_slice() == crate::device::decode_hex(expected)?,
         "Bundled Apple driver package is corrupted"
@@ -264,41 +231,59 @@ fn unpack(directory: &Path, bytes: &[u8], expected: &str, files: &[&str]) -> Res
             .get_file_entry(name)
             .with_context(|| format!("Driver package is missing {name}"))?
             .uncompressed_size();
-        crate::log!(
-            Debug,
-            "drivers:cab",
-            "{name}: {size} B -> {}",
-            directory.join(name).display()
-        );
+        crate::log!(Debug, "drivers:cab", "{name}: {size} B -> {}", directory.join(name).display());
         let mut reader = cabinet
             .read_file(name)
             .with_context(|| format!("Reading {name} from CAB"))?;
-        let mut output = File::options()
-            .write(true)
-            .create_new(true)
-            .open(directory.join(name))
-            .with_context(|| format!("Creating {}", directory.join(name).display()))?;
+        let path = directory.join(name);
+        let mut output = crate::storage::create_output(&path)
+            .with_context(|| format!("Creating {}", path.display()))?;
         let copied = std::io::copy(&mut reader, &mut output)
             .with_context(|| format!("Extracting Apple driver: {name}"))?;
-        ensure!(
-            copied == u64::from(size),
-            "Incomplete Apple driver file: {name}"
-        );
+        ensure!(copied == u64::from(size), "Incomplete Apple driver file: {name}");
     }
     Ok(directory.join(files[0]))
 }
 
-pub(crate) fn install(inf: &Path) -> Result<bool> {
-    use std::{
-        io::{Read, Seek, SeekFrom},
-        time::Instant,
+fn log_setup_records(setupapi: &Path, offset: u64) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    const LIMIT: u64 = 64 * 1024;
+
+    let mut file = File::open(setupapi)?;
+    let end = file.metadata()?.len();
+    // Include only this attempt, even if the journal rotated or grew rapidly.
+    let start = if offset <= end { offset } else { 0 };
+    let bounded = start.max(end.saturating_sub(LIMIT));
+    file.seek(SeekFrom::Start(bounded))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        crate::log!(Debug, "drivers:log", "No new records: {}", setupapi.display());
+        return Ok(());
+    }
+
+    crate::log!(Trace, "drivers:log", "{bounded}..{end}: {}", setupapi.display());
+    // SetupAPI logs can be UTF-16LE. Detect the BOM or ASCII NULs.
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
+        let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(&bytes);
+        String::from_utf16_lossy(&crate::platform::utf16_le(bytes))
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
     };
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        crate::log!(Debug, "drivers:log", "{line}");
+    }
+    Ok(())
+}
+
+pub fn install(inf: &Path) -> Result<bool> {
+    use std::time::Instant;
+
     let inf = inf
         .canonicalize()
         .with_context(|| format!("Opening INF: {}", inf.display()))?;
     ensure!(
-        inf.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("inf")),
+        inf.extension().is_some_and(|e| e.eq_ignore_ascii_case("inf")),
         "expected a signed driver package's .inf file"
     );
     let setupapi = super::windows_directory()?.join(r"INF\setupapi.dev.log");
@@ -325,55 +310,8 @@ pub(crate) fn install(inf: &Path) -> Result<bool> {
     if ok == 0 {
         let error = std::io::Error::last_os_error();
         let code = error.raw_os_error().unwrap_or(0) as u32;
-        crate::log!(
-            Error,
-            "drivers:install",
-            "DiInstallDriverW: 0x{code:08X}; {error}"
-        );
-        let read_log = (|| -> Result<()> {
-            let mut file = File::open(&setupapi)?;
-            let end = file.metadata()?.len();
-            // Include only this attempt; bound memory if Windows logs heavily.
-            let start = if offset <= end { offset } else { 0 };
-            let bounded = start.max(end.saturating_sub(65536));
-            file.seek(SeekFrom::Start(bounded))?;
-            let mut bytes = Vec::new();
-            file.take(65536).read_to_end(&mut bytes)?;
-            if bytes.is_empty() {
-                crate::log!(
-                    Debug,
-                    "drivers:log",
-                    "No new records: {}",
-                    setupapi.display()
-                );
-            } else {
-                crate::log!(
-                    Trace,
-                    "drivers:log",
-                    "{bounded}..{end}: {}",
-                    setupapi.display()
-                );
-                // SetupAPI logs can be UTF-16LE; detect its BOM or ASCII NULs.
-                let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
-                    let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(&bytes);
-                    String::from_utf16_lossy(
-                        &bytes
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| u16::from_le_bytes(*b))
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    String::from_utf8_lossy(&bytes).into_owned()
-                };
-                for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                    crate::log!(Debug, "drivers:log", "{line}");
-                }
-            }
-            Ok(())
-        })();
-        if let Err(log_error) = read_log {
+        crate::log!(Error, "drivers:install", "DiInstallDriverW: 0x{code:08X}; {error}");
+        if let Err(log_error) = log_setup_records(&setupapi, offset) {
             crate::log!(
                 Warning,
                 "drivers:log",

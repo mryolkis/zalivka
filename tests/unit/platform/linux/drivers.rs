@@ -33,11 +33,7 @@ fn installer_creates_readable_rules_before_reload_and_reuses_existing_rules() {
     let marker = directory.path().join("reload count");
     let mut reload = Command::new("/bin/sh");
     reload
-        .args([
-            "-c",
-            "test -f \"$1\" && printf reloaded >> \"$2\"",
-            "udevadm-test",
-        ])
+        .args(["-c", "test -f \"$1\" && printf reloaded >> \"$2\"", "udevadm-test"])
         .arg(&path)
         .arg(&marker);
     install_with(&path, &mut reload).unwrap();
@@ -56,9 +52,7 @@ fn installer_preserves_a_different_rule_and_does_not_reload_it() {
     std::fs::write(&path, "custom rule").unwrap();
     let marker = directory.path().join("unexpected reload");
     let mut reload = Command::new("/bin/sh");
-    reload
-        .args(["-c", ": > \"$1\"", "udevadm-test"])
-        .arg(&marker);
+    reload.args(["-c", ": > \"$1\"", "udevadm-test"]).arg(&marker);
     let error = install_with(&path, &mut reload).unwrap_err();
     assert!(error.to_string().contains("refusing to overwrite"));
     assert_eq!(std::fs::read_to_string(path).unwrap(), "custom rule");
@@ -101,11 +95,7 @@ fn reload_failure_keeps_the_installed_rule_and_can_be_retried() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("70-zalivka.rules");
     let error = install_with(&path, &mut exit(1)).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("rule file was saved: setup diagnostic")
-    );
+    assert!(error.to_string().contains("rule file was saved: setup diagnostic"));
     assert_eq!(std::fs::read(&path).unwrap(), UDEV_RULES.as_bytes());
     install_with(&path, &mut exit(0)).unwrap();
 }

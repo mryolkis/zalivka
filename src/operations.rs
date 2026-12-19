@@ -45,25 +45,10 @@ impl Restore {
         } else {
             let device = usb::RecoveryUsb::open(self.ecid)?.info;
             ensure!(device.mode.can_restore(), "enter DFU before restoring");
-            let directory = self
-                .firmware_dir
-                .map_or_else(catalog::cache_directory, Ok)?;
-            catalog::obtain(
-                &device,
-                &directory,
-                self.identity,
-                behavior,
-                self.release.as_ref(),
-            )?
+            let directory = self.firmware_dir.map_or_else(catalog::cache_directory, Ok)?;
+            catalog::obtain(&device, &directory, self.identity, behavior, self.release.as_ref())?
         };
-        restore::run(
-            ipsw,
-            self.ecid,
-            self.identity,
-            self.transcript.as_deref(),
-            behavior,
-            assets,
-        )?;
+        restore::run(ipsw, self.ecid, self.identity, self.transcript.as_deref(), behavior, assets)?;
         crate::log!(
             Info,
             "restore",

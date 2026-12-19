@@ -32,10 +32,7 @@ fn desktop_proxy_and_pac_use_native_libproxy() {
             assert_eq!(routes[1].as_ref().unwrap().port(), 8080);
             assert_eq!(routes[2].as_ref().unwrap().host(), "socks.example");
             assert_eq!(routes[2].as_ref().unwrap().port(), 1080);
-            assert_eq!(
-                routes[2].as_ref().unwrap().protocol(),
-                ureq::ProxyProtocol::Socks5h
-            );
+            assert_eq!(routes[2].as_ref().unwrap().protocol(), ureq::ProxyProtocol::Socks5h);
             let direct = for_url(&"https://direct.example/".parse().unwrap()).unwrap();
             assert!(matches!(direct.as_slice(), [None]));
         } else {
@@ -74,11 +71,7 @@ fn desktop_proxy_and_pac_use_native_libproxy() {
                         "'manual'"
                     },
                 ),
-                (
-                    "org.gnome.system.proxy",
-                    "autoconfig-url",
-                    &format!("'{pac}'"),
-                ),
+                ("org.gnome.system.proxy", "autoconfig-url", &format!("'{pac}'")),
                 ("org.gnome.system.proxy", "ignore-hosts", "['*.internal']"),
                 ("org.gnome.system.proxy.https", "host", "'proxy.example'"),
                 ("org.gnome.system.proxy.https", "port", "3128"),
@@ -158,18 +151,13 @@ fn wpad_discovers_and_downloads_the_pac_without_changing_system_dns() {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "WPAD resolver did not fetch its script"
-                    );
+                    assert!(Instant::now() < deadline, "WPAD resolver did not fetch its script");
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => panic!("WPAD accept: {error}"),
             }
         };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
             let mut byte = [0];

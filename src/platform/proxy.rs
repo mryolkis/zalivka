@@ -10,15 +10,8 @@ pub(crate) fn for_url(uri: &Uri) -> Result<Vec<Option<Proxy>>> {
     if let Some(proxy) = crate::platform::windows::proxy::for_url(uri)? {
         return Ok(vec![proxy]);
     }
-    // An explicitly configured environment proxy overrides desktop settings.
-    // NO_PROXY is an explicit DIRECT decision, not an absent configuration.
-    if proxy_variables(uri)
-        .iter()
-        .any(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
-    {
-        return Ok(vec![environment_proxy(uri, |name| {
-            std::env::var(name).ok()
-        })?]);
+    if let Some(proxy) = environment_proxy(uri, |name| std::env::var(name).ok())? {
+        return Ok(vec![proxy]);
     }
     #[cfg(target_os = "linux")]
     return super::linux::proxy::for_url(uri);
@@ -26,14 +19,6 @@ pub(crate) fn for_url(uri: &Uri) -> Result<Vec<Option<Proxy>>> {
     return super::macos::proxy::for_url(uri);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Ok(vec![None])
-}
-
-fn proxy_variables(uri: &Uri) -> [&'static str; 4] {
-    if uri.scheme_str() == Some("http") {
-        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-    } else {
-        ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -56,24 +41,26 @@ pub(crate) fn routes_from_strings(values: Vec<String>) -> Result<Vec<Option<Prox
             // Preserve that behavior; explicit env socks5:// still means local DNS.
             routes.push(Some(Proxy::new(&format!("socks5h://{address}"))?));
         } else {
-            routes.push(Some(
-                Proxy::new(&value).context("invalid system proxy URI")?,
-            ));
+            routes.push(Some(Proxy::new(&value).context("invalid system proxy URI")?));
         }
     }
     Ok(routes)
 }
 
+/// None defers to the desktop policy. Some(None) explicitly bypasses it via NO_PROXY.
 pub(crate) fn environment_proxy(
     uri: &Uri,
     read: impl Fn(&str) -> Option<String>,
-) -> Result<Option<Proxy>> {
-    let names = proxy_variables(uri);
-    let Some((name, address)) = names.iter().find_map(|name| {
-        read(name)
-            .filter(|v| !v.trim().is_empty())
-            .map(|value| (name, value))
-    }) else {
+) -> Result<Option<Option<Proxy>>> {
+    let names = if uri.scheme_str() == Some("http") {
+        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    let Some((name, address)) = names
+        .into_iter()
+        .find_map(|name| read(name).filter(|v| !v.trim().is_empty()).map(|value| (name, value)))
+    else {
         return Ok(None);
     };
     let proxy = Proxy::new(address.trim())
@@ -92,16 +79,12 @@ pub(crate) fn environment_proxy(
         .filter(|value| !value.trim().is_empty())
         .or_else(|| read("no_proxy"))
     {
-        for pattern in bypass
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        for pattern in bypass.split(',').map(str::trim).filter(|value| !value.is_empty()) {
             builder = builder.no_proxy(pattern);
         }
     }
     let proxy = builder.build()?;
-    Ok((!proxy.is_no_proxy(uri)).then_some(proxy))
+    Ok(Some((!proxy.is_no_proxy(uri)).then_some(proxy)))
 }
 
 /// Windows proxy lists distinguish the destination scheme (https=) from the
@@ -114,28 +97,25 @@ pub(crate) fn from_windows_list(uri: &Uri, list: &str, bypass: &str) -> Result<O
     let entries = list
         .split(|c: char| c == ';' || c.is_whitespace())
         .filter(|entry| !entry.is_empty());
-    let scheme = uri
-        .scheme_str()
-        .context("proxy destination has no scheme")?;
-    let selected = entries
-        .clone()
-        .find_map(|entry| {
-            let (key, value) = entry.split_once('=')?;
-            key.eq_ignore_ascii_case(scheme).then_some((value, false))
-        })
-        .or_else(|| {
-            entries
-                .clone()
-                .find(|entry| !entry.contains('='))
-                .map(|entry| (entry, false))
-        })
-        .or_else(|| {
-            entries.clone().find_map(|entry| {
-                let (key, value) = entry.split_once('=')?;
-                key.eq_ignore_ascii_case("socks").then_some((value, true))
-            })
-        });
-    let Some((server, socks)) = selected else {
+    let scheme = uri.scheme_str().context("proxy destination has no scheme")?;
+    // A destination-specific entry overrides a generic proxy, then SOCKS.
+    let mut server = None;
+    let mut socks = None;
+    for entry in entries {
+        match entry.split_once('=') {
+            Some((key, value)) if key.eq_ignore_ascii_case(scheme) => {
+                server = Some(value);
+                break;
+            }
+            Some((key, value)) if key.eq_ignore_ascii_case("socks") && socks.is_none() => {
+                socks = Some(value)
+            }
+            None if server.is_none() => server = Some(entry),
+            _ => {}
+        }
+    }
+    let transport = if server.is_some() { "http" } else { "socks4a" };
+    let Some(server) = server.or(socks) else {
         return Ok(None);
     };
     if server.eq_ignore_ascii_case("DIRECT") {
@@ -144,43 +124,37 @@ pub(crate) fn from_windows_list(uri: &Uri, list: &str, bypass: &str) -> Result<O
     let server = if server.contains("://") {
         server.to_owned()
     } else {
-        format!("{}://{server}", if socks { "socks4a" } else { "http" })
+        format!("{transport}://{server}")
     };
-    Ok(Some(
-        Proxy::new(&server).context("invalid Windows proxy address")?,
-    ))
+    Ok(Some(Proxy::new(&server).context("invalid Windows proxy address")?))
 }
 
 #[cfg(any(windows, test))]
 fn windows_bypass(uri: &Uri, bypass: &str) -> bool {
     let host = uri.host().unwrap_or("").to_ascii_lowercase();
-    let port = uri
-        .port_u16()
-        .unwrap_or(if uri.scheme_str() == Some("https") {
-            443
-        } else {
-            80
-        });
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") {
+        443
+    } else {
+        80
+    });
     let address = format!("{host}:{port}");
-    bypass
-        .split(|c: char| c == ';' || c.is_whitespace())
-        .any(|pattern| {
-            let pattern = pattern.to_ascii_lowercase();
-            if pattern == "<local>" {
-                return !host.contains(['.', ':']);
+    bypass.split(|c: char| c == ';' || c.is_whitespace()).any(|pattern| {
+        let pattern = pattern.to_ascii_lowercase();
+        if pattern == "<local>" {
+            return !host.contains(['.', ':']);
+        }
+        let pattern = if let Some((scheme, pattern)) = pattern.split_once("://") {
+            if Some(scheme) != uri.scheme_str() {
+                return false;
             }
-            let pattern = if let Some((scheme, pattern)) = pattern.split_once("://") {
-                if Some(scheme) != uri.scheme_str() {
-                    return false;
-                }
-                pattern
-            } else {
-                &pattern
-            };
-            !pattern.is_empty()
-                && (wildcard(pattern.as_bytes(), host.as_bytes())
-                    || wildcard(pattern.as_bytes(), address.as_bytes()))
-        })
+            pattern
+        } else {
+            &pattern
+        };
+        !pattern.is_empty()
+            && (wildcard(pattern.as_bytes(), host.as_bytes())
+                || wildcard(pattern.as_bytes(), address.as_bytes()))
+    })
 }
 
 #[cfg(any(windows, test))]
