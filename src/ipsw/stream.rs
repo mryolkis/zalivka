@@ -9,39 +9,88 @@ use std::{
 
 pub(super) const STREAM_CHUNK: usize = 256 * 1024;
 
-/// Overlap decompression with writes. The queue, reader and writer hold at most
-/// three blocks; the output stays on the calling thread for mux/AEA exchanges.
-pub(super) fn copy_prefetched(mut input: impl Read + Send, out: &mut impl Write) -> Result<u64> {
+pub(super) struct Blocks {
+    sender: mpsc::SyncSender<(Vec<u8>, usize)>,
+    available: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Blocks {
+    fn send(&self, fill: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<usize> {
+        let closed = || io::Error::new(io::ErrorKind::BrokenPipe, "IPSW stream consumer closed");
+        let mut block = self.available.recv().map_err(|_| closed())?;
+        let n = fill(&mut block)?;
+        if n > 0 {
+            self.sender.send((block, n)).map_err(|_| closed())?;
+        }
+        Ok(n)
+    }
+}
+
+impl Write for Blocks {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.send(|block| bytes.read(block))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn copy_prefetched(input: impl Read + Send, out: &mut impl Write) -> Result<u64> {
+    read_prefetched(input, |bytes| Ok(out.write_all(bytes)?))
+}
+
+pub(super) fn read_prefetched(
+    mut input: impl Read + Send,
+    consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
+    prefetch(consume, |blocks| {
+        let mut total = 0;
+        loop {
+            let n = blocks.send(|block| read_chunk(&mut input, block))?;
+            if n == 0 {
+                return Ok(total);
+            }
+            total += n as u64;
+        }
+    })
+}
+
+/// Overlap decompression and digest checks with writes. The queue, reader
+/// and writer share three blocks. Only the calling thread does USB I/O.
+pub(super) fn prefetch<T: Send>(
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+    produce: impl FnOnce(&mut Blocks) -> Result<T> + Send,
+) -> Result<T> {
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::sync_channel(1);
+        // Recycle the writer's blocks instead of allocating and zeroing
+        // another 256 KiB for every chunk of a multi-gigabyte image.
+        let (recycle, available) = mpsc::sync_channel(3);
+        for _ in 0..3 {
+            recycle.send(vec![0; STREAM_CHUNK])?;
+        }
         let reader = thread::Builder::new()
             .name("ipsw-read-ahead".into())
             .spawn_scoped(
                 scope,
-                crate::progress::inherit(move || -> io::Result<u64> {
-                    let mut total = 0;
-                    loop {
-                        let mut block = vec![0; STREAM_CHUNK];
-                        let filled = read_chunk(&mut input, &mut block)?;
-                        if filled == 0 {
-                            return Ok(total);
-                        }
-                        block.truncate(filled);
-                        total += filled as u64;
-                        sender.send(block).map_err(|_| {
-                            io::Error::new(io::ErrorKind::BrokenPipe, "IPSW stream consumer closed")
-                        })?;
-                    }
-                }),
+                crate::progress::inherit(move || produce(&mut Blocks { sender, available })),
             )
             .context("starting IPSW reader")?;
-        // Consuming the receiver unblocks the producer on write errors before we join it.
-        let written = receiver.into_iter().try_for_each(|block| out.write_all(&block));
+        // Drop both channel ends on an output error before joining the reader.
+        let written: Result<()> = receiver.into_iter().try_for_each(move |(block, filled)| {
+            consume(&block[..filled])?;
+            let _ = recycle.send(block);
+            Ok(())
+        });
         let read = reader.join().map_err(|_| anyhow::anyhow!("IPSW reader panicked"));
         written?;
         // EOF (including ZIP CRC validation) must succeed before the caller
         // can signal FileDataDone, even if every payload block was written.
-        Ok(read??)
+        read?
     })
 }
 

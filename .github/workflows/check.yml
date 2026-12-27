@@ -12,9 +12,6 @@ concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  RUSTUP_TOOLCHAIN: stable
-
 jobs:
   check:
     name: Check (${{ matrix.target }})
@@ -48,12 +45,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            libxkbcommon-dev libwayland-dev libproxy-dev libkrb5-dev \
-            libclang-dev gsettings-desktop-schemas libglib2.0-bin \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libfontconfig1-dev libfreetype-dev \
+            libproxy-dev libkrb5-dev libclang-dev gsettings-desktop-schemas libglib2.0-bin \
             python3 krb5-kdc krb5-admin-server krb5-user
 
+      - name: Metal compiler for GPUI
+        if: runner.os == 'macOS'
+        run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent metalToolchain
+
       - name: Rust tools
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
 
       - name: Format
         run: cargo fmt --all -- --check

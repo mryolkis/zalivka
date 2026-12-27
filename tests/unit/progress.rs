@@ -51,6 +51,32 @@ fn cancellation_runs_each_registered_action_once_including_late_registration() {
 }
 
 #[test]
+fn measured_reads_retry_interruptions_without_recounting_or_dropping_data() {
+    struct Interrupted(bool);
+    impl io::Read for Interrupted {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            bytes[..3].copy_from_slice(b"abc");
+            Ok(3)
+        }
+    }
+    use std::io::Read;
+    let mut received = Vec::new();
+    let mut progress = Progress::new("image", Some(6), 0);
+    progress
+        .read_chunks(&mut Interrupted(false).take(6), |chunk| {
+            received.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(progress.completed(), 6);
+    assert_eq!(received, b"abcabc");
+}
+
+#[test]
 fn dropped_streams_emit_one_terminal_event_without_claiming_all_bytes_were_sent() {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let output = events.clone();

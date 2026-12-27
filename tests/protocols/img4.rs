@@ -111,10 +111,7 @@ fn img4_metadata_matches_the_existing_envelope_at_der_length_boundaries() {
         let payload = img4::element(0x30, &fields);
         for metadata in [false, true] {
             let mut id = identity();
-            manifest_mut(&mut id).insert(
-                "SEP".into(),
-                wire::dict([("Info", wire::dict([("Img4PayloadType", "sepi".into())]))]),
-            );
+            manifest_mut(&mut id).insert("SEP".into(), component_entry("sep.im4p", &payload));
             let info = info_mut(&mut id.value);
             info.insert("RequiresNonceSlot".into(), metadata.into());
             info.insert("SepNonceSlotID".into(), 128u64.into());
@@ -142,6 +139,16 @@ fn img4_metadata_matches_the_existing_envelope_at_der_length_boundaries() {
             }
             let actual = img4::personalize_with_metadata("SEP", &payload, &tss, &id.value).unwrap();
             assert_eq!(actual, img4::element(0x30, &expected), "size {size}, IM4R {metadata}");
+            // The archive reader transfers ownership of its payload to IMG4.
+            // Both paths must agree, including at the DER length boundaries.
+            let file = fixture_compression(
+                None,
+                false,
+                &[("sep.im4p", &payload)],
+                zip::CompressionMethod::Deflated,
+            );
+            let mut ipsw = Ipsw::open(file.path()).unwrap();
+            assert_eq!(ipsw.personalized(&id, "SEP", &tss).unwrap(), actual);
         }
     }
 }

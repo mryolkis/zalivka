@@ -66,11 +66,13 @@ fn serial_number(device: &Device) -> Result<String> {
 }
 
 /// A disappearing neighbour must not prevent opening the requested ECID.
+/// Uncached interfaces (including KIS) can still reveal a second live match.
 fn find_ecid<T, R>(
     ecid: u64,
     devices: impl Iterator<Item = (Option<u64>, T)>,
     mut read: impl FnMut(T) -> Result<(u64, R)>,
 ) -> Result<R> {
+    let mut target = None;
     let mut target_error = None;
     let mut errors = Vec::new();
     for (cached, device) in devices {
@@ -78,7 +80,12 @@ fn find_ecid<T, R>(
             continue;
         }
         match read(device) {
-            Ok((actual, device)) if actual == ecid => return Ok(device),
+            Ok((actual, device)) if actual == ecid => {
+                if target.is_some() {
+                    bail!("multiple USB devices report ECID {ecid:016x}");
+                }
+                target = Some(device);
+            }
             Ok(_) => {}
             Err(error) => {
                 crate::log!(Warning, "usb:detect", "Reading candidate: {error:#}");
@@ -88,6 +95,9 @@ fn find_ecid<T, R>(
                 }
             }
         }
+    }
+    if let Some(target) = target {
+        return Ok(target);
     }
     if let Some(error) = target_error {
         return Err(error).with_context(|| format!("opening ECID {ecid:016x}"));
@@ -158,7 +168,7 @@ impl RecoveryUsb {
         &self.topology
     }
 
-    pub(crate) fn wait_at_port(previous: &nusb::DeviceInfo, hardware: (u32, u32)) -> Result<Self> {
+    pub(crate) fn wait_at_port(previous: &nusb::DeviceInfo) -> Result<Self> {
         // Subscribe before enumerating so a transition cannot fall between them.
         let mut events = DeviceEvents::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -180,13 +190,7 @@ impl RecoveryUsb {
                 }
                 let opened = Self::open_candidate(candidate, mode);
                 match opened {
-                    Ok(usb) => {
-                        anyhow::ensure!(
-                            usb.info.hardware_ids() == hardware,
-                            "USB device changed while reconnecting after Port DFU"
-                        );
-                        return Ok(usb);
-                    }
+                    Ok(usb) => return Ok(usb),
                     Err(error) => last_error = error,
                 }
             }

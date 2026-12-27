@@ -1,6 +1,6 @@
 //! Restored message loop, reconnect policy and final status acknowledgement.
 use super::{
-    AsyncRequests, RestoreSession,
+    AsyncRequests, RestoreSession, RestoreStage,
     attestation::Attestation,
     connection::confirm_restore_service,
     diagnostics::Diagnostics,
@@ -35,6 +35,14 @@ pub fn validate_final_status(message: &Value) -> Result<()> {
     ensure!(
         code == 0 && amr == 0,
         "restored failed: Status={code}, AMRError={amr}, Log={}",
+        wire::string(message, &["Log"]).unwrap_or("unavailable")
+    );
+    // Older services omit this field. Never override an explicit device
+    // failure with zero numeric status codes.
+    ensure!(
+        wire::optional_boolean(message, &["Successful"]).context("invalid StatusMsg.Successful")?
+            != Some(false),
+        "restored failed: Successful=false, Log={}",
         wire::string(message, &["Log"]).unwrap_or("unavailable")
     );
     Ok(())
@@ -113,12 +121,12 @@ impl Connection {
 
     fn receive(&mut self, log: &mut Option<File>) -> Result<Value> {
         self.check()?;
-        let received = wire::receive(&mut self.main);
-        // A worker publishes its cause before cancelling the mux. Preserve
-        // that cause when cancellation wakes a blocked control-channel read.
-        self.check()?;
-        let message =
-            received.context("reading restored message before a successful final status")?;
+        let message = wire::receive(&mut self.main).or_else(|error| {
+            // A worker publishes its cause before cancelling a blocked read.
+            // A fully received terminal message takes precedence over that race.
+            self.check()?;
+            Err(error.context("reading restored message before a successful final status"))
+        })?;
         if let Some(warning) = record_message(log, &message) {
             crate::logging::publish(warning);
         }
@@ -126,11 +134,14 @@ impl Connection {
     }
 
     fn finish(&mut self, message: &Value, attestation: &Attestation) -> Result<()> {
+        RestoreStage("Checking the final restore status").emit();
         finish_final_status(&mut self.main, message, || {
             self.requests.finish()?;
+            self.fdr.check()?;
             attestation.finish()
         })?;
         crate::log!(Debug, "restore:usb", "Waiting for channel closure");
+        RestoreStage("Waiting for the Mac to close the restore session").emit();
         wait_for_restore_close(&mut self.main, &self.session, Duration::from_secs(60))?;
         crate::log!(Debug, "restore:usb", "Channel closed");
         Ok(())
@@ -204,6 +215,12 @@ pub(super) fn run(
     let mut provisioning_error = false;
     let mut protocol = None;
     for attempt in 0..=3 {
+        RestoreStage(if attempt == 0 {
+            "Waiting for the Mac restore service"
+        } else {
+            "Reconnecting to the Mac"
+        })
+        .emit();
         let (session, mut main, version) =
             confirm_restore_service(bootx_error.take(), || connect(&state.context.device))
                 .inspect_err(|error| diagnostics.failure(error, None))?;
@@ -212,6 +229,9 @@ pub(super) fn run(
                 version == previous,
                 "restored protocol changed after reconnection; restart from DFU explicitly"
             );
+        }
+        if attempt == 0 {
+            RestoreStage("Reading previous restore logs").emit();
         }
         if attempt == 0
             && let Err(error) = diagnostics.query(&mut main, &mut log)
@@ -225,6 +245,7 @@ pub(super) fn run(
             continue;
         }
         let outcome = (|| -> Result<_> {
+            RestoreStage("Connecting to restore services").emit();
             let mut connection = Connection::new(&session, main)?;
             if !started {
                 // A partially written StartRestore must never be replayed.
@@ -238,6 +259,7 @@ pub(super) fn run(
                 diagnostics.capture("StartRestore", &request, crate::logging::Level::Debug);
                 wire::send(&mut connection.main, &request)?;
             }
+            RestoreStage("Waiting for restore progress from the Mac").emit();
             let message = state.await_final_status(
                 &mut connection,
                 &mut log,
@@ -274,7 +296,12 @@ pub(super) fn run(
             Err(error) => {
                 let removed = session.disconnected();
                 diagnostics.failure(&error, Some(removed));
-                if removed && attempt < 3 {
+                // A failed window update can report removal just as we finish
+                // reading a crash, malformed request or attestation failure.
+                // Only an interrupted I/O operation can resume on a new link.
+                let interrupted =
+                    error.is::<std::io::Error>() || crate::mux::is_device_removal(&error);
+                if removed && interrupted && attempt < 3 {
                     session.cancel();
                     crate::log!(
                         Warning,

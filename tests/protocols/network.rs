@@ -167,6 +167,56 @@ fn cached_erase(
 }
 
 #[test]
+fn explicit_fetch_checks_the_cached_archive_and_preserves_a_bad_copy() {
+    let file = fixture(None, false);
+    let release = fixture_release(file.path());
+    let (directory, path) = cache_entry(&release);
+    let device = device_info();
+    let fetch = || catalog::fetch(&device, directory.path(), Some(&release));
+    std::fs::copy(file.path(), &path).unwrap();
+    assert_eq!(fetch().unwrap(), path);
+
+    // The central directory, product version and all components still match.
+    // Changing only the ZIP comment must invalidate the full archive checksum.
+    let mut changed = std::fs::read(&path).unwrap();
+    changed.truncate(changed.len() - 2);
+    changed.extend_from_slice(b"\x03\x00bad");
+    std::fs::write(&path, &changed).unwrap();
+    cached_erase(&release, &device, &directory).unwrap();
+    let err = fetch().unwrap_err();
+    assert!(format!("{err:#}").contains("checksum mismatch"));
+    assert_eq!(std::fs::read(&path).unwrap(), changed);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn fetch_and_restore_agree_on_catalog_metadata_hardware_and_ambiguous_identities() {
+    for (extra, compatible) in [(recovery_identity(), true), (identity(), false)] {
+        let file = fixture(Some(extra), false);
+        let release = fixture_release(file.path());
+        let (directory, path) = cache_entry(&release);
+        std::fs::copy(file.path(), &path).unwrap();
+        let check = |device: &DeviceInfo, release: &catalog::Release, expected| {
+            let fetched = catalog::fetch(device, directory.path(), Some(release));
+            let restored = cached_erase(release, device, &directory);
+            assert_eq!(fetched.is_ok(), expected, "{fetched:?}");
+            assert_eq!(restored.is_ok(), expected);
+        };
+        let device = device_info();
+        check(&device, &release, compatible);
+        let mut wrong = device.clone();
+        wrong.board_id += 1;
+        check(&wrong, &release, false);
+        let mut wrong = release.clone();
+        wrong.product_type = "Mac99,1".into();
+        check(&device, &wrong, false);
+        let mut wrong = release;
+        wrong.version = "99.0".into();
+        check(&device, &wrong, false);
+    }
+}
+
+#[test]
 fn automatic_download_reuses_compatible_cache_without_rehashing_the_archive() {
     let file = fixture(None, false);
     let mut release = fixture_release(file.path());

@@ -9,7 +9,7 @@ use std::{
 };
 
 // Bound the uncompressed bundle before parsing or buffering it.
-pub(crate) const MAX_PLIST_BUNDLE: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_BUNDLE: u64 = 256 * 1024 * 1024;
 
 pub(crate) fn plist_prefix(bytes: &[u8]) -> bool {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
@@ -22,7 +22,7 @@ pub(crate) fn verify_plist_bundle(bytes: &[u8]) -> Result<HashSet<Vec<u8>>> {
     if !plist_prefix(bytes) {
         return Ok(HashSet::new());
     }
-    ensure!(bytes.len() as u64 <= MAX_PLIST_BUNDLE, "plist payload bundle exceeds memory limit");
+    ensure!(bytes.len() as u64 <= MAX_BUNDLE, "plist payload bundle exceeds memory limit");
     let value = crate::wire::decode_plist(bytes).context("reading plist payload bundle")?;
     let mut digests = HashSet::new();
     verify_plist_node(&value, 0, &mut digests)?;
@@ -77,9 +77,9 @@ fn verify_bundle_payload(payload: &[u8], digest: &[u8]) -> Result<()> {
     anyhow::bail!("bundle payload digest mismatch or unsupported digest format")
 }
 
-struct Payload {
-    range: Range<u64>,
-    descend: bool,
+pub(crate) struct Payload {
+    pub(crate) range: Range<u64>,
+    pub(crate) tag: Option<[u8; 4]>,
 }
 
 fn ftab_index(rows: &[u8], index_end: u64, length: u64) -> Result<Vec<Payload>> {
@@ -95,8 +95,7 @@ fn ftab_index(rows: &[u8], index_end: u64, length: u64) -> Result<Vec<Payload>> 
         );
         entries.push(Payload {
             range: offset..offset + size,
-            // Centauri's 2ftb describes device memory, not a nested on-disk container.
-            descend: tag != *b"2ftb",
+            tag: Some(tag),
         });
     }
     Ok(entries)
@@ -106,7 +105,20 @@ fn ftab_index(rows: &[u8], index_end: u64, length: u64) -> Result<Vec<Payload>> 
 /// Only the index must be present in `prefix`; payloads can be streamed later.
 pub fn payload_ranges(prefix: &[u8], length: u64) -> Result<Vec<Range<u64>>> {
     ensure!(prefix.len() as u64 <= length, "firmware prefix exceeds file length");
-    payload_ranges_inner(&mut Cursor::new(prefix), 0, length, prefix.len() as u64, 0)
+    Ok(payloads_inner(&mut Cursor::new(prefix), 0, length, prefix.len() as u64, 0)?
+        .into_iter()
+        .map(|p| p.range)
+        .collect())
+}
+
+/// A single range can be hashed during inflation only if the prefix also
+/// covers its header. A later FTAB or UARP child would require another pass.
+pub(crate) fn single_payload(prefix: &[u8], length: u64) -> Option<Range<u64>> {
+    let ranges = payload_ranges(prefix, length).ok()?;
+    let [range] = ranges.as_slice() else {
+        return None;
+    };
+    (range.start + 48 <= prefix.len() as u64).then(|| range.clone())
 }
 
 fn is_ftab(prefix: &[u8]) -> bool {
@@ -122,11 +134,8 @@ pub(crate) fn container_prefix(prefix: &[u8]) -> bool {
 }
 
 /// Read only bounded indexes at their actual offsets, including late children.
-pub(crate) fn payload_ranges_from(
-    reader: &mut (impl Read + Seek),
-    length: u64,
-) -> Result<Vec<Range<u64>>> {
-    payload_ranges_inner(reader, 0, length, length, 0)
+pub(crate) fn payloads_from(reader: &mut (impl Read + Seek), length: u64) -> Result<Vec<Payload>> {
+    payloads_inner(reader, 0, length, length, 0)
 }
 
 fn read_index(reader: &mut (impl Read + Seek), offset: u64, size: usize) -> Result<Vec<u8>> {
@@ -136,13 +145,13 @@ fn read_index(reader: &mut (impl Read + Seek), offset: u64, size: usize) -> Resu
     Ok(bytes)
 }
 
-fn payload_ranges_inner(
+fn payloads_inner(
     reader: &mut (impl Read + Seek),
     base: u64,
     length: u64,
     available: u64,
     depth: usize,
-) -> Result<Vec<Range<u64>>> {
+) -> Result<Vec<Payload>> {
     ensure!(depth <= 4, "firmware containers nested too deeply");
     let prefix =
         read_index(reader, base, length.min(available.saturating_sub(base)).min(48) as usize)?;
@@ -170,24 +179,30 @@ fn payload_ranges_inner(
     let mut ordered: Vec<_> = entries.iter().map(|entry| &entry.range).collect();
     ordered.sort_unstable_by_key(|range| (range.start, range.end));
     ensure!(ordered.windows(2).all(|pair| pair[0].end <= pair[1].start), "overlapping {label}");
-    let mut ranges: Vec<_> = entries.iter().map(|entry| entry.range.clone()).collect();
+    let mut payloads = entries;
     // RT15 UARP v3 wraps an FTAB in its FIRM payload. Its manifest digests
     // describe rkos/cphy entries inside that table, plus the separate RRKO.
-    for Payload { range, descend } in entries {
-        if descend && base + range.start < available {
-            for child in payload_ranges_inner(
+    for i in 0..payloads.len() {
+        let range = payloads[i].range.clone();
+        // Centauri's 2ftb describes device memory, not a nested on-disk container.
+        if payloads[i].tag != Some(*b"2ftb") && base + range.start < available {
+            for child in payloads_inner(
                 reader,
                 base + range.start,
                 range.end - range.start,
                 available,
                 depth + 1,
             )? {
-                ensure!(ranges.len() < 65536, "too many nested firmware payloads");
-                ranges.push(range.start + child.start..range.start + child.end);
+                ensure!(payloads.len() < 65536, "too many nested firmware payloads");
+                // Nested FTAB tags belong to their own namespace.
+                payloads.push(Payload {
+                    range: range.start + child.range.start..range.start + child.range.end,
+                    tag: None,
+                });
             }
         }
     }
-    Ok(ranges)
+    Ok(payloads)
 }
 
 /// Consume one variable-length UARP index row and decode its payload range.
@@ -207,7 +222,7 @@ fn uarp_index(mut rows: &[u8], index_end: u64, length: u64) -> Result<Vec<Payloa
     while !rows.is_empty() {
         let (_, range) = take_uarp_row(&mut rows)?;
         ensure!(range.start >= index_end && range.end <= length, "UARP payload outside file");
-        entries.push(Payload { range, descend: true });
+        entries.push(Payload { range, tag: None });
     }
     Ok(entries)
 }

@@ -9,7 +9,7 @@ use std::{
 pub(super) struct Journal {
     pub(super) log: BufWriter<File>,
     started_ms: u64,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     pending: VecDeque<Record>,
 }
 
@@ -23,8 +23,7 @@ impl Journal {
         }
     }
 
-    /// Return whether new records need to wake a sleeping GUI.
-    pub(super) fn record(&mut self, mut record: Record) -> bool {
+    pub(super) fn record(&mut self, mut record: Record) {
         record.elapsed_ms = record.elapsed_ms.saturating_sub(self.started_ms);
         record.normalize();
         if self.error.is_none()
@@ -34,14 +33,11 @@ impl Journal {
             record.message.push_str(&format!(" / Disk journal incomplete: {error}"));
             record.level = record.level.max(Level::Warning);
         }
-        let wake = self.pending.is_empty();
-        self.pending.push_back(record);
-        super::trim_logs(&mut self.pending);
-        wake
+        super::push_log(&mut self.pending, record);
     }
 
     /// Record the first flush failure once, retaining all later records in memory.
-    pub(super) fn flush(&mut self) -> bool {
+    pub(super) fn flush(&mut self) {
         if self.error.is_none()
             && let Err(error) = self.log.flush()
         {
@@ -51,17 +47,11 @@ impl Journal {
                 "journal",
                 format!("Disk journal incomplete: {error}"),
             ));
-            return true;
         }
-        false
     }
 
-    pub(super) fn error(&self) -> Option<&String> {
-        self.error.as_ref()
-    }
-
-    pub(super) fn drain(&mut self) -> (Vec<Record>, Option<String>) {
-        (self.pending.drain(..).collect(), self.error.clone())
+    pub(super) fn drain(&mut self) -> (VecDeque<Record>, Option<String>) {
+        (std::mem::take(&mut self.pending), self.error.clone())
     }
 }
 
@@ -77,10 +67,10 @@ mod tests {
             journal.log = BufWriter::with_capacity(capacity, File::open(file.path()).unwrap());
             journal.record(Record::new(Level::Debug, "test", "original record"));
             journal.flush();
-            assert!(journal.error().is_some());
+            assert!(journal.error.is_some());
             for _ in 0..2 {
                 journal.record(Record::new(Level::Error, "test", "later error"));
-                assert!(!journal.flush());
+                journal.flush();
             }
             let (records, error) = journal.drain();
             assert!(error.is_some());
@@ -95,7 +85,7 @@ mod tests {
             assert!(records[0].message.starts_with("original record"));
             assert!(std::fs::read(file.path()).unwrap().is_empty());
             assert!(journal.drain().0.is_empty());
-            assert!(journal.error().is_some());
+            assert!(journal.error.is_some());
         }
     }
 
@@ -107,7 +97,8 @@ mod tests {
         for index in 0..8000 {
             journal.record(Record::new(Level::Trace, "fdr:conn", index));
         }
-        assert!(!journal.flush());
+        journal.flush();
+        assert!(journal.error.is_none());
         assert_eq!(journal.pending.len(), 4000);
         assert_eq!(journal.pending.front().unwrap().level, Level::Info);
         assert_eq!(std::fs::read_to_string(file.path()).unwrap().lines().count(), 8001);

@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn tracing_redirects_keeps_the_path_and_sends_the_original_query_only_to_the_server() {
+    let mut request = Request::get("https://apple.com/asset?token=first")
+        .body(Vec::new())
+        .unwrap();
+    assert_eq!(log_target(request.uri()), "apple.com/asset");
+    redirect_request(
+        &mut request,
+        StatusCode::FOUND,
+        "https://updates.cdn-apple.com/firmware.ipsw?token=second",
+    )
+    .unwrap();
+    assert_eq!(log_target(request.uri()), "updates.cdn-apple.com/firmware.ipsw");
+    assert_eq!(request.uri().query(), Some("token=second"));
+}
+
+#[test]
 fn pac_routes_fail_over_before_sending_a_post_and_do_not_replay_a_sent_post() {
     for lose_response in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -61,6 +61,12 @@ fn m4_m5_catalog_and_identity_selection_follow_the_captured_metadata() {
     // companion-variant selection, including M5 Pro/Max with the same CPID.
     let file = test_support::ipsw(&manifest, &[], zip::CompressionMethod::Stored);
     let ipsw = Ipsw::open(file.path()).unwrap();
+    let (firmware, index) = Ipsw::inspect(file.path()).unwrap();
+    let full = ipsw.identity_summaries().collect::<Result<Vec<_>>>().unwrap();
+    assert_eq!(
+        serde_json::to_value((firmware, index)).unwrap(),
+        serde_json::to_value((ipsw.firmware_info().unwrap(), full)).unwrap()
+    );
     for model in snapshot.models {
         let catalog = test_support::catalog_fixture(
             &model.catalog_key,

@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::digest::DynDigest;
 use std::{
     fs::File,
-    io::{self, BufWriter, ErrorKind, Read, Seek, Write},
+    io::{self, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,10 +21,17 @@ fn download_hasher(expected: &[u8]) -> Result<Box<dyn DynDigest>> {
 }
 
 pub fn verify_file(path: &Path, expected: &[u8]) -> Result<()> {
+    verified_file(path, expected).map(drop)
+}
+
+/// Keep the checked file open so a subsequent ZIP scan uses this exact file.
+pub(crate) fn verified_file(path: &Path, expected: &[u8]) -> Result<File> {
     let mut hash = download_hasher(expected)?;
-    hash_file(&mut File::open(path)?, hash.as_mut())?;
+    let mut file = File::open(path)?;
+    hash_file(&mut file, hash.as_mut())?;
     ensure!(hash.finalize().as_ref() == expected, "firmware checksum mismatch: {}", path.display());
-    Ok(())
+    file.rewind()?;
+    Ok(file)
 }
 
 fn hash_file(file: &mut File, hash: &mut dyn DynDigest) -> Result<u64> {
@@ -40,6 +47,11 @@ fn hash_file(file: &mut File, hash: &mut dyn DynDigest) -> Result<u64> {
 
 /// Apple publishes SHA-1 for catalog IPSWs; explicit downloads use SHA-256.
 pub fn download_verified(url: &str, destination: &Path, expected: &[u8]) -> Result<()> {
+    downloaded_file(url, destination, expected).map(drop)
+}
+
+/// Keep the verified file open for the ZIP reader, including on resume.
+pub(crate) fn downloaded_file(url: &str, destination: &Path, expected: &[u8]) -> Result<File> {
     validate_apple_url(url)?;
     // RecvBody is a total body deadline, not an inactivity timer. A full IPSW
     // can take hours; retain connect/header deadlines without a body limit.
@@ -90,7 +102,7 @@ pub(super) fn download_from(
     expected: &[u8],
     maximum_retries: u8,
     request: impl FnMut(u64) -> Result<Response<ureq::Body>>,
-) -> Result<()> {
+) -> Result<File> {
     ensure!(!destination.exists(), "destination already exists");
     let mut part_name = destination.as_os_str().to_owned();
     part_name.push(".part");
@@ -105,7 +117,17 @@ pub(super) fn download_from(
         )?;
     }
     download.file.sync_all()?;
+    download.file.rewind()?;
+    let file = download.file.try_clone()?;
     crate::progress::check_cancelled()?;
+    // The lock protects the open file. A renamed or replaced .part path
+    // must not publish unrelated bytes under the verified filename.
+    let verified = same_file::Handle::from_file(download.file.try_clone()?)?;
+    ensure!(
+        std::fs::symlink_metadata(&part)?.file_type().is_file()
+            && verified == same_file::Handle::from_path(&part)?,
+        "partial download was replaced before publication"
+    );
     // Use a no-replace rename where supported (including Windows exFAT).
     // Keep the partial available for retry if publication fails.
     let mut partial = tempfile::TempPath::try_from_path(part)?;
@@ -114,7 +136,11 @@ pub(super) fn download_from(
         .persist_noclobber(destination)
         .map_err(|error| error.error)
         .context("publishing verified download")?;
-    Ok(())
+    ensure!(
+        verified == same_file::Handle::from_path(destination)?,
+        "verified download was replaced during publication"
+    );
+    Ok(file)
 }
 
 enum DownloadStep {
@@ -131,6 +157,7 @@ struct PartialDownload<'a> {
     total: u64,
     expected: &'a [u8],
     length: Option<u64>,
+    progress: Option<crate::progress::Progress>,
 }
 
 impl Drop for PartialDownload<'_> {
@@ -166,23 +193,18 @@ impl<'a> PartialDownload<'a> {
             total: 0,
             expected,
             length: None,
+            progress: None,
         };
-        ensure!(download.file.metadata()?.is_file(), "partial download is not a regular file");
-        download.total = hash_file(&mut download.file, download.hash.as_mut())?;
+        let metadata = download.file.metadata()?;
+        ensure!(metadata.is_file(), "partial download is not a regular file");
+        if metadata.len() > 0 {
+            download.total = hash_file(&mut download.file, download.hash.as_mut())?;
+        }
         Ok(download)
     }
 
     fn verified(&self) -> bool {
         self.hash.box_clone().finalize().as_ref() == self.expected
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        self.file.set_len(0)?;
-        self.file.rewind()?;
-        self.hash.reset();
-        self.total = 0;
-        self.length = None;
-        Ok(())
     }
 
     fn transfer(
@@ -196,11 +218,13 @@ impl<'a> PartialDownload<'a> {
         }
         let mut attempts = 0;
         let mut restarted = false;
+        // Reuse a single block for all ranges, including after a reconnect.
+        let mut buffer = vec![0; 4 * 1024 * 1024];
         loop {
             crate::progress::check_cancelled()?;
             let previous_total = self.total;
             let step = match request(self.total) {
-                Ok(response) => self.receive(response, directory)?,
+                Ok(response) => self.receive(response, directory, &mut buffer)?,
                 Err(error) => DownloadStep::Interrupted(error),
             };
             // Count consecutive failures without progress, including a body
@@ -212,13 +236,21 @@ impl<'a> PartialDownload<'a> {
                 DownloadStep::Complete => return Ok(()),
                 DownloadStep::More => {}
                 DownloadStep::Restart => {
+                    self.progress = None;
                     ensure!(
                         !restarted,
                         "firmware server repeatedly rejected resume; retry the download later"
                     );
                     restarted = true;
+                    // Retry without Range. Keep the existing bytes on disk
+                    // until a valid response actually supplies a replacement.
+                    self.file.rewind()?;
+                    self.hash.reset();
+                    self.total = 0;
+                    self.length = None;
                 }
                 DownloadStep::Interrupted(error) => {
+                    self.progress = None;
                     crate::progress::check_cancelled()?;
                     if attempts >= maximum_retries || !retryable_download(&error) {
                         return Err(error);
@@ -241,12 +273,12 @@ impl<'a> PartialDownload<'a> {
         &mut self,
         mut response: Response<ureq::Body>,
         directory: &Path,
+        buffer: &mut [u8],
     ) -> Result<DownloadStep> {
         let status = response.status();
         match status {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => {}
             StatusCode::RANGE_NOT_SATISFIABLE if self.total > 0 => {
-                self.reset()?;
                 return Ok(DownloadStep::Restart);
             }
             _ => {
@@ -256,6 +288,12 @@ impl<'a> PartialDownload<'a> {
             }
         }
         let headers = response.headers();
+        for field in ["Content-Length", "Content-Range"] {
+            ensure!(
+                headers.get_all(field).iter().nth(1).is_none(),
+                "multiple firmware {field} headers"
+            );
+        }
         ensure!(
             headers
                 .get_all("content-encoding")
@@ -274,8 +312,6 @@ impl<'a> PartialDownload<'a> {
         if self.total > 0 && status == StatusCode::OK {
             // Some Apple servers return 200 with the original length but only
             // the requested suffix. Restart without Range rather than consume it.
-            // Validate full-response metadata before discarding a usable partial.
-            self.reset()?;
             return Ok(DownloadStep::Restart);
         }
         let (expected_end, expected_length) = if status == StatusCode::PARTIAL_CONTENT {
@@ -299,9 +335,14 @@ impl<'a> PartialDownload<'a> {
                 "firmware total length changed during download"
             );
             self.length = Some(length);
-            crate::storage::require(directory, length.saturating_sub(self.total))?;
+            if self.progress.is_none() {
+                crate::storage::require(
+                    directory,
+                    length.saturating_sub(self.file.metadata()?.len()),
+                )?;
+            }
         }
-        self.receive_body(response.body_mut().as_reader(), expected_end, expected_length)
+        self.receive_body(response.body_mut().as_reader(), expected_end, expected_length, buffer)
     }
 
     fn receive_body(
@@ -309,17 +350,18 @@ impl<'a> PartialDownload<'a> {
         mut reader: impl Read,
         expected_end: Option<u64>,
         expected_length: Option<u64>,
+        buffer: &mut [u8],
     ) -> Result<DownloadStep> {
-        // Coalesce TLS records into disk writes across Windows filesystem bridges.
-        let mut output = BufWriter::with_capacity(4 * 1024 * 1024, &mut self.file);
-        let mut buffer = vec![0; 1024 * 1024];
-        let mut progress =
-            crate::progress::Progress::new("IPSW download", expected_length, self.total);
+        let mut progress = self.progress.take().unwrap_or_else(|| {
+            crate::progress::Progress::new("IPSW download", expected_length, self.total)
+        });
+        // Read TLS records directly into the next disk block.
+        let mut filled = 0;
         let read_error = loop {
             if let Err(error) = crate::progress::check_cancelled() {
                 break Some(error);
             }
-            let n = match reader.read(&mut buffer) {
+            let n = match reader.read(&mut buffer[filled..]) {
                 Ok(n) => n,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => break Some(error),
@@ -334,26 +376,39 @@ impl<'a> PartialDownload<'a> {
                 expected_end.is_none_or(|end| next <= end),
                 "firmware response exceeds its declared range"
             );
-            output.write_all(&buffer[..n])?;
-            self.hash.update(&buffer[..n]);
+            if self.total == 0 {
+                crate::progress::check_cancelled()?;
+                self.file.set_len(0)?;
+            }
+            self.hash.update(&buffer[filled..filled + n]);
+            filled += n;
+            if filled == buffer.len() {
+                self.file.write_all(buffer)?;
+                filled = 0;
+            }
             self.total = next;
             progress.advance(n as u64);
         };
         // Persist the bytes already hashed before the outer loop retries a read.
-        output.flush()?;
-        drop(output);
+        self.file.write_all(&buffer[..filled])?;
         if let Some(error) = read_error {
             crate::progress::check_cancelled()?;
             return Ok(DownloadStep::Interrupted(error.into()));
         }
         if expected_length.is_some_and(|length| self.total < length) {
-            // Some distribution servers limit the size of a single range.
+            // A server-imposed range limit is still the same transfer.
+            self.progress = Some(progress);
             return Ok(DownloadStep::More);
         }
         if !self.verified() {
             // Retain the lock while discarding corrupt bytes.
-            self.reset()?;
+            ensure!(self.total != 0, "empty firmware response");
+            self.file.set_len(0)?;
             anyhow::bail!("firmware checksum mismatch; partial download reset");
+        }
+        if self.total == 0 {
+            // A trusted checksum for the empty file must not publish old bytes.
+            self.file.set_len(0)?;
         }
         progress.finish();
         Ok(DownloadStep::Complete)

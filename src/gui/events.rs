@@ -1,8 +1,5 @@
 //! Apply background events and finish jobs only after their logs are drained.
-use super::theme::Tone;
-use super::worker::Output;
-use super::{App, Event, SCAN_INTERVAL, UI_REFRESH_INTERVAL};
-use eframe::egui;
+use super::{App, Event, Outcome, Page, Tone, device_key, push_log};
 use std::time::Instant;
 use zalivka::progress;
 
@@ -16,49 +13,59 @@ impl App {
                 job.last_activity = Instant::now();
             }
             for line in lines {
-                self.journal_line(line);
+                push_log(&mut self.logs, line);
             }
             self.journal_error(error.as_deref());
         }
         true
     }
 
-    pub(super) fn poll(&mut self, ctx: &egui::Context) {
-        // Leave time for rendering and input even during a burst of log records.
-        const BATCH_SIZE: usize = 256;
-        for index in 0..BATCH_SIZE {
+    pub(super) fn poll(&mut self) -> bool {
+        // Leave time for input and rendering during a burst of worker events.
+        let mut changed = false;
+        for _ in 0..256 {
             let Ok(event) = self.rx.try_recv() else { break };
-            // This frame already displays the events it consumes. Schedule
-            // another only when a full batch may have left queued events.
-            if index + 1 == BATCH_SIZE {
-                ctx.request_repaint_after(UI_REFRESH_INTERVAL);
-            }
             self.apply_event(event);
+            changed = true;
         }
         if !self.collect_job_logs() {
-            return;
+            return changed;
         }
-        let Some(job) = &self.job else { return };
-        let Some(completion) = &job.completion else {
-            return;
+        let Some(job) = &mut self.job else {
+            return changed;
+        };
+        let Some(completion) = &mut job.completion else {
+            return changed;
         };
         self.windows_reboot_required |= completion.reboot_required;
         if completion.success && job.action == super::Action::EnterDfu {
-            self.setup.ecid.clear();
+            self.setup.ecid = None;
             self.firmware = None;
         }
-        let notice = completion.notice(job.action);
+        // Keep Some until the job drops so it doesn't cancel a finished operation.
+        let notice = std::mem::take(completion).into_notice(job.action);
+        self.should_close = job.close_when_done;
         self.job = None;
         self.journal_error(notice.journal_error.as_deref());
         if notice.tone == Tone::Error {
-            self.journal_open = true;
+            self.page = Page::Journal;
         }
-        self.notice = Some(notice);
-        self.last_scan = Instant::now() - SCAN_INTERVAL;
+        if let Some(Outcome::Inspected(mut selection)) = notice.outcome {
+            if let Some(target) = self.target().filter(|device| device.mode.can_restore()) {
+                selection.target = Some(crate::cli::PlanTarget::Device(target.ecid));
+            }
+            self.setup.plan = Some(selection);
+            if notice.journal_error.is_none() {
+                self.notice = None;
+            }
+        } else {
+            self.notice = Some(notice);
+        }
         self.usb_scan_pending = true;
+        true
     }
 
-    fn apply_event(&mut self, event: Event) {
+    pub(super) fn apply_event(&mut self, event: Event) {
         match event {
             Event::Host(host) => {
                 self.checking_host = false;
@@ -66,10 +73,11 @@ impl App {
             }
             Event::Scan(devices) => {
                 self.scanning = false;
+                let before = self.target().map(device_key);
                 match devices {
                     Ok(devices) => {
-                        if self.setup.ecid.is_empty() && devices.len() == 1 {
-                            self.setup.ecid = format!("{:016x}", devices[0].ecid);
+                        if let [device] = devices.as_slice() {
+                            self.setup.ecid.get_or_insert(device.ecid);
                         }
                         self.devices = devices;
                         self.scan_error = None;
@@ -79,28 +87,45 @@ impl App {
                         self.scan_error = Some(e);
                     }
                 }
-                self.discard_stale_firmware();
+                if before != self.target().map(device_key) {
+                    self.confirmation = None;
+                    self.firmware = None;
+                }
             }
             Event::Firmware(request, release) => {
-                if let Some(firmware) = &mut self.firmware
-                    && firmware.request == request
-                {
-                    firmware.release = Some(release);
-                    self.discard_stale_firmware();
+                if request != self.firmware_request {
+                    return;
                 }
-            }
-            Event::Worker(id, output) => {
-                let Some(job) = self.job.as_mut().filter(|job| job.id == id) else {
+                let target = self.target().map(device_key);
+                let Some(firmware) = &mut self.firmware else {
                     return;
                 };
-                if matches!(&output, Output::State(progress::Event::RebootRequired)) {
-                    self.windows_reboot_required = true;
+                if !self.setup.use_local_ipsw {
+                    self.confirmation = None;
                 }
-                job.output(output);
+                if Some(firmware.device) == target {
+                    firmware.release = Some(release);
+                } else {
+                    self.firmware = None;
+                }
+            }
+            Event::Progress(id, event) => {
+                if let Some(job) = self.job.as_mut().filter(|job| job.id == id) {
+                    if matches!(event, progress::Event::RebootRequired) {
+                        self.windows_reboot_required = true;
+                    }
+                    job.progress(event);
+                }
+            }
+            Event::Finished(id, completion) => {
+                if let Some(job) = self.job.as_mut().filter(|job| job.id == id) {
+                    job.completion.get_or_insert(completion);
+                }
             }
             Event::Picked(picker, path) => {
                 self.picking = false;
                 if let Some(path) = path {
+                    self.confirmation = None;
                     self.setup.set_path(picker, &path);
                 }
             }

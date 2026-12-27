@@ -121,12 +121,12 @@ impl MuxStream {
                     "device closed service",
                 ));
             }
+            if stop_on_input && !channel.input.is_empty() {
+                return Ok(None);
+            }
             let outstanding = channel.seq.wrapping_sub(channel.peer_ack);
             let available = channel.window.saturating_sub(outstanding) as usize;
             if available == 0 {
-                if stop_on_input && !channel.input.is_empty() {
-                    return Ok(None);
-                }
                 if pending_polls == 0 {
                     crate::log!(
                         Trace,
@@ -148,7 +148,7 @@ impl MuxStream {
             // so a stale window does not reduce it to one synchronous packet.
             // Never wait for more space when some is available: small windows
             // and peers delaying their next ACK must still make progress.
-            if available < requested && outstanding != 0 && pending_polls < 64 {
+            if (stop_on_input || available < requested) && outstanding != 0 && pending_polls < 64 {
                 pending_polls += 1;
                 if link.pump().map_err(std::io::Error::other)? {
                     drop(link);

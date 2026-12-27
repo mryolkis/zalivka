@@ -194,6 +194,30 @@ fn murmur_64_bit_seed_matches_go_reference_for_blocks_and_every_tail_length() {
 }
 
 #[test]
+fn a_scan_reuses_only_validated_fcs_material_and_rechecks_each_image() {
+    let bytes = include_bytes!("../../fixtures/ipsw-verification/aea-first-segment.bin");
+    let Prefix::Public(mut public) = PublicFcs::from_prefix(bytes).unwrap() else {
+        panic!("missing public FCS metadata");
+    };
+    let options = Options { online: true, ..Default::default() };
+    let mut keys = options.keys();
+    let pem = include_bytes!("../../fixtures/ipsw-verification/public-fcs.pem");
+    let no_fetch = || panic!("duplicate public FCS request");
+    assert!(keys.public_key(&public, || Ok(vec![])).is_err());
+    let expected = keys.public_key(&public, || Ok(pem.to_vec())).unwrap();
+    assert_eq!(keys.public_key(&public, no_fetch).unwrap(), expected);
+    public.root[0] ^= 1;
+    assert!(keys.public_key(&public, no_fetch).is_err());
+    public.root[0] ^= 1;
+    public.fingerprint.push('x');
+    let error = keys
+        .public_key(&public, || anyhow::bail!("different fingerprint"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "different fingerprint");
+    assert!(options.keys().last_pem.is_none());
+}
+
+#[test]
 fn authenticated_aea_headers_cannot_request_unbounded_allocations() {
     let value = vectors();
     let bytes = STANDARD.decode(value["vectors"][0]["archive"].as_str().unwrap()).unwrap();

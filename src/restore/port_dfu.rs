@@ -1,42 +1,77 @@
 //! Port DFU boots a signed Ace3 controller image before the SoC exposes DFU.
 //! Protocol reference: libimobiledevice/idevicerestore src/ace3.c and src/dfu.c.
-use crate::{device::Mode, dfu, ipsw::Identity, tss, usb::RecoveryUsb, wire};
+use crate::{
+    device::{DeviceInfo, Mode},
+    dfu,
+    ipsw::{Identity, Ipsw},
+    tss,
+    usb::RecoveryUsb,
+    wire,
+};
 use anyhow::{Context, Result, ensure};
 use plist::Value;
 use std::collections::HashSet;
 
 const FIRMWARE: &str = "USBPortController1,USBFirmware";
+const MAX_ARCHIVE: u64 = 32 * 1024 * 1024;
 
-pub(super) fn boot(
-    ipsw: &mut crate::ipsw::Ipsw,
-    mut usb: RecoveryUsb,
+/// Check the controller identity and the selected UARP payloads without
+/// reading a signing nonce, contacting TSS or opening the USB interface.
+pub fn check_port_dfu(ipsw: &mut Ipsw, device: &DeviceInfo, identity: &Identity) -> Result<()> {
+    controller_fields(device, identity)?;
+    let firmware = read_archive(ipsw, identity)?;
+    checked_payloads(&firmware, device, identity)?;
+    Ok(())
+}
+
+fn read_archive(ipsw: &mut Ipsw, identity: &Identity) -> Result<Vec<u8>> {
+    ipsw.read_limited(identity.path(FIRMWARE)?, MAX_ARCHIVE, 0)
+        .context("reading Ace3 UARP")
+}
+
+fn checked_payloads<'a>(
+    firmware: &'a [u8],
+    device: &DeviceInfo,
     identity: &Identity,
-) -> Result<RecoveryUsb> {
+) -> Result<Payloads<'a>> {
+    let entry = wire::get(&identity.value, &["Manifest", FIRMWARE])?;
+    identity.entry_type(FIRMWARE, entry)?;
+    let digest =
+        crate::ipsw::component_digest(entry)?.context("Port DFU firmware has no Digest")?;
+    let payloads = payloads(firmware, u64::from(device.board_id), device.serial_hex("PREV")?)?;
+    // The signing measurement must belong to this board's digest list.
+    // Searching all UARP payloads first would hash unrelated boards as well.
+    crate::ipsw::verify_digest(payloads.digest_list, digest)
+        .context("selected Ace3 digest list differs from the signing manifest")?;
+    Ok(payloads)
+}
+
+pub(super) fn boot(ipsw: &mut Ipsw, usb: RecoveryUsb, identity: &Identity) -> Result<RecoveryUsb> {
     ensure!(
         !usb.topology().bus_id().is_empty() && !usb.topology().port_chain().is_empty(),
         "Port DFU requires a physical USB port identity to follow the ECID change"
     );
-    let request = request(&usb.info, identity)?;
-    let revision = usb.info.serial_hex("PREV")?;
-    // Validate the archive and matching metadata before signing
-    // or touching the controller. component() also checks its manifest digest.
-    let firmware = ipsw.component(identity, FIRMWARE)?;
-    let payloads = payloads(&firmware, u64::from(usb.info.board_id), revision)?;
-    crate::ipsw::verify_digest(
-        payloads.digest_list,
-        wire::get(&identity.value, &["Manifest", FIRMWARE, "Digest"])?
-            .as_data()
-            .context("invalid Ace3 Digest")?,
-    )
-    .context("selected Ace3 digest list differs from the signing manifest")?;
-    let response = tss::send_raw(&request).context("signing Port DFU firmware")?;
+    let topology = usb.topology().clone();
+    boot_controller(ipsw, usb, identity, tss::send_raw, || RecoveryUsb::wait_at_port(&topology))
+}
+
+pub(super) fn boot_controller<U: super::boot::BootUsb>(
+    ipsw: &mut Ipsw,
+    mut usb: U,
+    identity: &Identity,
+    sign: impl FnOnce(&Value) -> Result<Value>,
+    reconnect: impl FnOnce() -> Result<U>,
+) -> Result<U> {
+    let hardware = usb.info().hardware_ids();
+    let request = request(usb.info(), identity)?;
+    let firmware = read_archive(ipsw, identity)?;
+    let payloads = checked_payloads(&firmware, usb.info(), identity)?;
+    let response = sign(&request).context("signing Port DFU firmware")?;
     let ticket = wire::get(&response, &["USBPortController1,Ticket"])?
         .as_data()
         .filter(|data| !data.is_empty())
         .context("Apple returned no USBPortController1,Ticket")?;
     let image = binary(payloads, ticket)?;
-    let topology = usb.topology().clone();
-    let hardware = usb.info.hardware_ids();
     crate::log!(Info, "boot", "Restoring USB port controller before SoC DFU");
     let upload = dfu::upload(&mut usb, Mode::PortDfu, &image, true);
     drop(usb);
@@ -48,15 +83,29 @@ pub(super) fn boot(
         }
         crate::log!(Debug, "boot", "Port DFU reset: {error:#}");
     }
-    let usb = RecoveryUsb::wait_at_port(&topology, hardware)
+    let usb = reconnect()
         .context("Port DFU did not reconnect as SoC DFU; check the model's DFU port: https://support.apple.com/120694")?;
-    crate::log!(Info, "boot", "SoC DFU connected, ECID {:016x}", usb.info.ecid);
+    ensure!(
+        usb.info().mode == Mode::Dfu && usb.info().hardware_ids() == hardware,
+        "USB device changed while reconnecting after Port DFU"
+    );
+    crate::log!(Info, "boot", "SoC DFU connected, ECID {:016x}", usb.info().ecid);
     Ok(usb)
 }
 
-fn request(device: &crate::device::DeviceInfo, identity: &Identity) -> Result<Value> {
-    ensure!(device.mode == Mode::PortDfu, "expected Port DFU");
+fn request(device: &DeviceInfo, identity: &Identity) -> Result<Value> {
+    let mut fields = controller_fields(device, identity)?;
     ensure!(!device.ap_nonce.is_empty(), "Port DFU nonce is unavailable");
+    // Port DFU exposes the controller nonce in reverse byte order.
+    fields.insert(
+        "USBPortController1,Nonce".into(),
+        Value::Data(device.ap_nonce.iter().rev().copied().collect()),
+    );
+    Ok(Value::Dictionary(fields))
+}
+
+fn controller_fields(device: &DeviceInfo, identity: &Identity) -> Result<plist::Dictionary> {
+    ensure!(device.mode == Mode::PortDfu, "expected Port DFU");
     let mut fields = tss::host_fields();
     for (suffix, actual) in
         [("ChipID", u64::from(device.chip_id)), ("BoardID", u64::from(device.board_id))]
@@ -80,11 +129,6 @@ fn request(device: &crate::device::DeviceInfo, identity: &Identity) -> Result<Va
         ("USBPortController1,ECID".into(), device.ecid.into()),
         ("USBPortController1,SecurityMode".into(), (fuse & 1 != 0).into()),
         ("USBPortController1,ProductionMode".into(), (fuse & 2 != 0).into()),
-        // Port DFU exposes the controller nonce in reverse byte order.
-        (
-            "USBPortController1,Nonce".into(),
-            Value::Data(device.ap_nonce.iter().rev().copied().collect()),
-        ),
     ]);
     let mut component = wire::dictionary_at(&identity.value, &["Manifest", FIRMWARE])?.clone();
     component.remove("Info");
@@ -96,7 +140,7 @@ fn request(device: &crate::device::DeviceInfo, identity: &Identity) -> Result<Va
         "Port DFU firmware has no Digest"
     );
     fields.insert(FIRMWARE.into(), Value::Dictionary(component));
-    Ok(Value::Dictionary(fields))
+    Ok(fields)
 }
 
 fn be32(bytes: &[u8], offset: usize) -> Result<usize> {
@@ -252,7 +296,7 @@ fn patch_version(row: &[u8]) -> Result<u32> {
 }
 
 fn payloads(bytes: &[u8], board: u64, revision: u64) -> Result<Payloads<'_>> {
-    ensure!(bytes.len() <= 32 * 1024 * 1024, "Ace3 UARP exceeds size limit");
+    ensure!(bytes.len() as u64 <= MAX_ARCHIVE, "Ace3 UARP exceeds size limit");
     ensure!(be32(bytes, 0)? == 2 && be32(bytes, 4)? == 44, "unsupported Ace3 UARP format");
     let start = be32(bytes, 36)?;
     let end = start.checked_add(be32(bytes, 40)?).context("UARP index overflow")?;
@@ -329,4 +373,4 @@ fn binary(payloads: Payloads<'_>, ticket: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 #[path = "../../tests/unit/restore/port_dfu.rs"]
-mod tests;
+pub(super) mod tests;

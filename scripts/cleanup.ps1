@@ -1,3 +1,9 @@
+<#
+.SYNOPSIS
+Preview Apple USB devices and drivers. With -Apply, back them up and remove them.
+.DESCRIPTION
+This is a Windows driver maintenance tool. It never cleans project or build files.
+#>
 param([switch]$Apply)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding

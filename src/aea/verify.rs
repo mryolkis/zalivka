@@ -42,17 +42,53 @@ impl Options {
         Ok(Self { key, private_key, online })
     }
 
-    fn archive_key(&self, prefix: Prefix) -> Result<Option<[u8; 32]>> {
-        if let Some(key) = self.key {
+    pub(crate) fn keys(&self) -> Keys<'_> {
+        Keys { options: self, last_pem: None }
+    }
+}
+
+/// One archive scan can encounter the same public FCS key in several
+/// different images. Keep only the last validated PEM, never an image key.
+pub(crate) struct Keys<'a> {
+    options: &'a Options,
+    last_pem: Option<(String, Vec<u8>)>,
+}
+
+impl Keys<'_> {
+    pub(crate) fn has_source(&self) -> bool {
+        self.options.online || self.options.key.is_some() || self.options.private_key.is_some()
+    }
+
+    fn archive_key(&mut self, prefix: Prefix) -> Result<Option<[u8; 32]>> {
+        if let Some(key) = self.options.key {
             return Ok(Some(key));
         }
         let Prefix::Public(public) = prefix else {
             return Ok(None);
         };
-        if let Some(pem) = &self.private_key {
+        if let Some(pem) = &self.options.private_key {
             return public.unwrap_key(pem).map(Some);
         }
-        self.online.then(|| public.fetch_key()).transpose()
+        if !self.options.online {
+            return Ok(None);
+        }
+        self.public_key(&public, || public.fetch_pem()).map(Some)
+    }
+
+    fn public_key(
+        &mut self,
+        public: &PublicFcs,
+        fetch: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<[u8; 32]> {
+        if let Some((fingerprint, pem)) = &self.last_pem
+            && *fingerprint == public.fingerprint
+        {
+            return public.unwrap_key(pem);
+        }
+        let pem = fetch()?;
+        let key = public.unwrap_key(&pem)?;
+        self.last_pem = Some((public.fingerprint.clone(), pem));
+        Ok(key)
     }
 }
 
@@ -169,6 +205,15 @@ pub fn verify(
     reader: &mut impl Read,
     length: u64,
     options: &Options,
+    plaintext: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Verification> {
+    verify_with_keys(reader, length, &mut options.keys(), plaintext)
+}
+
+pub(crate) fn verify_with_keys(
+    reader: &mut impl Read,
+    length: u64,
+    keys: &mut Keys<'_>,
     mut plaintext: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Verification> {
     let mut header = [0; 12];
@@ -186,11 +231,11 @@ pub fn verify(
         report.skipped_reason = Some(format!("unsupported AEA profile {profile:#x}"));
         return Ok(report);
     }
-    let Some(key) = options.archive_key(PublicFcs::from_prefix(&prefix)?)? else {
-        let reason = if options.online || options.private_key.is_some() {
+    let Some(key) = keys.archive_key(PublicFcs::from_prefix(&prefix)?)? else {
+        let reason = if keys.options.online || keys.options.private_key.is_some() {
             "no supported public FCS key metadata; supply --aea-key"
         } else {
-            "AEA key unavailable in offline mode; supply --aea-key, --aea-private-key or --online"
+            "AEA key unavailable in offline mode; supply --aea-key or --aea-private-key, or run verify --online"
         };
         report.skipped_reason = Some(reason.into());
         return Ok(report);

@@ -337,6 +337,11 @@ fn plist_summary(value: &plist::Value) -> String {
     fn field(value: &plist::Value) -> String {
         match value {
             plist::Value::Data(bytes) => format!("data[{} B]", bytes.len()),
+            plist::Value::String(value)
+                if value.starts_with("https://") || value.starts_with("http://") =>
+            {
+                text(value.split(['?', '#']).next().unwrap_or_default(), 96)
+            }
             plist::Value::String(value) => text(value, 96),
             plist::Value::Array(values) => format!("array[{}]", values.len()),
             plist::Value::Dictionary(values) => format!("dict[{}]", values.len()),
@@ -364,7 +369,27 @@ fn plist_summary(value: &plist::Value) -> String {
     let mut fields: Vec<_> = identifiers
         .chain(other_fields)
         .take(8)
-        .map(|(key, value)| format!("{}={}", text(key, 48), field(value)))
+        .map(|(key, value)| {
+            let sensitive = [
+                "Authorization",
+                "Proxy-Authorization",
+                "Cookie",
+                "Set-Cookie",
+                "Password",
+                "Token",
+                "AuthToken",
+                "DAWTKN",
+                "AEAKey",
+            ]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name));
+            let value = if sensitive {
+                "[redacted]".into()
+            } else {
+                field(value)
+            };
+            format!("{}={value}", text(key, 48))
+        })
         .collect();
     if values.len() > fields.len() {
         fields.push(format!("+{} fields", values.len() - fields.len()));

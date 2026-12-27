@@ -9,14 +9,20 @@ pub(crate) use request::{host_fields, updater_fields};
 const TSS_URL: &str = "https://gs.apple.com/TSS/controller?action=2";
 
 pub fn send(request: &Value) -> Result<Value> {
-    let response = send_raw(request)?;
-    validate_ticket(request, &response)?;
-    Ok(response)
+    issue(request, None, send_raw)
 }
 
 pub fn send_for_identity(request: &Value, identity: &crate::ipsw::Identity) -> Result<Value> {
-    let response = send_raw(request)?;
-    validate_ticket_for_identity(request, &response, identity)?;
+    issue(request, Some(identity), send_raw)
+}
+
+pub(crate) fn issue(
+    request: &Value,
+    identity: Option<&crate::ipsw::Identity>,
+    send: impl FnOnce(&Value) -> Result<Value>,
+) -> Result<Value> {
+    let response = send(request)?;
+    validate_measurements(request, &response, identity)?;
     Ok(response)
 }
 
@@ -82,6 +88,14 @@ fn validate_measurements<'a>(
                 matches,
                 "Apple ticket digest mismatch or missing measurement for {name}; refusing to boot"
             );
+        }
+    }
+    if let Some(id) = identity {
+        // A nonce change replaces the entire response, including the TBM
+        // metadata. Validate each new response before using any part of it.
+        for name in id.manifest()?.keys() {
+            img4::restore_info(response, name, &id.value, id.payload_type(name)?)
+                .with_context(|| format!("checking personalization metadata for {name}"))?;
         }
     }
     Ok(ticket)

@@ -20,6 +20,7 @@ fn bundle_digests_survive_fragmented_streaming_and_reject_corrupted_payloads() {
     ]);
     let requirements = EntryDigests {
         components: HashSet::from([ComponentDigest { tag: None, expected: digest }]),
+        ..Default::default()
     };
     for corrupt in [false, true] {
         let mut value = bundle.clone();
@@ -39,7 +40,8 @@ fn bundle_digests_survive_fragmented_streaming_and_reject_corrupted_payloads() {
             "arbitrary.plist",
             bytes.len() as u64,
             &mut [0; 64],
-            &aea::Options::default(),
+            &mut aea::Options::default().keys(),
+            None,
         );
         assert_eq!(result.is_ok(), !corrupt);
     }
@@ -61,13 +63,15 @@ fn a_valid_outer_digest_does_not_hide_a_corrupt_bundle_payload() {
         let expected = Sha256::digest(&bytes).to_vec();
         let requirements = EntryDigests {
             components: HashSet::from([ComponentDigest { tag: None, expected }]),
+            ..Default::default()
         };
         let result = requirements.verify(
             &mut bytes.as_slice(),
             "bundle.plist",
             bytes.len() as u64,
             &mut [0; 64],
-            &aea::Options::default(),
+            &mut aea::Options::default().keys(),
+            None,
         );
         let prepared = firmware::verify_plist_bundle(&bytes);
         assert_eq!(result.is_ok(), prepared.is_ok(), "corrupt={corrupt}");
@@ -120,6 +124,7 @@ fn fragmented_reads_and_interrupts_preserve_container_and_retagged_digests() {
                     expected: Sha384::digest(bytes).to_vec(),
                 },
             ]),
+            ..Default::default()
         };
         let mut reader = Fragmented {
             data: Cursor::new(bytes.as_slice()),
@@ -131,7 +136,8 @@ fn fragmented_reads_and_interrupts_preserve_container_and_retagged_digests() {
                 "image",
                 bytes.len() as u64,
                 &mut [0; 1024],
-                &aea::Options::default(),
+                &mut aea::Options::default().keys(),
+                None,
             )
             .unwrap();
         assert_eq!(reader.data.position(), bytes.len() as u64);
@@ -143,8 +149,29 @@ fn fragmented_reads_and_interrupts_preserve_container_and_retagged_digests() {
 #[test]
 fn truncated_entries_and_read_failures_keep_the_entry_name_and_io_cause() {
     let requirements = EntryDigests::default();
+    let mut overlong = Cursor::new([1u8; 1024]);
+    assert!(
+        requirements
+            .verify(
+                &mut overlong,
+                "too-long.dmg",
+                10,
+                &mut [0; 64],
+                &mut aea::Options::default().keys(),
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(overlong.position(), 11);
     let error = requirements
-        .verify(&mut b"short".as_slice(), "missing.dmg", 10, &mut [0; 64], &aea::Options::default())
+        .verify(
+            &mut b"short".as_slice(),
+            "missing.dmg",
+            10,
+            &mut [0; 64],
+            &mut aea::Options::default().keys(),
+            None,
+        )
         .err()
         .unwrap();
     assert!(error.to_string().contains("truncated ZIP entry missing.dmg"));
@@ -156,11 +183,47 @@ fn truncated_entries_and_read_failures_keep_the_entry_name_and_io_cause() {
         }
     }
     let error = requirements
-        .verify(&mut Failed, "blocked.dmg", 10, &mut [0; 64], &aea::Options::default())
+        .verify(
+            &mut Failed,
+            "blocked.dmg",
+            10,
+            &mut [0; 64],
+            &mut aea::Options::default().keys(),
+            None,
+        )
         .err()
         .unwrap();
     assert!(error.to_string().contains("blocked.dmg"));
     assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn outer_digest_cannot_hide_a_late_or_partial_nested_header() {
+    let mut invalid = ftab(b"rkos", &[(*b"rkos", b"firmware", 0)]);
+    invalid[52..56].copy_from_slice(&u32::MAX.to_le_bytes());
+    for offset in [84, 100, 128, 180] {
+        let bytes = uarp(3, offset, &invalid);
+        assert!(firmware::single_payload(&bytes[..128], bytes.len() as u64).is_none());
+        let requirements = EntryDigests {
+            components: HashSet::from([ComponentDigest {
+                tag: None,
+                expected: Sha256::digest(&bytes).to_vec(),
+            }]),
+            ..Default::default()
+        };
+        let error = requirements
+            .verify(
+                &mut bytes.as_slice(),
+                "nested.uarp",
+                bytes.len() as u64,
+                &mut [0; 128],
+                &mut aea::Options::default().keys(),
+                None,
+            )
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("FTAB entry"), "{error:#}");
+    }
 }
 
 #[test]
@@ -176,7 +239,11 @@ fn streamed_verification_matches_full_verification_for_nested_late_ftab() {
             interrupted: false,
         };
         assert_eq!(
-            firmware::payload_ranges_from(&mut index, bytes.len() as u64).unwrap(),
+            firmware::payloads_from(&mut index, bytes.len() as u64)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.range)
+                .collect::<Vec<_>>(),
             firmware::payload_ranges(&bytes, bytes.len() as u64).unwrap()
         );
         let expected = Sha256::digest(&payload).to_vec();
@@ -193,6 +260,7 @@ fn streamed_verification_matches_full_verification_for_nested_late_ftab() {
                     expected: Sha256::digest(&inner).to_vec(),
                 },
             ]),
+            ..Default::default()
         };
         let report = requirements
             .verify(
@@ -200,7 +268,8 @@ fn streamed_verification_matches_full_verification_for_nested_late_ftab() {
                 "valid-nested.ftab",
                 bytes.len() as u64,
                 &mut vec![0; 2 * 1024 * 1024],
-                &aea::Options::default(),
+                &mut aea::Options::default().keys(),
+                None,
             )
             .unwrap();
         assert_eq!(report.digests, 3);

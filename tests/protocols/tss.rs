@@ -194,33 +194,6 @@ fn trusted_file_hashes_are_never_replaced_with_server_measurement_markers() {
     assert!(tss::request(&device_info(), &id).is_err());
 }
 
-pub(super) fn measurement_property(name: &[u8; 4], value: &[u8]) -> Vec<u8> {
-    use asn1_rs::{Class, Header, Length, Tag, ToDer};
-    let mut body = img4::element(0x16, name);
-    body.extend_from_slice(value);
-    let body = img4::element(0x30, &body);
-    let header = Header::new(
-        Class::Private,
-        true,
-        Tag(u32::from_be_bytes(*name)),
-        Length::Definite(body.len()),
-    );
-    let mut encoded = Vec::new();
-    header.write_der_header(&mut encoded).unwrap();
-    encoded.extend(body);
-    encoded
-}
-
-pub(super) fn measurement_ticket(objects: &[u8]) -> Value {
-    let mut fields = img4::element(0x16, b"IM4M");
-    fields.extend(img4::element(0x02, &[0]));
-    fields
-        .extend(img4::element(0x31, &measurement_property(b"MANB", &img4::element(0x31, objects))));
-    fields.extend(img4::element(0x04, b"synthetic-signature"));
-    fields.extend(img4::element(0x30, &[]));
-    wire::dict([("ApImg4Ticket", Value::Data(img4::element(0x30, &fields)))])
-}
-
 #[test]
 fn server_generated_measurements_must_be_present_and_nonempty_in_the_returned_ticket() {
     let request = wire::dict([(
@@ -594,15 +567,6 @@ fn signing_rejects_an_identity_for_other_hardware_or_security_domain() {
             assert!(request(&device_info(), &id).is_err(), "{key}");
         }
     }
-}
-
-pub(super) fn hardware_properties(chip: u64, board: u64, domain: u64) -> Vec<u8> {
-    use asn1_rs::ToDer;
-    let mut props = Vec::new();
-    for (name, number) in [(b"CHIP", chip), (b"BORD", board), (b"SDOM", domain)] {
-        props.extend(measurement_property(name, &number.to_der_vec().unwrap()));
-    }
-    measurement_property(b"MANP", &img4::element(0x31, &props))
 }
 
 #[test]

@@ -11,9 +11,18 @@ pub const MAX_PLIST: usize = 512 * 1024 * 1024;
 /// Decode XML, binary or ASCII once, checking depth before the Value builder
 /// receives each collection event.
 pub(crate) fn decode_plist(bytes: &[u8]) -> Result<Value> {
-    use plist::stream::{Event as PlistEvent, Reader as PlistReader};
+    let events = plist::stream::Reader::new(io::Cursor::new(bytes));
+    Value::from_events(checked_plist_events(events)).map_err(Into::into)
+}
+
+pub(crate) type PlistEventResult = Result<plist::stream::OwnedEvent, plist::Error>;
+
+pub(crate) fn checked_plist_events(
+    events: impl Iterator<Item = PlistEventResult>,
+) -> impl Iterator<Item = PlistEventResult> {
+    use plist::stream::Event as PlistEvent;
     let mut depth = 0usize;
-    let events = PlistReader::new(io::Cursor::new(bytes)).map(|event| {
+    events.map(move |event| {
         let event = event?;
         match &event {
             PlistEvent::StartArray(_) | PlistEvent::StartDictionary(_) => {
@@ -30,8 +39,7 @@ pub(crate) fn decode_plist(bytes: &[u8]) -> Result<Value> {
             _ => {}
         }
         Ok(event)
-    });
-    Value::from_events(events).map_err(Into::into)
+    })
 }
 
 pub fn dict(items: impl IntoIterator<Item = (impl Into<String>, Value)>) -> Value {

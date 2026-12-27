@@ -22,13 +22,14 @@ pub struct Fdr {
     session: Session,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    errors: mpsc::Receiver<String>,
+    errors: mpsc::Receiver<anyhow::Error>,
 }
 
 impl Fdr {
     pub fn start(session: &Session) -> Result<Self> {
         let (mut control, port, version) = match control_handshake(session, 2) {
             Ok((control, port)) => (control, port, 2),
+            Err(error) if session.disconnected() => return Err(error),
             Err(error) => {
                 crate::log!(Debug, "fdr:control", "v2: {error:#}; falling back to v1");
                 let (control, port) = control_handshake(session, 1)?;
@@ -56,7 +57,7 @@ impl Fdr {
                         && !worker_stop.load(Ordering::Relaxed)
                     {
                         crate::log!(Error, "fdr:control", "{e:#}");
-                        let _ = tx.send(format!("FDR control failed: {e:#}"));
+                        let _ = tx.send(e.context("FDR control failed"));
                         worker_session.cancel();
                     }
                     // EOF on control also ends its proxy children. Otherwise idle
@@ -77,7 +78,7 @@ impl Fdr {
 
     pub fn check(&self) -> Result<()> {
         if let Ok(error) = self.errors.try_recv() {
-            bail!("{error}");
+            return Err(error);
         }
         Ok(())
     }

@@ -16,6 +16,24 @@ fn target_selection_skips_unreadable_neighbours_and_cached_other_ecids() {
 }
 
 #[test]
+fn target_selection_requires_a_unique_live_ecid_including_uncached_interfaces() {
+    for cached in [[Some(42), Some(42)], [Some(42), None], [None, None]] {
+        let devices = cached.into_iter().enumerate().map(|(i, value)| (value, i));
+        let error = find_ecid(42, devices, |i| Ok((42, i))).unwrap_err();
+        assert!(error.to_string().contains("multiple USB devices"));
+    }
+    let devices = [(None, 42), (None, 7), (Some(7), 99)].into_iter();
+    assert_eq!(
+        find_ecid(42, devices, |id| {
+            assert_ne!(id, 99);
+            Ok((id, id))
+        })
+        .unwrap(),
+        42
+    );
+}
+
+#[test]
 fn target_errors_retain_the_original_io_cause() {
     let error = find_ecid(42, [(Some(42), ())].into_iter(), |_| {
         Err::<(u64, ()), _>(

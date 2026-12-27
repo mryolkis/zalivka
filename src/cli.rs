@@ -4,10 +4,10 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use zalivka::{
     aea,
-    device::{parse_ecid, parse_pid},
+    device::{DeviceInfo, Mode, parse_ecid, parse_pid},
     drivers,
-    ipsw::{Behavior, Ipsw},
-    net, operations, restore, tss, usb, wire,
+    ipsw::{Behavior, FileVerification, FirmwareInfo, IdentitySummary, Ipsw},
+    net, operations, restore, tss, usb,
 };
 
 #[derive(Parser)]
@@ -15,12 +15,6 @@ use zalivka::{
     version = zalivka::VERSION,
     about = "Native Rust Mac DFU tools (experimental restore engine)"
 )]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
 enum Command {
     #[cfg(feature = "gui")]
     /// Open the native desktop interface.
@@ -37,10 +31,8 @@ enum Command {
         prompt: Option<String>,
     },
     /// Export or install host USB driver configuration.
-    Drivers {
-        #[command(subcommand)]
-        command: DriverCommand,
-    },
+    #[command(subcommand)]
+    Drivers(DriverCommand),
     /// List Apple devices currently in DFU or recovery mode.
     Detect {
         #[arg(long)]
@@ -92,11 +84,24 @@ enum Command {
         #[arg(long, value_parser = parse_ecid, conflicts_with = "identity", required_unless_present = "identity")]
         ecid: Option<u64>,
         /// Offline plan for an explicit identity. Does not check hardware compatibility.
-        #[arg(long, conflicts_with = "ecid", required_unless_present = "ecid")]
+        #[arg(long, required_unless_present = "ecid")]
         identity: Option<usize>,
         /// Validate an Upgrade identity for the Revive path.
         #[arg(long)]
         revive: bool,
+        /// Stream the selected OS and declared recoveryOS images, checking CRCs and applicable digests.
+        #[arg(long)]
+        check_filesystems: bool,
+        /// Local 32-byte AEA key in hex for the selected filesystem images.
+        #[arg(
+            long,
+            requires = "check_filesystems",
+            conflicts_with = "aea_private_key"
+        )]
+        aea_key: Option<String>,
+        /// Local PKCS#8 PEM key for public FCS images. Planning stays offline.
+        #[arg(long, requires = "check_filesystems")]
+        aea_private_key: Option<PathBuf>,
     },
     /// Write an Apple TSS request plist for the connected DFU device; no firmware upload.
     TssRequest {
@@ -116,7 +121,7 @@ enum Command {
         #[arg(long)]
         sha256: String,
     },
-    /// Automatically select and download Apple's current IPSW for a connected Mac.
+    /// Fetch Apple's current IPSW for a connected Mac and check the catalog checksum, including cache hits.
     Fetch {
         #[arg(long, value_parser = parse_ecid)]
         ecid: u64,
@@ -159,18 +164,27 @@ enum DriverCommand {
 }
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    write_json(std::io::stdout().lock(), value)
+}
+
+pub(super) fn write_json(writer: impl std::io::Write, value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(writer);
+    serde_json::to_writer_pretty(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()?;
     Ok(())
 }
 
 pub(super) fn run() -> Result<()> {
     #[cfg(feature = "gui")]
     if std::env::args_os().len() == 1 {
-        return crate::gui::run();
+        crate::gui::run();
+        return Ok(());
     }
     #[cfg(all(windows, feature = "gui"))]
     zalivka::platform::attach_parent_console();
-    match Cli::parse().command {
+    match Command::parse() {
         Command::RestoreLogs { ecid, output } => {
             restore::collect_logs(ecid, &output)?;
             println!("Restore diagnostics saved to {}", output.display());
@@ -180,7 +194,7 @@ pub(super) fn run() -> Result<()> {
         #[cfg(target_os = "macos")]
         Command::EnterDfuHelper { prompt } => zalivka::macos::run_dfu_helper(prompt.as_deref())?,
         #[cfg(feature = "gui")]
-        Command::Gui => crate::gui::run()?,
+        Command::Gui => crate::gui::run(),
         Command::Doctor => {
             let diagnostics = operations::doctor()?;
             print_json(&diagnostics)?;
@@ -189,7 +203,7 @@ pub(super) fn run() -> Result<()> {
                 "USB diagnostics found inaccessible devices; see the errors above"
             );
         }
-        Command::Drivers { command } => command.run()?,
+        Command::Drivers(command) => command.run()?,
         Command::BootState { ipsw, ecid, load_ibss } => {
             print_json(&restore::probe_boot_state(&ipsw, ecid, load_ibss)?)?;
         }
@@ -206,7 +220,31 @@ pub(super) fn run() -> Result<()> {
         }
         Command::Detect { json } => detect(json)?,
         Command::Inspect { ipsw, json } => inspect(&ipsw, json)?,
-        Command::Plan { ipsw, ecid, identity, revive } => plan(&ipsw, ecid, identity, revive)?,
+        Command::Plan {
+            ipsw,
+            ecid,
+            identity,
+            revive,
+            check_filesystems,
+            aea_key,
+            aea_private_key,
+        } => {
+            let target = match identity {
+                Some(index) => PlanTarget::Identity(index),
+                None => PlanTarget::Device(ecid.context("missing ECID")?),
+            };
+            let behavior = if revive {
+                Behavior::Update
+            } else {
+                Behavior::Erase
+            };
+            let options = check_filesystems
+                .then(|| {
+                    aea::Options::from_inputs(aea_key.as_deref(), aea_private_key.as_deref(), false)
+                })
+                .transpose()?;
+            print_json(&plan(&mut Ipsw::open(&ipsw)?, target, behavior, options.as_ref())?)?;
+        }
         Command::TssRequest { ipsw, ecid, identity, output } => {
             let usb = usb::RecoveryUsb::open(ecid)?;
             let ipsw = Ipsw::open(&ipsw)?;
@@ -220,7 +258,8 @@ pub(super) fn run() -> Result<()> {
             println!("Verified firmware saved to {}", output.display());
         }
         Command::Fetch { ecid, firmware_dir } => {
-            operations::fetch(ecid, firmware_dir.as_deref(), None)?;
+            let path = operations::fetch(ecid, firmware_dir.as_deref(), None)?;
+            println!("Verified firmware saved to {}", path.display());
         }
         Command::Restore { args, erase } => {
             ensure!(erase, "--erase is required");
@@ -278,19 +317,17 @@ fn detect(json: bool) -> Result<()> {
 }
 
 fn inspect(path: &Path, json: bool) -> Result<()> {
-    let ipsw = Ipsw::open(path)?;
-    let identities = ipsw.identity_summaries().collect::<Result<Vec<_>>>()?;
-    let field = |key| wire::get(&ipsw.manifest, &[key]).cloned().unwrap_or_else(|_| "?".into());
-    let version = field("ProductVersion");
-    let build = field("ProductBuildVersion");
+    let (firmware, identities) = Ipsw::inspect(path)?;
+    let version = firmware.version.as_deref().unwrap_or("?");
+    let build = firmware.build.as_deref().unwrap_or("?");
     if json {
-        return print_json(&json!({"version": version, "build": build, "identities": identities}));
+        return print_json(&json!({
+            "version": version, "build": build, "products": firmware.products,
+            "build_manifest_sha256": firmware.build_manifest_sha256, "identities": identities,
+        }));
     }
-    println!(
-        "Version: {}  Build: {}",
-        version.as_string().unwrap_or("?"),
-        build.as_string().unwrap_or("?")
-    );
+    println!("Version: {version}  Build: {build}");
+    println!("Products: {}", firmware.products.join(", "));
     for identity in identities {
         println!(
             "[{}] {}  CPID {:04x}  BDID {:02x}  {}  {} ({} components)",
@@ -306,40 +343,89 @@ fn inspect(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn plan(path: &Path, ecid: Option<u64>, identity: Option<usize>, revive: bool) -> Result<()> {
-    let behavior = if revive {
-        Behavior::Update
-    } else {
-        Behavior::Erase
-    };
-    let mut ipsw = Ipsw::open(path)?;
-    let mut identity = if let Some(index) = identity {
-        ipsw.identity(index)?
-    } else {
-        let device = usb::detect()?
-            .into_iter()
-            .find(|d| Some(d.ecid) == ecid)
-            .context("DFU device with this ECID not found")?;
-        ipsw.select_behavior(&device, None, behavior)?
+fn plan_target(devices: Vec<DeviceInfo>, ecid: u64) -> Result<DeviceInfo> {
+    let mut matching = devices.into_iter().filter(|device| device.ecid == ecid);
+    let device = matching.next().context("DFU device with this ECID not found")?;
+    ensure!(matching.next().is_none(), "multiple USB devices report ECID {ecid:016x}");
+    ensure!(device.mode.can_restore(), "enter DFU before planning a restore");
+    Ok(device)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlanTarget {
+    Device(u64),
+    Identity(usize),
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Plan {
+    ecid: Option<String>,
+    device_mode: Option<Mode>,
+    pub(super) hardware_checked: bool,
+    pub(super) port_controller_checked: bool,
+    pub(super) firmware: FirmwareInfo,
+    pub(super) identity: IdentitySummary,
+    pub(super) filesystem_bytes: u64,
+    pub(super) filesystem_checks: Option<Vec<FileVerification>>,
+    boot_components_verified: bool,
+    hardware_restore_validated: bool,
+    validation_scope: &'static str,
+    limitations: [&'static str; 2],
+    iboot_firmware_stages: [Vec<restore::IBootStep>; 2],
+    runtime_operations_known: bool,
+}
+
+/// Shared by the terminal and desktop. No upload, signing or key download.
+pub(super) fn plan(
+    ipsw: &mut Ipsw,
+    target: PlanTarget,
+    behavior: Behavior,
+    filesystems: Option<&aea::Options>,
+) -> Result<Plan> {
+    let (mut identity, ecid, mode) = match target {
+        PlanTarget::Identity(index) => (ipsw.identity(index)?, None, None),
+        PlanTarget::Device(ecid) => {
+            let device = plan_target(usb::detect()?, ecid)?;
+            let identity = ipsw.select_behavior(&device, None, behavior)?;
+            // Port DFU exposes the controller, not the SoC signing parameters.
+            if device.mode == Mode::Dfu {
+                identity.device_parameters(&device)?;
+            } else {
+                restore::check_port_dfu(ipsw, &device, &identity)?;
+            }
+            (identity, Some(format!("{ecid:016x}")), Some(device.mode))
+        }
     };
     let summary = identity.summary()?;
     identity.validate_behavior(behavior)?;
-    let stages = restore::preflight(&mut ipsw, &mut identity)?;
-    print_json(&json!({
-        "ecid": ecid.map(|n| format!("{n:016x}")),
-        "hardware_checked": ecid.is_some(),
-        "identity": summary,
-        "filesystem_bytes": ipsw.size(identity.path("OS")?)?,
-        "boot_components_verified": true,
-        "hardware_restore_validated": false,
-        "validation_scope": "this plan checks boot components; it does not perform a hardware restore",
-        "limitations": [
+    let stages = restore::preflight(ipsw, &mut identity)?;
+    let checks = filesystems
+        .map(|options| ipsw.check_filesystems_with_options(&identity, options))
+        .transpose()?;
+    zalivka::progress::check_cancelled()?;
+    Ok(Plan {
+        ecid,
+        device_mode: mode,
+        hardware_checked: mode == Some(Mode::Dfu),
+        port_controller_checked: mode == Some(Mode::PortDfu),
+        firmware: ipsw.firmware_info()?,
+        identity: summary,
+        filesystem_bytes: ipsw.size(identity.path("OS")?)?,
+        filesystem_checks: checks,
+        boot_components_verified: true,
+        hardware_restore_validated: false,
+        validation_scope: if filesystems.is_some() {
+            "boot components and selected filesystems, subject to the reported skipped checks"
+        } else {
+            "boot components only"
+        },
+        limitations: [
             "firmware updaters require explicit device requests or an unambiguous namespace with a verified plist payload bundle",
-            "reconnection requires restored to continue and issue fresh data requests; no byte-offset replay"
+            "reconnection requires restored to continue and issue fresh data requests; no byte-offset replay",
         ],
-        "iboot_firmware_stages": stages,
-        "runtime_operations_known": false
-    }))
+        iboot_firmware_stages: stages,
+        runtime_operations_known: false,
+    })
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use hpke::{Deserializable, Kem, OpModeR, aead::AesGcm256, kdf::HkdfSha256, kem::
 use p256::{SecretKey, elliptic_curve::sec1::ToSec1Point, pkcs8::DecodePrivateKey};
 use sha2::{Digest, Sha256};
 mod verify;
+pub(crate) use verify::{Keys, verify_with_keys};
 pub use verify::{Options, Verification, verify};
 
 const MAX_KEY_SIZE: usize = 64 * 1024;
@@ -115,12 +116,15 @@ impl PublicFcs {
     }
 
     pub fn fetch_key(&self) -> Result<[u8; 32]> {
-        let pem = crate::storage::read_limited(
+        self.unwrap_key(&self.fetch_pem()?)
+    }
+
+    fn fetch_pem(&self) -> Result<Vec<u8>> {
+        crate::storage::read_limited(
             crate::net::get(&self.url)?.body_mut().as_reader(),
             MAX_KEY_SIZE as u64,
             "public FCS key response exceeds 64 KiB",
-        )?;
-        self.unwrap_key(&pem)
+        )
     }
 
     pub fn unwrap_key(&self, pem: &[u8]) -> Result<[u8; 32]> {

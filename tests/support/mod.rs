@@ -1,7 +1,8 @@
 //! Data builders and assertions shared by protocol and unit tests.
-use crate::wire;
+use crate::{img4, ipsw::Identity, wire};
 use anyhow::Result;
 use plist::Value;
+use sha2::{Digest, Sha384};
 use std::io::{self, Cursor, Read, Write};
 
 /// Model a bidirectional stream, optionally limiting each read to one fragment.
@@ -251,4 +252,110 @@ pub(crate) fn catalog_fixture(key: &str, product: &str, checksum: &str, url: &st
             )]),
         ),
     ])
+}
+
+pub(crate) fn im4p(kind: &[u8]) -> Vec<u8> {
+    let mut fields = img4::element(0x16, b"IM4P");
+    fields.extend(img4::element(0x16, kind));
+    fields.extend(img4::element(0x16, b"test"));
+    fields.extend(img4::element(4, b"firmware payload"));
+    img4::element(0x30, &fields)
+}
+
+pub(crate) const FIXTURE_COMPONENTS: [&str; 6] = [
+    "iBSS",
+    "iBEC",
+    "RestoreRamDisk",
+    "RestoreDeviceTree",
+    "RestoreKernelCache",
+    "OS",
+];
+
+pub(crate) fn identity() -> Identity {
+    let mut manifest = plist::Dictionary::new();
+    let bytes = im4p(b"test");
+    for name in FIXTURE_COMPONENTS {
+        manifest.insert(
+            name.into(),
+            wire::dict([
+                ("Trusted", true.into()),
+                ("Digest", Value::Data(Sha384::digest(&bytes).to_vec())),
+                (
+                    "Info",
+                    wire::dict([
+                        ("Path", format!("Firmware/{name}").into()),
+                        ("Personalize", true.into()),
+                        (
+                            "Img4PayloadType",
+                            match name {
+                                "iBSS" => "ibss",
+                                "iBEC" => "ibec",
+                                "RestoreRamDisk" => "rdsk",
+                                "RestoreDeviceTree" => "rdtr",
+                                "RestoreKernelCache" => "rkrn",
+                                _ => "test",
+                            }
+                            .into(),
+                        ),
+                        (
+                            "RestoreRequestRules",
+                            Value::Array(vec![wire::dict([
+                                ("Conditions", wire::dict([] as [(&str, Value); 0])),
+                                (
+                                    "Actions",
+                                    wire::dict([("EPRO", true.into()), ("ESEC", true.into())]),
+                                ),
+                            ])]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+    }
+    Identity::new(
+        0,
+        wire::dict([
+            ("ApChipID", "0x8103".into()),
+            ("ApBoardID", "0x0a".into()),
+            ("ApSecurityDomain", "0x01".into()),
+            ("UniqueBuildID", Value::Data(vec![1; 20])),
+            ("Manifest", Value::Dictionary(manifest)),
+            (
+                "Info",
+                wire::dict([
+                    ("DeviceClass", "j313ap".into()),
+                    ("RestoreBehavior", "Erase".into()),
+                    ("Variant", "Customer Erase Install (IPSW)".into()),
+                    ("MacOSVariant", "macOS Customer".into()),
+                ]),
+            ),
+        ]),
+    )
+}
+
+pub(crate) fn measurement_property(name: &[u8; 4], value: &[u8]) -> Vec<u8> {
+    use asn1_rs::{Class, Header, Length, Tag, ToDer};
+    let mut body = img4::element(0x16, name);
+    body.extend_from_slice(value);
+    let body = img4::element(0x30, &body);
+    let header = Header::new(
+        Class::Private,
+        true,
+        Tag(u32::from_be_bytes(*name)),
+        Length::Definite(body.len()),
+    );
+    let mut encoded = Vec::new();
+    header.write_der_header(&mut encoded).unwrap();
+    encoded.extend(body);
+    encoded
+}
+
+pub(crate) fn measurement_ticket(objects: &[u8]) -> Value {
+    let mut fields = img4::element(0x16, b"IM4M");
+    fields.extend(img4::element(0x02, &[0]));
+    fields
+        .extend(img4::element(0x31, &measurement_property(b"MANB", &img4::element(0x31, objects))));
+    fields.extend(img4::element(0x04, b"synthetic-signature"));
+    fields.extend(img4::element(0x30, &[]));
+    wire::dict([("ApImg4Ticket", Value::Data(img4::element(0x30, &fields)))])
 }

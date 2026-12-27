@@ -227,7 +227,15 @@ fn filesystem_fixture(
     compression: zip::CompressionMethod,
     corrupt: bool,
 ) -> (tempfile::NamedTempFile, Identity, Vec<u8>) {
-    let image = vec![0x35; 128 * 1024 + 17];
+    filesystem_fixture_of_size(compression, corrupt, 128 * 1024 + 17)
+}
+
+fn filesystem_fixture_of_size(
+    compression: zip::CompressionMethod,
+    corrupt: bool,
+    size: usize,
+) -> (tempfile::NamedTempFile, Identity, Vec<u8>) {
+    let image = vec![0x35; size];
     let identity = Identity::new(
         0,
         crate::wire::dict([(
@@ -250,6 +258,139 @@ fn filesystem_fixture(
         crate::test_support::corrupt_crc(file.path(), "OS.dmg");
     }
     (file, identity, image)
+}
+
+#[test]
+fn large_verified_stream_joins_both_workers_on_late_device_and_zip_errors() {
+    use sha2::{Digest, Sha384};
+    struct Sink(usize);
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.0 >= 6 * STREAM_CHUNK {
+                return Err(io::Error::other("device stopped receiving"));
+            }
+            self.0 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for corrupt in [false, true] {
+        let (file, mut id, image) = filesystem_fixture_of_size(
+            zip::CompressionMethod::Deflated,
+            corrupt,
+            16 * STREAM_CHUNK + 97,
+        );
+        crate::test_support::manifest_mut(&mut id)["OS"]
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("Digest".into(), plist::Value::Data(Sha384::digest(&image).to_vec()));
+        let mut ipsw = Ipsw::open(file.path()).unwrap();
+        let mut sink = Sink(0);
+        let failure = ipsw.stream_component(&id, "OS", &mut sink).unwrap_err();
+        assert_eq!(failure.to_string(), "device stopped receiving");
+        assert_eq!(sink.0, 6 * STREAM_CHUNK);
+        let mut received = Vec::new();
+        let result = ipsw.stream_component(&id, "OS", &mut received);
+        if corrupt {
+            let failure = format!("{:#}", result.unwrap_err());
+            assert!(failure.contains("Invalid checksum"), "{failure}");
+            assert!(image.starts_with(&received));
+        } else {
+            result.unwrap();
+            assert_eq!(received, image);
+        }
+    }
+}
+
+#[test]
+fn filesystem_plans_reject_online_options_before_processing_an_image() {
+    let (archive, id, _) = filesystem_fixture(zip::CompressionMethod::Deflated, true);
+    let mut ipsw = Ipsw::open(archive.path()).unwrap();
+    let options = crate::aea::Options { online: true, ..Default::default() };
+    let error = ipsw.check_filesystems_with_options(&id, &options).unwrap_err();
+    assert!(error.to_string().contains("requires offline AEA options"));
+    assert!(ipsw.prepared_images.is_empty());
+}
+
+#[test]
+fn filesystem_verification_checks_shared_digests_before_caching() {
+    use crate::test_support::manifest_mut;
+    use sha2::{Digest, Sha256, Sha384};
+
+    for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
+        let (archive, mut restore, bytes) = filesystem_fixture(compression, false);
+        let mut recovery = restore.clone();
+        let set_digest = |id: &mut Identity, digest| {
+            manifest_mut(id)["OS"]
+                .as_dictionary_mut()
+                .unwrap()
+                .insert("Digest".into(), plist::Value::Data(digest));
+        };
+        let mut ipsw = Ipsw::open(archive.path()).unwrap();
+        set_digest(&mut restore, Sha256::digest(&bytes).to_vec());
+        set_digest(&mut recovery, Sha384::digest(b"wrong image").to_vec());
+        let error = ipsw.prepare_filesystems(&restore, Some(&recovery)).unwrap_err();
+        assert!(format!("{error:#}").contains("manifest digest mismatch: OS.dmg"));
+        assert!(ipsw.prepared_images.is_empty());
+        set_digest(&mut recovery, Sha384::digest(&bytes).to_vec());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = events.clone();
+        crate::progress::Context::new(move |event| {
+            if let crate::progress::Event::Transfer(update) = event
+                && update.finished
+            {
+                output.lock().unwrap().push(update.completed);
+            }
+        })
+        .run(|| ipsw.prepare_filesystems(&restore, Some(&recovery)))
+        .unwrap();
+        assert_eq!(*events.lock().unwrap(), [bytes.len() as u64]);
+        set_digest(&mut restore, vec![0; 32]);
+        assert!(ipsw.prepare_filesystem(&restore).is_err());
+    }
+}
+
+#[test]
+fn encrypted_filesystem_keeps_its_original_bytes_and_reports_skipped_plaintext() {
+    use crate::test_support::manifest_mut;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/aea-verification.json")).unwrap();
+    let encrypted = STANDARD
+        .decode(vectors["vectors"][0]["archive"].as_str().unwrap())
+        .unwrap();
+    let (_, mut id, _) = filesystem_fixture(zip::CompressionMethod::Stored, false);
+    manifest_mut(&mut id)["OS"]
+        .as_dictionary_mut()
+        .unwrap()
+        .insert("Digest".into(), plist::Value::Data(vec![0; 32]));
+    let file = crate::test_support::ipsw(
+        &crate::wire::dict([
+            ("BuildIdentities", plist::Value::Array(vec![id.value.clone()])),
+            ("SupportedProductTypes", plist::Value::Array(vec!["Mac".into()])),
+        ]),
+        &[("OS.dmg", &encrypted)],
+        zip::CompressionMethod::Deflated,
+    );
+    let mut ipsw = Ipsw::open(file.path()).unwrap();
+    let skipped = Arc::new(AtomicBool::new(false));
+    let observed = skipped.clone();
+    crate::progress::Context::new(move |event| {
+        if let crate::progress::Event::Log(record) = event
+            && record.level == crate::logging::Level::Warning
+            && record.message.contains("ZIP CRC only")
+        {
+            observed.store(true, Ordering::Release);
+        }
+    })
+    .run(|| ipsw.prepare_filesystem(&id))
+    .unwrap();
+    assert!(skipped.load(Ordering::Acquire));
+    let mut actual = Vec::new();
+    ipsw.stream("OS.dmg", &mut actual).unwrap();
+    assert_eq!(actual, encrypted);
 }
 
 #[test]
@@ -283,7 +424,10 @@ fn filesystem_preparation_rejects_storage_and_crc_failures_before_caching_an_ima
     let (archive, identity, _) = filesystem_fixture(zip::CompressionMethod::Deflated, false);
     let mut ipsw = Ipsw::open(archive.path()).unwrap();
     let not_a_directory = tempfile::NamedTempFile::new().unwrap();
-    assert!(ipsw.prepare_filesystem_in(&identity, not_a_directory.path()).is_err());
+    assert!(
+        ipsw.process_filesystem(&identity, None, Some(not_a_directory.path()), &Default::default())
+            .is_err()
+    );
     assert!(ipsw.prepared_images.is_empty());
     let (archive, identity, _) = filesystem_fixture(zip::CompressionMethod::Deflated, true);
     let mut ipsw = Ipsw::open(archive.path()).unwrap();

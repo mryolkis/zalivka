@@ -43,14 +43,14 @@ impl RestoreSession {
             &mut service
         };
         self.context
-            .serve_on(&mut self.ipsw, session, out, message, (kind, data_type))
+            .serve_on(|| Ok(&mut self.ipsw), session, out, message, (kind, data_type))
     }
 }
 
 impl RestoreContext {
-    pub(super) fn serve_on(
+    pub(super) fn serve_on<'a>(
         &self,
-        ipsw: &mut Ipsw,
+        ipsw: impl FnOnce() -> Result<&'a mut Ipsw>,
         session: &Session,
         out: &mut MuxStream,
         message: &Value,
@@ -65,7 +65,7 @@ impl RestoreContext {
         // paths. Dedicated RecoveryOS* requests use the recovery signature instead.
         let response = match data_type {
             Asr | RecoveryAsr => {
-                return serve_asr(ipsw, identity()?, out);
+                return serve_asr(ipsw()?, identity()?, out);
             }
             BuildIdentity => {
                 let id = identity()?;
@@ -91,33 +91,35 @@ impl RestoreContext {
             Component(tag) => {
                 let id = identity()?;
                 let component = id.require_component_type(tag)?;
-                let bytes = ipsw.personalized(id, component, &self.restore.ticket)?;
+                let bytes = ipsw()?.personalized(id, component, &self.restore.ticket)?;
                 wire::dict([(format!("{kind}File"), Value::Data(bytes))])
             }
             PersonalizedBootObject | SourceBootObject => {
-                return self.serve_boot_object(ipsw, session, out, message, data_type);
+                return self.serve_boot_object(ipsw()?, session, out, message, data_type);
             }
             RecoveryImage => {
                 let path = self.require_recovery()?.identity.path("OS")?;
-                return self.stream_file(ipsw, out, session, "RecoveryOS", path);
+                let requested = wire::number_or(message, &["Arguments", "DataChunkSize"], 0)?;
+                return self.stream_file(ipsw()?, out, session, "RecoveryOS", path, requested);
             }
             RecoveryVersion => self.recovery_version()?,
             RecoveryAsset => {
                 let key = wire::string(message, &["Arguments", "FWOverrideKey"])?;
-                self.recovery_assets(ipsw, Some(key))?
+                self.recovery_assets(ipsw()?, Some(key))?
             }
-            RecoveryFirmware => self.recovery_assets(ipsw, None)?,
+            RecoveryFirmware => self.recovery_assets(ipsw()?, None)?,
             RecoveryLocalPolicy => self.recovery_local_policy(message)?,
-            Images => image_data(ipsw, identity()?, &self.restore.ticket, kind, message)?,
-            Nor => nor_data(ipsw, identity()?, &self.restore.ticket, message)?,
-            Bootability => return bootability(ipsw, out),
+            Images => image_data(ipsw()?, identity()?, &self.restore.ticket, kind, message)?,
+            Nor => nor_data(ipsw()?, identity()?, &self.restore.ticket, message)?,
+            Bootability => return bootability(ipsw()?, out),
             Asset => return serve_asset(&self.assets, out, message),
             Firmware => {
                 let args = wire::get(message, &["Arguments"])?;
                 let response = if let Some(response) = crate::firmware::canary_response(args)? {
                     response
                 } else {
-                    let update = crate::firmware::prepare(ipsw, identity()?, &self.device, args)?;
+                    let update =
+                        crate::firmware::prepare(ipsw()?, identity()?, &self.device, args)?;
                     let response = tss::send_raw(update.request())?;
                     update.finish(response)?
                 };
@@ -153,6 +155,7 @@ impl RestoreContext {
     ) -> Result<()> {
         let id = self.request_identity(message, data_type)?;
         let name = wire::string(message, &["Arguments", "ImageName"])?;
+        let requested = wire::number_or(message, &["Arguments", "DataChunkSize"], 0)?;
         let global = name == "__GlobalManifest__";
         let global_optional =
             global && wire::flag(message, &["Arguments", "GlobalManifestOptional"])?;
@@ -166,11 +169,17 @@ impl RestoreContext {
             crate::log!(Debug, "restored:data", "GlobalManifest missing: {path}");
             return wire::send(out, &wire::dict([("FileDataDone", true.into())]));
         }
-        if data_type == DataType::PersonalizedBootObject && !name.starts_with("__") {
+        if matches!(name, "__GlobalManifest__" | "__RestoreVersion__" | "__SystemVersion__") {
+            self.stream_file(ipsw, out, session, name, &path, requested)
+        } else if data_type == DataType::PersonalizedBootObject {
             let bytes = ipsw.personalized(id, name, &self.restore.ticket)?;
-            send_file_data(out, session, &self.assets, name, &bytes)
+            send_file_data(out, session, &self.assets, name, &bytes, requested)
         } else {
-            self.stream_file(ipsw, out, session, name, &path)
+            let size = ipsw.size(&path)?;
+            let mut writer =
+                FileDataWriter::new(out, session, &self.assets, name, Some(size), requested);
+            ipsw.stream_component(id, name, &mut writer)?;
+            writer.finish()
         }
     }
 
@@ -181,15 +190,17 @@ impl RestoreContext {
         session: &Session,
         name: &str,
         path: &str,
+        requested: u64,
     ) -> Result<()> {
         let size = ipsw.size(path)?;
-        let mut writer = FileDataWriter::new(out, session, &self.assets, name, Some(size));
+        let mut writer =
+            FileDataWriter::new(out, session, &self.assets, name, Some(size), requested);
         ipsw.stream(path, &mut writer)?;
         writer.finish()
     }
 }
 
-pub(super) fn serve_asset(
+fn serve_asset(
     assets: &net::AssetClient,
     out: &mut impl std::io::Write,
     message: &Value,

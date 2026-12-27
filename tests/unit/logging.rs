@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn trace_summaries_omit_authorization_and_signed_url_queries() {
+    let message = crate::wire::dict([
+        ("MsgType", "DataRequestMsg".into()),
+        ("AUTHORIZATION", "Bearer sensitive-value".into()),
+        ("Cookie", "session=sensitive-value".into()),
+        ("DAWTKN", "sensitive-value".into()),
+        ("URL", "https://apple.com/asset?token=sensitive-value".into()),
+    ]);
+    let summary = plist_summary(&message);
+    assert!(summary.contains("DataRequestMsg"));
+    assert!(summary.contains("https://apple.com/asset"));
+    assert_eq!(summary.matches("[redacted]").count(), 3);
+    assert!(!summary.contains("sensitive-value"));
+}
+
+#[test]
 fn plist_summaries_keep_identifiers_and_sizes_without_expanding_payloads() {
     let message = crate::wire::dict([
         ("MsgType", "DataRequestMsg".into()),

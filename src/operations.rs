@@ -41,8 +41,10 @@ impl Restore {
             self.apple_connect_data.as_deref(),
         )?;
         let ipsw = if let Some(path) = self.ipsw {
+            progress::Event::RestoreStage("Reading IPSW metadata").emit();
             Ipsw::open(&path)?
         } else {
+            progress::Event::RestoreStage("Preparing compatible firmware").emit();
             let device = usb::RecoveryUsb::open(self.ecid)?.info;
             ensure!(device.mode.can_restore(), "enter DFU before restoring");
             let directory = self.firmware_dir.map_or_else(catalog::cache_directory, Ok)?;
@@ -69,11 +71,16 @@ pub fn verify_with_options(
     options: &crate::aea::Options,
 ) -> Result<Verification> {
     crate::log!(Info, "ipsw", "Verifying archive: {}", path.display());
-    if let Some(checksum) = checksum {
-        net::verify_file(path, &crate::device::decode_hex(checksum)?)?;
-    }
-    let mut report = Ipsw::open(path)?.verify_all_with_options(options)?;
+    let checksum = checksum.map(crate::device::decode_hex).transpose()?;
+    let mut ipsw = if let Some(checksum) = &checksum {
+        let file = net::verified_file(path, checksum)?;
+        Ipsw::from_file(path, file)?
+    } else {
+        Ipsw::open(path)?
+    };
+    let mut report = ipsw.verify_all_with_options(options)?;
     report.archive_checksum_verified = checksum.is_some();
+    report.archive_checksum = checksum.map(|bytes| base16ct::lower::encode_string(&bytes));
     crate::log!(
         Info,
         "ipsw",
@@ -81,15 +88,19 @@ pub fn verify_with_options(
         report.entries,
         report.manifest_digests
     );
-    if !report.aea_content_digests_not_checked.is_empty() {
+    let unchecked_aea = report.unchecked_aea_files();
+    if unchecked_aea > 0 {
+        crate::log!(Warning, "ipsw", "AEA content checks skipped: {unchecked_aea}");
+    }
+    let incomplete_im4m = report.incomplete_im4m();
+    if incomplete_im4m > 0 {
         crate::log!(
             Warning,
             "ipsw",
-            "AEA content checks skipped: {}",
-            report.aea_content_digests_not_checked.len()
+            "IM4M tickets with incomplete digest checks: {incomplete_im4m}"
         );
     }
-    let crc_only = report.files.iter().filter(|file| file.crc_only).count();
+    let crc_only = report.crc_only_files();
     crate::log!(
         Info,
         "ipsw",
@@ -98,10 +109,12 @@ pub fn verify_with_options(
     );
     crate::log!(Info, "ipsw", "Apple ticket signatures not authenticated");
     for file in &report.files {
+        progress::check_cancelled()?;
         for reason in &file.skipped_checks {
             crate::log!(Debug, "ipsw:coverage", "{}: {reason}", file.path);
         }
     }
+    progress::check_cancelled()?;
     Ok(report)
 }
 
@@ -114,8 +127,7 @@ pub fn fetch(
     let directory = directory
         .map(Path::to_path_buf)
         .map_or_else(catalog::cache_directory, Ok)?;
-    let ipsw = catalog::obtain(&device, &directory, None, Behavior::Erase, release)?;
-    let path = ipsw.path().to_path_buf();
+    let path = catalog::fetch(&device, &directory, release)?;
     crate::log!(Info, "firmware", "Saved: {}", path.display());
     Ok(path)
 }

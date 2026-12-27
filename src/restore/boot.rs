@@ -1,11 +1,11 @@
 //! iBoot preparation and the explicitly requested RAM-only boot-state probe.
-use super::{SignedIdentity, options::boot_arguments};
+use super::{RestoreStage, SignedIdentity, options::boot_arguments};
 use crate::{
     device::{DeviceInfo, Mode},
     dfu, img4,
     ipsw::{Behavior, Identity, Ipsw, iboot_stage},
     tss,
-    usb::RecoveryUsb,
+    usb::{RecoveryTransport, RecoveryUsb},
 };
 use anyhow::{Context, Result, ensure};
 use plist::Value;
@@ -19,6 +19,17 @@ use std::{
 pub enum IBootStep {
     Component(String),
     Command(&'static str),
+}
+
+/// Read the identity from the handle that will actually receive this stage.
+pub(super) trait BootUsb: RecoveryTransport {
+    fn info(&self) -> &DeviceInfo;
+}
+
+impl BootUsb for RecoveryUsb {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
 }
 
 /// MobileDevice's stage preparation: ANS, parameters, iBootData, DCP, remainder.
@@ -113,9 +124,9 @@ pub fn probe_boot_state(path: &Path, ecid: u64, load_ibss: bool) -> Result<serde
         let component = ipsw.verify_boot_component(&identity, name)?;
         let ticket = tss::send_for_identity(&tss::request(&usb.info, &identity)?, &identity)
             .context("personalizing diagnostic iBSS")?;
-        let bytes = img4::personalize_with_metadata(name, &component, &ticket, &identity.value)?;
+        let bytes = img4::personalize_component(name, component.into(), &ticket, &identity.value)?;
         crate::log!(Debug, "boot", "iBSS in RAM: {} B", bytes.len());
-        usb = boot_ibss(usb, &bytes, Some(Mode::Recovery))?;
+        usb = boot_ibss(usb, &bytes, Some(Mode::Recovery), wait_recovery)?;
     }
     let mut variables = serde_json::Map::new();
     for name in [
@@ -187,19 +198,19 @@ impl SignedIdentity {
     fn send_component(
         &self,
         ipsw: &mut Ipsw,
-        usb: &mut RecoveryUsb,
+        usb: &mut impl BootUsb,
         name: &str,
         ticket: &Value,
     ) -> Result<()> {
         let bytes = ipsw.personalized(&self.identity, name, ticket)?;
         crate::log!(Debug, "boot", "Sending {name}: {} B", bytes.len());
-        dfu::upload(usb, usb.info.mode, &bytes, true).with_context(|| format!("uploading {name}"))
+        dfu::upload(usb, usb.info().mode, &bytes, true).with_context(|| format!("uploading {name}"))
     }
 
     fn send_boot_object(
         &self,
         ipsw: &mut Ipsw,
-        usb: &mut RecoveryUsb,
+        usb: &mut impl BootUsb,
         tag: &[u8; 4],
     ) -> Result<()> {
         let name = self.identity.require_component_type(tag)?;
@@ -208,49 +219,64 @@ impl SignedIdentity {
 
     // Errors before bootx stop immediately. A bootx USB error must be resolved
     // by checking the restore service's identity after closing iBoot USB.
-    pub(super) fn boot(
+    pub(super) fn boot<U: BootUsb>(
         &mut self,
         ipsw: &mut Ipsw,
-        usb: RecoveryUsb,
+        usb: U,
         stages: &[Vec<IBootStep>; 2],
+        mut reconnect: impl FnMut(u64, Option<Mode>) -> Result<U>,
+        mut send: impl FnMut(&Value) -> Result<Value>,
     ) -> Result<(DeviceInfo, Option<anyhow::Error>)> {
-        let mut device = usb.info.clone();
+        let mut device = self.identity.device_parameters(usb.info())?;
         let macos = self.identity.is_macos()?;
-        ensure!(usb.info.mode == Mode::Dfu, "restore must start in ROM DFU mode");
+        ensure!(device.mode == Mode::Dfu, "restore must start in ROM DFU mode");
         let mut usb = {
+            RestoreStage("Loading the first bootloader (iBSS)").emit();
             let name = self.identity.require_component_type(b"ibss")?;
             let bytes = ipsw.personalized(&self.identity, name, &self.ticket)?;
             crate::log!(Debug, "boot", "Sending {name}: {} B", bytes.len());
-            boot_ibss(usb, &bytes, macos.then_some(Mode::Recovery))?
+            boot_ibss(usb, &bytes, macos.then_some(Mode::Recovery), &mut reconnect)?
         };
-        if usb.info.ap_nonce != device.ap_nonce || usb.info.sep_nonce != device.sep_nonce {
+        let ibss = self.identity.device_parameters(usb.info())?;
+        if ibss.ap_nonce != device.ap_nonce || ibss.sep_nonce != device.sep_nonce {
+            RestoreStage("Requesting firmware signatures from Apple").emit();
             crate::log!(Info, "boot", "Refreshing signatures after iBSS");
-            device = usb.info.clone();
-            self.ticket =
-                tss::send_for_identity(&tss::request(&device, &self.identity)?, &self.identity)
-                    .context("personalizing restore firmware after iBSS nonce change")?;
+            device = ibss;
+            self.ticket = tss::issue(
+                &tss::request(&device, &self.identity)?,
+                Some(&self.identity),
+                &mut send,
+            )
+            .context("personalizing restore firmware after iBSS nonce change")?;
         }
+        RestoreStage("Preparing the second bootloader (iBEC)").emit();
         if macos {
             ensure!(
-                usb.info.mode == Mode::Recovery,
+                usb.info().mode == Mode::Recovery,
                 "Apple Silicon iBSS did not expose the iBoot recovery transport"
             );
-            let local =
-                tss::send(&tss::local_policy_request(&device, tss::ticket(&self.ticket)?, None)?)
-                    .context("personalizing initial Ap,LocalPolicy for iBoot")?;
+            let local = tss::issue(
+                &tss::local_policy_request(&device, tss::ticket(&self.ticket)?, None)?,
+                None,
+                &mut send,
+            )
+            .context("personalizing initial Ap,LocalPolicy for iBoot")?;
             self.send_component(ipsw, &mut usb, "Ap,LocalPolicy", &local)?;
             dfu::command(&mut usb, "lpolrestore", false)?;
             self.send_iboot_firmware(ipsw, &mut usb, true, &stages[0])?;
         }
         self.send_boot_object(ipsw, &mut usb, b"ibec")?;
-        if usb.info.mode == Mode::Recovery {
+        if usb.info().mode == Mode::Recovery {
             dfu::command(&mut usb, "go", true)?;
         }
         drop(usb);
-        let mut usb = wait_recovery(device.ecid, Some(Mode::Recovery))?;
-        usb.info = self.identity.device_parameters(&usb.info)?;
-        validate_reconnected_device(&device, &usb.info)
+        RestoreStage("Waiting for the Mac in Recovery mode").emit();
+        let mut usb = reconnect(device.ecid, Some(Mode::Recovery))?;
+        ensure!(usb.info().mode == Mode::Recovery, "iBEC did not expose Recovery mode");
+        let ibec = self.identity.device_parameters(usb.info())?;
+        validate_reconnected_device(&device, &ibec)
             .context("hardware identity changed after iBEC")?;
+        RestoreStage("Loading the restore environment").emit();
         self.send_iboot_firmware(ipsw, &mut usb, false, &stages[1])?;
         self.send_boot_object(ipsw, &mut usb, b"rdsk")?;
         dfu::command(&mut usb, "ramdisk", false)?;
@@ -268,7 +294,7 @@ impl SignedIdentity {
     fn send_iboot_firmware(
         &self,
         ipsw: &mut Ipsw,
-        usb: &mut RecoveryUsb,
+        usb: &mut impl BootUsb,
         stage1: bool,
         steps: &[IBootStep],
     ) -> Result<()> {
@@ -314,14 +340,18 @@ impl SignedIdentity {
 
 /// Both diagnostic and restore boots retire the DFU handle before reconnecting.
 /// A reset error alone never proves that the expected device reached iBSS.
-fn boot_ibss(mut usb: RecoveryUsb, bytes: &[u8], mode: Option<Mode>) -> Result<RecoveryUsb> {
-    let expected = usb.info.clone();
+fn boot_ibss<U: BootUsb>(
+    mut usb: U,
+    bytes: &[u8],
+    mode: Option<Mode>,
+    reconnect: impl FnOnce(u64, Option<Mode>) -> Result<U>,
+) -> Result<U> {
+    let expected = usb.info().clone();
     let upload = dfu::upload(&mut usb, Mode::Dfu, bytes, true).context("uploading iBSS");
     drop(usb);
-    let mut usb = reconnect_after_ibss(upload, mode, |mode| wait_recovery(expected.ecid, mode))?;
-    validate_reconnected_device(&expected, &usb.info)
+    let usb = reconnect_after_ibss(upload, mode, |mode| reconnect(expected.ecid, mode))?;
+    validate_reconnected_device(&expected, usb.info())
         .context("hardware identity changed after iBSS")?;
-    usb.info.security_domain = usb.info.security_domain.or(expected.security_domain);
     Ok(usb)
 }
 

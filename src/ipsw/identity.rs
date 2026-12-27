@@ -1,13 +1,16 @@
 //! Manifest identities and selection of erase, upgrade and recoveryOS variants.
-use super::{Ipsw, component_path};
+use super::{FirmwareInfo, Ipsw, component_path};
 use crate::{device::DeviceInfo, wire};
 use anyhow::{Context, Result, bail, ensure};
 use plist::Value;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn recovery_variant(value: &Value) -> Result<Option<&str>> {
-    let info = wire::dictionary_at(value, &["Info"])?;
+    recovery_variant_from_info(wire::dictionary_at(value, &["Info"])?)
+}
+
+fn recovery_variant_from_info(info: &plist::Dictionary) -> Result<Option<&str>> {
     let mut selected = None;
     for key in ["MacOSVariant", "RecoveryVariant"] {
         if let Some(value) = info.get(key) {
@@ -188,31 +191,134 @@ impl Identity {
 }
 
 impl IdentitySummary {
+    /// Omit companion variants from DFU choices without renumbering the
+    /// BuildManifest entries. Different boards can reuse the same variant name.
+    pub fn retain_restore_targets(identities: &mut Vec<Self>) {
+        let referenced: HashSet<_> = identities
+            .iter()
+            .filter_map(|id| Some((id.chip_id, id.board_id, id.macos_variant.clone()?)))
+            .collect();
+        identities
+            .retain(|id| !referenced.contains(&(id.chip_id, id.board_id, id.variant.clone())));
+    }
+
     fn from_value(index: usize, value: &Value) -> Result<Self> {
-        recovery_variant(value)?;
-        let info = |key| {
-            wire::get(value, &["Info", key])?
-                .as_string()
+        Self::from_fields(
+            index,
+            wire::get(value, &["ApChipID"])?,
+            wire::get(value, &["ApBoardID"])?,
+            wire::dictionary_at(value, &["Info"])?,
+            wire::dictionary_at(value, &["Manifest"])?.len(),
+        )
+    }
+
+    fn from_fields(
+        index: usize,
+        chip: &Value,
+        board: &Value,
+        info: &plist::Dictionary,
+        components: usize,
+    ) -> Result<Self> {
+        let text = |key| {
+            info.get(key)
+                .and_then(Value::as_string)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .with_context(|| format!("invalid {key}"))
         };
         Ok(Self {
             index,
-            chip_id: wire::number_at(value, &["ApChipID"])?,
-            board_id: wire::number_at(value, &["ApBoardID"])?,
-            device_class: info("DeviceClass")?,
-            variant: info("Variant")?,
-            restore_behavior: info("RestoreBehavior")?,
-            macos_variant: wire::optional(value, &["Info", "MacOSVariant"])?
-                .and_then(Value::as_string)
-                .map(str::to_owned),
-            components: wire::dictionary_at(value, &["Manifest"])?.len(),
+            chip_id: wire::number(chip)?,
+            board_id: wire::number(board)?,
+            device_class: text("DeviceClass")?,
+            variant: text("Variant")?,
+            restore_behavior: text("RestoreBehavior")?,
+            macos_variant: recovery_variant_from_info(info)?.map(str::to_owned),
+            components,
         })
     }
 }
 
 impl Ipsw {
+    /// Read the metadata for the identity picker and inspect command. Count
+    /// component names without constructing their nested signing dictionaries.
+    pub fn inspect(path: &std::path::Path) -> Result<(FirmwareInfo, Vec<IdentitySummary>)> {
+        Self::inspect_file(path, std::fs::File::open(path).context("opening IPSW")?)
+    }
+
+    pub(crate) fn inspect_file(
+        path: &std::path::Path,
+        file: std::fs::File,
+    ) -> Result<(FirmwareInfo, Vec<IdentitySummary>)> {
+        #[derive(Deserialize)]
+        struct Index {
+            #[serde(rename = "BuildIdentities")]
+            identities: Vec<Brief>,
+            #[serde(rename = "SupportedProductTypes")]
+            products: Vec<String>,
+            #[serde(rename = "ProductVersion")]
+            version: Option<String>,
+            #[serde(rename = "ProductBuildVersion")]
+            build: Option<String>,
+        }
+        struct Brief(IdentitySummary);
+        impl<'de> Deserialize<'de> for Brief {
+            fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+                use serde::de::{Error, IgnoredAny};
+                #[derive(Deserialize)]
+                struct Fields {
+                    #[serde(rename = "ApChipID")]
+                    chip: Value,
+                    #[serde(rename = "ApBoardID")]
+                    board: Value,
+                    #[serde(rename = "Info")]
+                    info: plist::Dictionary,
+                    #[serde(rename = "Manifest")]
+                    manifest: HashMap<String, IgnoredAny>,
+                }
+                let id = Fields::deserialize(input)?;
+                IdentitySummary::from_fields(0, &id.chip, &id.board, &id.info, id.manifest.len())
+                    .map(Self)
+                    .map_err(D::Error::custom)
+            }
+        }
+
+        let mut archive = Self::open_archive(path, file)?;
+        let (index, digest) = Self::read_manifest(&mut archive, |events| {
+            let mut events = events.peekable();
+            if !matches!(events.peek(), Some(Ok(plist::stream::Event::StartDictionary(_)))) {
+                // A positional array is never a BuildManifest. Check its
+                // structure and depth without constructing a tree of values.
+                for event in events {
+                    event?;
+                }
+                bail!("expected BuildManifest dictionary");
+            }
+            Ok(Index::deserialize(&mut plist::Deserializer::new(events))?)
+        })?;
+        ensure!(!index.identities.is_empty(), "BuildIdentities must be a nonempty array");
+        ensure!(
+            !index.products.is_empty() && index.products.iter().all(|product| !product.is_empty()),
+            "IPSW must declare nonempty SupportedProductTypes"
+        );
+        let identities = index
+            .identities
+            .into_iter()
+            .enumerate()
+            .map(|(index, Brief(mut summary))| {
+                summary.index = index;
+                summary
+            })
+            .collect();
+        let firmware = FirmwareInfo {
+            version: index.version,
+            build: index.build,
+            products: index.products,
+            build_manifest_sha256: base16ct::lower::encode_string(&digest),
+        };
+        Ok((firmware, identities))
+    }
+
     pub(super) fn identity_values(&self) -> impl Iterator<Item = (usize, &Value)> {
         self.manifest
             .as_dictionary()
@@ -242,12 +348,23 @@ impl Ipsw {
         index: Option<usize>,
         behavior: Behavior,
     ) -> Result<Identity> {
-        self.matching_identity(device, index, None, behavior)?.with_context(|| {
+        self.identity(Self::behavior_index(self.identity_summaries(), device, index, behavior)?)
+    }
+
+    /// Catalog checks only need a match, not a deep copy of its component tree.
+    pub(crate) fn behavior_index(
+        identities: impl Iterator<Item = Result<IdentitySummary>>,
+        device: &DeviceInfo,
+        index: Option<usize>,
+        behavior: Behavior,
+    ) -> Result<usize> {
+        let hardware = device.hardware_ids();
+        Self::matching_identity(identities, hardware, index, None, behavior)?.with_context(|| {
             format!(
                 "IPSW has no matching {} identity for CPID {:04x}, BDID {:02x}",
                 behavior.name(),
-                device.chip_id,
-                device.board_id
+                hardware.0,
+                hardware.1
             )
         })
     }
@@ -258,28 +375,38 @@ impl Ipsw {
         device: &DeviceInfo,
         restore: &Identity,
     ) -> Result<Option<Identity>> {
+        self.recovery_for(device.hardware_ids(), restore)
+    }
+
+    pub(super) fn recovery_for(
+        &self,
+        hardware: (u32, u32),
+        restore: &Identity,
+    ) -> Result<Option<Identity>> {
         let Some(variant) = recovery_variant(&restore.value)? else {
             return Ok(None);
         };
-        let identity = self
-            .matching_identity(device, None, Some(variant), Behavior::Erase)?
-            .with_context(|| {
-                format!("declared recoveryOS variant {variant:?} is absent from IPSW")
-            })?;
-        Ok(Some(identity))
+        let index = Self::matching_identity(
+            self.identity_summaries(),
+            hardware,
+            None,
+            Some(variant),
+            Behavior::Erase,
+        )?
+        .with_context(|| format!("declared recoveryOS variant {variant:?} is absent from IPSW"))?;
+        self.identity(index).map(Some)
     }
 
     fn matching_identity(
-        &self,
-        device: &DeviceInfo,
+        identities: impl Iterator<Item = Result<IdentitySummary>>,
+        (chip, board): (u32, u32),
         index: Option<usize>,
         variant: Option<&str>,
         behavior: Behavior,
-    ) -> Result<Option<Identity>> {
+    ) -> Result<Option<usize>> {
         let mut matches = Vec::new();
-        let (chip, board) = device.hardware_ids();
-        for (i, value) in self.identity_values() {
-            let summary = IdentitySummary::from_value(i, value)?;
+        for summary in identities {
+            let summary = summary?;
             if summary.chip_id != u64::from(chip) || summary.board_id != u64::from(board) {
                 continue;
             }
@@ -294,16 +421,10 @@ impl Ipsw {
             if summary.restore_behavior != behavior.name() {
                 continue;
             }
-            matches.push((i, value, summary));
+            matches.push(summary);
         }
         if index.is_none() && variant.is_none() && matches.len() > 1 {
-            // A restore identity can explicitly name its companion variant.
-            // That referenced identity is not a competing DFU entry point.
-            let referenced = matches
-                .iter()
-                .filter_map(|(_, value, _)| recovery_variant(value).transpose())
-                .collect::<Result<HashSet<_>>>()?;
-            matches.retain(|(_, _, summary)| !referenced.contains(summary.variant.as_str()));
+            IdentitySummary::retain_restore_targets(&mut matches);
             ensure!(
                 !matches.is_empty(),
                 "matching {} build identities form a variant reference cycle; specify --identity",
@@ -311,15 +432,12 @@ impl Ipsw {
             );
         }
         match matches.len() {
-            1 => {
-                let (index, value, _) = &matches[0];
-                Ok(Some(Identity::new(*index, (*value).clone())))
-            }
+            1 => Ok(Some(matches[0].index)),
             0 => Ok(None),
             _ => bail!(
                 "ambiguous {} build identities {:?}{}",
                 variant.unwrap_or(behavior.name()),
-                matches.iter().map(|(index, _, _)| *index).collect::<Vec<_>>(),
+                matches.iter().map(|id| id.index).collect::<Vec<_>>(),
                 if variant.is_some() {
                     ""
                 } else {

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 pub use canary::canary_response;
 pub use containers::payload_ranges;
 pub(crate) use containers::{
-    MAX_PLIST_BUNDLE, container_prefix, payload_ranges_from, plist_prefix, take_uarp_row,
+    MAX_BUNDLE, container_prefix, payloads_from, plist_prefix, single_payload, take_uarp_row,
     verify_plist_bundle,
 };
 use plist::Value;

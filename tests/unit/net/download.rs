@@ -29,13 +29,17 @@ const UNAVAILABLE: &str =
 fn verified_partial_is_published_without_replacing_another_file() {
     let (_dir, destination, partial) = download_paths();
     std::fs::write(&partial, b"firmware").unwrap();
-    download_from(&destination, &Sha256::digest(b"firmware"), 0, |_| {
+    let mut verified = download_from(&destination, &Sha256::digest(b"firmware"), 0, |_| {
         panic!("verified partial needs no network")
     })
     .unwrap();
     assert_eq!(std::fs::read(&destination).unwrap(), b"firmware");
     assert!(!partial.exists());
     std::fs::remove_file(&destination).unwrap();
+    let mut original = Vec::new();
+    verified.read_to_end(&mut original).unwrap();
+    assert_eq!(original, b"firmware");
+    drop(verified);
     let result = download_from(&destination, &Sha256::digest(b"firmware"), 0, |_| {
         std::fs::write(&destination, b"other file")?;
         Ok(Response::builder()
@@ -46,6 +50,24 @@ fn verified_partial_is_published_without_replacing_another_file() {
     assert!(result.is_err());
     assert_eq!(std::fs::read(&destination).unwrap(), b"other file");
     assert_eq!(std::fs::read(&partial).unwrap(), b"firmware");
+}
+
+#[test]
+fn publication_rejects_replaced_partial_paths_even_after_successful_verification() {
+    let (dir, destination, partial) = download_paths();
+    let original = dir.path().join("original");
+    let result = download_from(&destination, &Sha256::digest(b"firmware"), 0, |_| {
+        std::fs::rename(&partial, &original)?;
+        std::fs::write(&partial, b"unrelated")?;
+        Ok(Response::builder()
+            .status(200)
+            .header("Content-Length", "8")
+            .body(ureq::Body::builder().data(b"firmware".to_vec()))?)
+    });
+    assert!(result.unwrap_err().to_string().contains("replaced"));
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(original).unwrap(), b"firmware");
+    assert_eq!(std::fs::read(partial).unwrap(), b"unrelated");
 }
 
 #[test]
@@ -102,6 +124,7 @@ fn test_download(url: &str, destination: &Path, expected: &[u8], retries: u8) ->
     download_from(destination, expected, retries, |offset| {
         send_http(&agent, &firmware_request(url, offset)?)
     })
+    .map(drop)
 }
 
 #[test]
@@ -194,6 +217,49 @@ fn firmware_resume_restarts_when_range_is_ignored_or_unsatisfiable() {
 }
 
 #[test]
+fn rejected_range_keeps_the_partial_until_a_valid_replacement_body_arrives() {
+    for rejected in [RANGE_REJECTED.to_owned(), full(5, "sh")] {
+        for replacement in [
+            UNAVAILABLE.to_owned(),
+            full(5, ""),
+            full(0, ""),
+            partial("bytes 1-4/5", 4, "resh"),
+        ] {
+            let (_dir, destination, part) = download_paths();
+            std::fs::write(&part, b"saved prefix").unwrap();
+            let (url, server) = firmware_server(vec![rejected.clone(), replacement]);
+            assert!(test_download(&url, &destination, &Sha256::digest(b"fresh"), 0).is_err());
+            assert_eq!(std::fs::read(part).unwrap(), b"saved prefix");
+            assert!(!destination.exists());
+            let requests = server.join().unwrap();
+            assert!(requests[0].contains("range: bytes=12-"));
+            assert!(!requests[1].contains("range:"));
+        }
+    }
+}
+
+#[test]
+fn duplicate_range_or_length_headers_do_not_modify_the_partial() {
+    for (field, value) in [("Content-Range", "bytes 0-1/3"), ("Content-Length", "3")] {
+        let (_dir, destination, part) = download_paths();
+        std::fs::write(&part, b"a").unwrap();
+        let error = download_from(&destination, &Sha256::digest(b"abc"), 0, |offset| {
+            assert_eq!(offset, 1);
+            Ok(Response::builder()
+                .status(206)
+                .header("Content-Range", "bytes 1-2/3")
+                .header("Content-Length", "2")
+                .header(field, value)
+                .body(ureq::Body::builder().data(b"bc".to_vec()))?)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains(field), "{error:#}");
+        assert_eq!(std::fs::read(part).unwrap(), b"a");
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
 fn malformed_full_response_preserves_the_partial_download() {
     let (_dir, destination, part) = download_paths();
     std::fs::write(&part, b"stale prefix").unwrap();
@@ -217,11 +283,48 @@ fn firmware_resume_handles_server_limited_ranges_without_skipping_bytes() {
     std::fs::write(part, b"a").unwrap();
     let (url, server) =
         firmware_server(vec![partial("bytes 1-2/5", 2, "bc"), partial("bytes 3-4/5", 2, "de")]);
-    test_download(&url, &destination, &Sha256::digest(b"abcde"), 0).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::progress::Context::new(move |event| {
+        if let crate::progress::Event::Transfer(update) = event
+            && update.stage == "IPSW download"
+        {
+            tx.send(update).unwrap();
+        }
+    })
+    .run(|| test_download(&url, &destination, &Sha256::digest(b"abcde"), 0))
+    .unwrap();
+    let updates: Vec<_> = rx.try_iter().collect();
+    assert_eq!(updates[0].completed, 1);
+    assert!(updates.iter().all(|u| u.id == updates[0].id && u.total == Some(5)));
+    assert_eq!(updates.iter().filter(|u| u.finished).count(), 1);
+    assert_eq!(updates.last().unwrap().completed, 5);
     assert_eq!(std::fs::read(&destination).unwrap(), b"abcde");
     let requests = server.join().unwrap();
     assert!(requests[0].contains("range: bytes=1-\r\n"));
     assert!(requests[1].contains("range: bytes=3-\r\n"));
+}
+
+#[test]
+fn firmware_flushes_full_blocks_and_the_tail_before_a_resume() {
+    let (_dir, destination, part) = download_paths();
+    let data: Vec<u8> = (0..=250).cycle().take(4 * 1024 * 1024 + 271).collect();
+    let end = data.len();
+    let split = end - 17;
+    download_from(&destination, &Sha256::digest(&data), 0, |offset| {
+        let start = offset as usize;
+        let stop = if start == 0 { split } else { end };
+        if start > 0 {
+            assert_eq!(start, split);
+            // Windows protects the active partial against a second reader.
+            assert_eq!(std::fs::metadata(&part)?.len(), split as u64);
+        }
+        Ok(Response::builder()
+            .status(206)
+            .header("Content-Range", format!("bytes {start}-{}/{end}", stop - 1))
+            .body(ureq::Body::builder().data(data[start..stop].to_vec()))?)
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(destination).unwrap(), data);
 }
 
 #[test]
@@ -327,7 +430,7 @@ fn encoded_responses_and_changing_range_totals_preserve_the_verified_prefix() {
 #[test]
 fn repeated_resume_rejections_stop_instead_of_restarting_forever() {
     let (_dir, destination, part) = download_paths();
-    std::fs::write(part, b"a").unwrap();
+    std::fs::write(&part, b"stale").unwrap();
     let (url, server) = firmware_server(vec![
         RANGE_REJECTED.into(),
         partial("bytes 0-0/2", 1, "a"),
@@ -336,6 +439,7 @@ fn repeated_resume_rejections_stop_instead_of_restarting_forever() {
     let error = test_download(&url, &destination, &Sha256::digest(b"ab"), 0).unwrap_err();
     assert!(error.to_string().contains("repeatedly rejected resume"), "{error:#}");
     assert!(!destination.exists());
+    assert_eq!(std::fs::read(part).unwrap(), b"a");
     assert_eq!(server.join().unwrap().len(), 3);
 }
 

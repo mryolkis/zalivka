@@ -31,7 +31,7 @@ fn archive(value: Value) -> Value {
     ])
 }
 
-fn uarp(board: u64, revision_min: u64, revision_max: u64) -> Vec<u8> {
+pub(in crate::restore) fn uarp(board: u64, revision_min: u64, revision_max: u64) -> Vec<u8> {
     let metadata = wire::dict([(
         "SuperBinary Payloads",
         Value::Array(vec![wire::dict([
@@ -157,6 +157,72 @@ fn ace3_rejects_truncation_bad_offsets_cycles_and_oversized_images() {
     );
     assert!(unarchive(&cyclic).unwrap_err().to_string().contains("cyclic"));
     assert!(binary(payloads(&firmware, 9, 0).unwrap(), &vec![1; 4 * 1024 * 1024]).is_err());
+}
+
+#[test]
+fn offline_controller_check_binds_the_selected_digest_list_and_revision_without_a_nonce() {
+    use sha2::{Digest, Sha256};
+    let controller =
+        DeviceInfo::parse("ECID:2a CPID:22 BDID:22813200 SDOM:01 CPFM:03 PREV:20", Mode::PortDfu)
+            .unwrap();
+    assert!(controller.ap_nonce.is_empty());
+    let board = u64::from(controller.board_id);
+    let firmware = uarp(board, 32, 63);
+    let identity = |digest: &[u8]| {
+        Identity::new(
+            0,
+            wire::dict([
+                ("USBPortController1,ChipID", 0x22u64.into()),
+                ("USBPortController1,BoardID", board.into()),
+                ("USBPortController1,SecurityDomain", 1u64.into()),
+                (
+                    "Manifest",
+                    wire::dict([(
+                        FIRMWARE,
+                        wire::dict([
+                            ("Digest", Value::Data(Sha256::digest(digest).to_vec())),
+                            ("Info", wire::dict([("Path", "controller.uarp".into())])),
+                        ]),
+                    )]),
+                ),
+            ]),
+        )
+    };
+    let valid = identity(b"GHI");
+    let manifest = wire::dict([
+        ("BuildIdentities", Value::Array(vec![valid.value.clone()])),
+        ("SupportedProductTypes", Value::Array(vec!["Mac".into()])),
+    ]);
+    let file = crate::test_support::ipsw(
+        &manifest,
+        &[("controller.uarp", &firmware)],
+        zip::CompressionMethod::Deflated,
+    );
+    let mut ipsw = Ipsw::open(file.path()).unwrap();
+    check_port_dfu(&mut ipsw, &controller, &valid).unwrap();
+    assert!(request(&controller, &valid).is_err());
+    for wrong in [&b"ABC"[..], b"DEF", firmware.as_slice()] {
+        let err = check_port_dfu(&mut ipsw, &controller, &identity(wrong)).unwrap_err();
+        assert!(err.to_string().contains("selected Ace3 digest list"));
+    }
+    let mut old = controller.clone();
+    old.serial = old.serial.replace("PREV:20", "PREV:1F");
+    assert!(check_port_dfu(&mut ipsw, &old, &valid).is_err());
+    let mut mismatch = controller.clone();
+    mismatch.security_domain = Some(2);
+    assert!(check_port_dfu(&mut ipsw, &mismatch, &valid).is_err());
+
+    // Both headers claim an excessively large archive with a small compressed body.
+    let mut bytes = std::fs::read(file.path()).unwrap();
+    let central = crate::test_support::zip_entry_offset(&bytes, "controller.uarp");
+    let local = u32::from_le_bytes(bytes[central + 42..central + 46].try_into().unwrap()) as usize;
+    for offset in [central + 24, local + 22] {
+        bytes[offset..offset + 4].copy_from_slice(&(MAX_ARCHIVE as u32 + 1).to_le_bytes());
+    }
+    std::fs::write(file.path(), bytes).unwrap();
+    let mut ipsw = Ipsw::open(file.path()).unwrap();
+    let err = check_port_dfu(&mut ipsw, &controller, &valid).unwrap_err();
+    assert!(format!("{err:#}").contains("exceeds memory limit"));
 }
 
 #[test]

@@ -104,7 +104,7 @@ pub(super) fn wait_restored_ecid(
     }
 }
 
-fn open_service(
+pub(super) fn open_service(
     session: Session,
     ecid: u64,
     expected: Option<&DeviceInfo>,
@@ -121,6 +121,7 @@ fn open_service(
         "not the restored service"
     );
     let version = wire::number_at(&query, &["RestoreProtocolVersion"])?;
+    ensure!(version != 0, "invalid restored protocol version");
     let hardware = query_value(&mut stream, "HardwareInfo")?;
     let hw = wire::get(&hardware, &["HardwareInfo"])?;
     ensure!(wire::number_at(hw, &["UniqueChipID"])? == ecid, "restore service ECID mismatch");

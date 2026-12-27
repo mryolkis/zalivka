@@ -1,54 +1,43 @@
-mod cards;
-mod dialogs;
+//! GUI state and background work, independent of the window and renderer.
+mod activity;
+mod desktop;
 mod events;
+mod icons;
 mod journal;
+mod options;
 mod setup;
-mod theme;
-mod view;
-mod widgets;
+mod ui;
 mod worker;
 
-use setup::{Action, Setup};
-use theme::{Tone, configure};
-use worker::{Job, Output};
-
 use anyhow::{Context, Result};
-use eframe::egui;
+pub(crate) use desktop::run;
+use setup::{Action, Outcome, Setup};
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, Sender},
-    },
-    task::{Wake, Waker},
+    sync::mpsc::{self, Receiver, Sender},
+    task::Waker,
     time::{Duration, Instant},
 };
+use worker::{Completion, Job};
 use zalivka::{
     catalog,
-    device::DeviceInfo,
+    device::{DeviceInfo, Mode},
     drivers,
+    localization::{format as trf, text as tr},
     logging::{Level, Record},
+    mac_images::{self, MacModel},
     progress, usb,
 };
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 const USB_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-// Progress arrives twice per second. Background work must not drive the GPU
-// at the display's refresh rate; egui still repaints immediately for user input.
 const UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const NOTICE_LIFETIME: Duration = Duration::from_secs(5);
 
-struct UsbRepaint(egui::Context);
-
-impl Wake for UsbRepaint {
-    fn wake(self: Arc<Self>) {
-        self.0.request_repaint();
-    }
-}
-
-fn trim_logs(records: &mut VecDeque<Record>) {
+fn push_log(records: &mut VecDeque<Record>, record: Record) {
+    records.push_back(record);
     if records.len() > 4000 {
         // Preserve operation history when diagnostic records fill the buffer.
         let index = records.iter().position(|record| record.level < Level::Info).unwrap_or(0);
@@ -56,52 +45,39 @@ fn trim_logs(records: &mut VecDeque<Record>) {
     }
 }
 
-fn logo_icon() -> egui::IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png"))
-        .expect("embedded logo must be a valid PNG")
-}
-
-pub(crate) fn run() -> Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
-                "../assets/window-icon.png"
-            ))?)
-            .with_inner_size([1280.0, 900.0])
-            .with_min_inner_size([480.0, 360.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Zalivka",
-        options,
-        Box::new(|cc| {
-            configure(&cc.egui_ctx);
-            let mut app = App::new();
-            app.usb_events = Some(usb::DeviceEvents::new());
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|error| anyhow::anyhow!("opening desktop interface: {error}"))
-}
-
 #[derive(Clone, Copy)]
 enum Picker {
     Firmware,
+    AeaPrivateKey,
     Cache,
-    Tokens,
-    Connect,
 }
 enum Event {
     Scan(Result<Vec<DeviceInfo>, String>),
     Host(Result<Option<drivers::HostStatus>, String>),
-    Worker(u64, Output),
+    Progress(u64, progress::Event),
+    Finished(u64, Completion),
     Firmware(u64, Result<catalog::Release, String>),
     Picked(Picker, Option<PathBuf>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Restore,
+    Journal,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Neutral,
+    Success,
+    Error,
 }
 
 struct Notice {
     title: String,
     detail: String,
+    outcome: Option<Outcome>,
     journal_error: Option<String>,
     tone: Tone,
     expires_at: Option<Instant>,
@@ -112,28 +88,166 @@ struct Confirmation {
     accepted: bool,
 }
 
-struct FirmwareSelection {
-    device: DeviceInfo,
-    request: u64,
-    release: Option<Result<catalog::Release, String>>,
+impl Confirmation {
+    fn ready(&self, target: Option<&DeviceInfo>) -> bool {
+        self.accepted && target.is_some_and(|d| d.ecid == self.ecid && d.mode.can_restore())
+    }
 }
 
-impl FirmwareSelection {
-    fn matches(&self, device: &DeviceInfo) -> bool {
-        self.device.ecid == device.ecid
-            && self.device.chip_id == device.chip_id
-            && self.device.board_id == device.board_id
-            && self.device.mode == device.mode
+impl Notice {
+    fn detail_text(&self) -> String {
+        let mut detail = tr(&self.detail);
+        if let Some(Outcome::Downloaded { path, .. }) = &self.outcome {
+            detail.push_str(&path.display().to_string());
+        }
+        if let Some(Outcome::Verified(summary)) = &self.outcome {
+            if let Some((version, build)) = &summary.version_build {
+                detail.push_str(&trf("Version {}, build {}", &[version, build]));
+                detail.push('\n');
+            }
+            detail.push_str(&trf(
+                "Files {files}, manifest digests {digests}, CRC only {crc}",
+                &[
+                    &summary.entries.to_string(),
+                    &summary.digests.to_string(),
+                    &summary.crc_only.to_string(),
+                ],
+            ));
+            if summary.checksum_verified {
+                detail.push('\n');
+                detail.push_str(&tr("Archive checksum matches."));
+            } else if summary.crc_only > 0 {
+                detail.push('\n');
+                detail.push_str(&tr("Enter a trusted checksum to check the entire archive."));
+            }
+            if summary.unchecked_aea > 0 {
+                detail.push('\n');
+                detail.push_str(&trf(
+                    "AEA files with unchecked content: {}",
+                    &[&summary.unchecked_aea.to_string()],
+                ));
+            }
+            if summary.incomplete_im4m > 0 {
+                detail.push('\n');
+                detail.push_str(&trf(
+                    "IM4M tickets with incomplete checks: {}",
+                    &[&summary.incomplete_im4m.to_string()],
+                ));
+            }
+            detail.push('\n');
+            detail.push_str(&tr("Apple ticket signatures were not authenticated."));
+        }
+        if let Some(Outcome::Planned { plan, .. }) = &self.outcome {
+            let id = &plan.identity;
+            if let (Some(version), Some(build)) = (&plan.firmware.version, &plan.firmware.build) {
+                detail.push_str(&trf("Version {}, build {}", &[version, build]));
+                detail.push('\n');
+            }
+            let behavior = tr(if id.restore_behavior == "Update" {
+                "Revive"
+            } else {
+                "Full restore"
+            });
+            detail.push_str(&format!(
+                "[{}] {}, {}, OS {}\n",
+                id.index,
+                id.device_class,
+                behavior,
+                human_bytes(plan.filesystem_bytes)
+            ));
+            detail.push_str(&tr("Boot components checked."));
+            if plan.port_controller_checked {
+                detail.push('\n');
+                detail.push_str(&tr(
+                    "USB controller firmware checked. SoC compatibility is still pending.",
+                ));
+            } else if !plan.hardware_checked {
+                detail.push('\n');
+                detail.push_str(&tr("Hardware compatibility was not checked."));
+            }
+            detail.push('\n');
+            if let Some(checks) = &plan.filesystem_checks {
+                let incomplete = checks.iter().filter(|file| file.incomplete()).count();
+                detail.push_str(&trf(
+                    "OS images {files}, incomplete checks {partial}",
+                    &[&checks.len().to_string(), &incomplete.to_string()],
+                ));
+                if checks
+                    .iter()
+                    .any(|file| file.aea.as_ref().is_some_and(|aea| !aea.content_verified))
+                {
+                    detail.push('\n');
+                    detail.push_str(&tr(
+                        "AEA content was not checked. See the report for the reason.",
+                    ));
+                }
+            } else {
+                detail.push_str(&tr("OS images were not scanned."));
+            }
+        }
+        if let Some(name) = self.outcome.as_ref().and_then(Outcome::report) {
+            detail.push('\n');
+            detail.push_str(&match name {
+                Some(name) => trf("Report saved in the logs folder as {}", &[name]),
+                None => tr("Could not save the verification report. See the journal for details."),
+            });
+        }
+        if let Some(error) = &self.journal_error {
+            if !detail.is_empty() {
+                detail.push(' ');
+            }
+            detail.push_str(&trf(
+                "Disk journal incomplete: {error}. Recent history is available in this window.",
+                &[error],
+            ));
+        }
+        detail
     }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    let (number, unit) = zalivka::progress::byte_parts(bytes);
+    let template = match unit {
+        "GiB" => "{:.2} GiB",
+        "MiB" => "{:.1} MiB",
+        "KiB" => "{:.1} KiB",
+        _ => "{bytes} B",
+    };
+    trf(template, &[&number])
+}
+
+fn transfer_stage(stage: &str) -> String {
+    for (prefix, template) in
+        [("Verifying ", "Verifying {name}"), ("Transferring ", "Transferring {name}")]
+    {
+        if let Some(name) = stage.strip_prefix(prefix) {
+            return trf(template, &[name]);
+        }
+    }
+    tr(stage)
+}
+
+fn elapsed_text(seconds: u64) -> String {
+    format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+// Nonces can change on each USB scan without changing the restore target.
+fn device_key(device: &DeviceInfo) -> (u64, u32, u32, Mode) {
+    (device.ecid, device.chip_id, device.board_id, device.mode)
+}
+
+struct FirmwareSelection {
+    device: (u64, u32, u32, Mode),
+    release: Option<Result<catalog::Release, String>>,
 }
 
 struct App {
     localization: zalivka::localization::Localizer,
-    logo: Option<egui::TextureHandle>,
     setup: Setup,
+    saved_cache: String,
     devices: Vec<DeviceInfo>,
     firmware: Option<FirmwareSelection>,
-    next_firmware_request: u64,
+    firmware_request: u64,
     scanning: bool,
     checking_host: bool,
     scan_error: Option<String>,
@@ -141,7 +255,6 @@ struct App {
     windows_reboot_required: bool,
     last_scan: Instant,
     usb_events: Option<usb::DeviceEvents>,
-    usb_waker: Option<Waker>,
     usb_scan_pending: bool,
     usb_retry_until: Option<Instant>,
     tx: Sender<Event>,
@@ -152,30 +265,36 @@ struct App {
     log_details: bool,
     log_path: Option<PathBuf>,
     notice: Option<Notice>,
-    journal_open: bool,
-    settings_open: bool,
+    page: Page,
     picking: bool,
+    should_close: bool,
+    last_job_paint: Instant,
     confirmation: Option<Confirmation>,
 }
 
 impl App {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let saved_cache = zalivka::storage::config_directory()
+            .map(|dir| Setup::load_cache(&dir))
+            .unwrap_or_default();
         Self {
             localization: zalivka::localization::Localizer::load(),
-            logo: None,
-            setup: Setup::default(),
+            setup: Setup {
+                cache: saved_cache.clone(),
+                ..Setup::default()
+            },
+            saved_cache,
             devices: vec![],
             firmware: None,
-            next_firmware_request: 0,
+            firmware_request: 0,
             scanning: false,
             checking_host: false,
             scan_error: None,
             host: Ok(None),
             windows_reboot_required: false,
-            last_scan: Instant::now() - SCAN_INTERVAL,
+            last_scan: Instant::now(),
             usb_events: None,
-            usb_waker: None,
             usb_scan_pending: true,
             usb_retry_until: None,
             tx,
@@ -186,19 +305,51 @@ impl App {
             log_details: false,
             log_path: None,
             notice: None,
-            journal_open: false,
-            settings_open: false,
+            page: Page::Restore,
             picking: false,
+            should_close: false,
+            last_job_paint: Instant::now(),
             confirmation: None,
         }
     }
 
+    fn dialog_open(&self) -> bool {
+        self.picking || self.confirmation.is_some() || self.setup.plan.is_some()
+    }
+
     fn target(&self) -> Option<&DeviceInfo> {
-        let ecid = self.setup.parsed_ecid().ok()?;
-        self.devices.iter().find(|d| d.ecid == ecid)
+        self.selected_device().ok().flatten()
+    }
+
+    fn preview_device(&self) -> Option<&DeviceInfo> {
+        // A newly connected Mac can be previewed without changing the restore target.
+        match self.devices.as_slice() {
+            [only] => Some(only),
+            _ => self.target(),
+        }
+    }
+
+    fn preview_model(&self) -> Option<MacModel> {
+        self.preview_device().and_then(mac_images::identify)
+    }
+
+    fn selected_device(&self) -> Result<Option<&DeviceInfo>, &'static str> {
+        let Some(ecid) = self.setup.ecid else {
+            return Ok(None);
+        };
+        let mut matches = self.devices.iter().filter(|d| d.ecid == ecid);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err("Multiple devices report the selected ECID. Disconnect the extra device.");
+        }
+        Ok(first)
     }
 
     fn blocked_reason(&self) -> Option<&'static str> {
+        let target = match self.selected_device() {
+            Err(reason) => return Some(reason),
+            Ok(target) => target,
+        };
         if self.windows_reboot_required {
             return Some("Restart Windows after installing the driver");
         }
@@ -208,13 +359,15 @@ impl App {
             Ok(None) if cfg!(windows) => Some("Checking Windows readiness"),
             Ok(None) => None,
         }
-        .or_else(|| match self.target() {
+        .or_else(|| match target {
+            None if self.scan_error.is_some() => Some("Could not check USB"),
             None if self.devices.is_empty() => Some("Connect a Mac in DFU mode"),
             None => Some("Select a Mac"),
             Some(device) if !device.mode.can_restore() => Some("Put the Mac in DFU mode"),
             Some(_) if self.setup.use_local_ipsw && self.setup.local_file().is_err() => {
                 Some("Select an IPSW file")
             }
+            Some(_) if !self.setup.use_local_ipsw => self.firmware_blocked(),
             Some(_) => None,
         })
     }
@@ -223,23 +376,29 @@ impl App {
         self.notice = Some(Notice {
             title: title.into(),
             detail: error.to_string(),
+            outcome: None,
             journal_error: None,
             tone: Tone::Error,
             expires_at: None,
         });
     }
 
-    fn journal_records(&self, details: bool) -> impl Iterator<Item = &Record> {
+    fn journal_records(&self, details: bool) -> impl DoubleEndedIterator<Item = &Record> {
         self.logs
             .iter()
             .filter(move |record| details || record.level >= Level::Info)
     }
 
     fn journal_text(&self, details: bool) -> String {
-        self.journal_records(details)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
+        use std::fmt::Write;
+        let mut text = String::new();
+        for record in self.journal_records(details) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            write!(text, "{record}").expect("writing to a String");
+        }
+        text
     }
 
     fn journal_error(&mut self, error: Option<&str>) {
@@ -251,50 +410,41 @@ impl App {
                 "The disk journal is incomplete",
                 format!("{error}. You can copy the recent journal history from this window."),
             );
-            self.journal_open = true;
+            self.page = Page::Journal;
         }
-    }
-
-    fn journal_line(&mut self, line: Record) {
-        self.logs.push_back(line);
-        trim_logs(&mut self.logs);
     }
 
     fn background(
         &self,
-        ctx: &egui::Context,
         name: &str,
         task: impl FnOnce() -> Event + Send + 'static,
     ) -> std::io::Result<()> {
         let tx = self.tx.clone();
-        let ctx = ctx.clone();
         std::thread::Builder::new()
             .name(format!("zalivka-{name}"))
             .spawn(move || {
                 let _ = tx.send(task());
-                ctx.request_repaint();
             })
             .map(|_| ())
     }
 
-    fn detect(&mut self, ctx: &egui::Context) {
+    fn detect(&mut self) {
         if self.scanning || self.job.is_some() {
             return;
         }
         self.scanning = true;
         self.usb_scan_pending = false;
         self.last_scan = Instant::now();
-        if let Err(e) = self
-            .background(ctx, "detect", || Event::Scan(usb::detect().map_err(|e| format!("{e:#}"))))
+        if let Err(e) =
+            self.background("detect", || Event::Scan(usb::detect().map_err(|e| format!("{e:#}"))))
         {
-            self.scanning = false;
-            self.scan_error = Some(e.to_string());
+            self.apply_event(Event::Scan(Err(e.to_string())));
         }
         // DriverStore enumeration can be slow. Publish USB results independently
         // and keep at most one readiness check in flight across repeated scans.
         if cfg!(windows) && !self.checking_host {
             self.checking_host = true;
-            if let Err(error) = self.background(ctx, "host", || {
+            if let Err(error) = self.background("host", || {
                 Event::Host(drivers::host_status().map_err(|e| format!("{e:#}")))
             }) {
                 self.checking_host = false;
@@ -303,17 +453,46 @@ impl App {
         }
     }
 
-    fn poll_usb(&mut self, ctx: &egui::Context) {
-        if let Some(events) = &mut self.usb_events {
-            let waker = self
-                .usb_waker
-                .get_or_insert_with(|| Waker::from(Arc::new(UsbRepaint(ctx.clone()))));
-            if events.poll(waker) {
-                self.usb_scan_pending = true;
-                // A Windows composite device may appear before its interfaces.
-                self.usb_retry_until = Some(Instant::now() + Duration::from_secs(5));
+    // GPUI drives this on its timer. Drain worker events each tick even if painting
+    // progress less often; a completion or an expired notification updates immediately.
+    fn tick(&mut self) -> bool {
+        let page = self.page;
+        let mut changed = self.poll();
+        if self.should_close {
+            return true;
+        }
+        let expired = self
+            .notice
+            .as_ref()
+            .and_then(|notice| notice.expires_at)
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if expired {
+            self.notice = None;
+        }
+        if self.job.is_some() {
+            if self.page != page || expired || self.last_job_paint.elapsed() >= UI_REFRESH_INTERVAL
+            {
+                self.last_job_paint = Instant::now();
+                return true;
+            }
+            return false;
+        }
+
+        // Subscribe before enumeration so an arrival during the scan is not lost.
+        let events = self.usb_events.get_or_insert_with(usb::DeviceEvents::new);
+        if events.poll(Waker::noop()) {
+            self.usb_scan_pending = true;
+            self.usb_retry_until = Some(Instant::now() + Duration::from_secs(5));
+        }
+        if !self.picking && !self.scanning {
+            if self.usb_scan_pending || self.last_scan.elapsed() >= self.scan_interval() {
+                self.detect();
+                changed = true;
+            } else if !self.setup.use_local_ipsw {
+                changed |= self.refresh_firmware(false);
             }
         }
+        changed || expired
     }
 
     fn scan_interval(&self) -> Duration {
@@ -328,58 +507,64 @@ impl App {
         }
     }
 
-    fn selected_firmware(&self) -> Option<&FirmwareSelection> {
-        let device = self.target()?;
-        self.firmware.as_ref().filter(|selection| selection.matches(device))
+    fn selected_firmware(&self) -> Option<&Result<catalog::Release, String>> {
+        let firmware = self.firmware.as_ref()?;
+        if firmware.device != device_key(self.target()?) {
+            return None;
+        }
+        firmware.release.as_ref()
     }
 
-    fn discard_stale_firmware(&mut self) {
-        if self.selected_firmware().is_none() {
-            self.firmware = None;
+    fn firmware_blocked(&self) -> Option<&'static str> {
+        match self.selected_firmware() {
+            None => Some("Finding firmware…"),
+            Some(Err(_)) => Some("Could not find compatible firmware"),
+            Some(Ok(_)) => None,
         }
     }
 
-    fn refresh_firmware(&mut self, ctx: &egui::Context, retry: bool) {
-        if !retry && self.selected_firmware().is_some() {
-            return;
+    fn refresh_firmware(&mut self, retry: bool) -> bool {
+        if self.job.is_some() {
+            return false;
         }
-        let Some(device) = self.target().cloned() else {
-            self.firmware = None;
-            return;
+        let Some(device) = self.target() else {
+            return self.firmware.take().is_some();
         };
-        self.next_firmware_request += 1;
-        let request = self.next_firmware_request;
-        let mut selection = FirmwareSelection {
-            device: device.clone(),
-            request,
-            release: None,
-        };
-        if let Err(error) = self.background(ctx, "firmware", move || {
+        let key = device_key(device);
+        if !retry && self.firmware.as_ref().is_some_and(|firmware| firmware.device == key) {
+            return false;
+        }
+        let device = device.clone();
+        self.confirmation = None;
+        self.firmware_request += 1;
+        let request = self.firmware_request;
+        let result = self.background("firmware", move || {
             Event::Firmware(request, catalog::latest(&device).map_err(|e| format!("{e:#}")))
-        }) {
-            selection.release = Some(Err(error.to_string()));
-        }
-        self.firmware = Some(selection);
+        });
+        self.firmware = Some(FirmwareSelection {
+            device: key,
+            release: result.err().map(|error| Err(error.to_string())),
+        });
+        true
     }
 
-    fn pick(&mut self, picker: Picker, ctx: &egui::Context) {
-        if self.picking {
+    fn pick(&mut self, picker: Picker) {
+        if self.picking || self.job.is_some() || self.confirmation.is_some() {
             return;
         }
         self.picking = true;
-        let title = zalivka::localization::text(match picker {
+        let _language = self.localization.enter();
+        let title = tr(match picker {
             Picker::Firmware => "Select firmware",
+            Picker::AeaPrivateKey => "AEA private key (PKCS#8 PEM)",
             Picker::Cache => "Firmware folder",
-            Picker::Tokens => "Token file",
-            Picker::Connect => "DAWTKN file",
         });
-        if let Err(e) = self.background(ctx, "file", move || {
+        if let Err(e) = self.background("file", move || {
             let dialog = rfd::FileDialog::new().set_title(&title);
             let path = match picker {
                 Picker::Firmware => dialog.add_filter("Apple IPSW", &["ipsw"]).pick_file(),
+                Picker::AeaPrivateKey => dialog.add_filter("PEM", &["pem", "key"]).pick_file(),
                 Picker::Cache => dialog.pick_folder(),
-                Picker::Tokens => dialog.add_filter("Property list", &["plist"]).pick_file(),
-                Picker::Connect => dialog.pick_file(),
             };
             Event::Picked(picker, path)
         }) {
@@ -389,6 +574,14 @@ impl App {
     }
 
     fn open_firmware_folder(&self) -> Result<()> {
+        if self.setup.use_local_ipsw
+            && let Ok(path) = self.setup.local_file()
+        {
+            let path = std::path::absolute(path)?;
+            return zalivka::platform::open_directory(
+                path.parent().context("missing IPSW folder")?,
+            );
+        }
         let directory = self
             .setup
             .cache_directory()
@@ -398,36 +591,184 @@ impl App {
         zalivka::platform::open_directory(&directory)
     }
 
-    fn start(&mut self, action: Action, ctx: &egui::Context) {
-        if self.job.is_some() {
+    fn open_logs_folder(&mut self) {
+        if let Err(error) = zalivka::storage::log_directory()
+            .and_then(|directory| zalivka::platform::open_directory(&directory))
+        {
+            self.error("Could not open the logs folder", format!("{error:#}"));
+        }
+    }
+
+    fn select_download(&mut self) {
+        if self.job.is_some() || self.dialog_open() {
             return;
         }
-        if action.writes_device()
-            && let Some(reason) = self.blocked_reason()
+        let Some(Outcome::Downloaded { path, sha1 }) =
+            self.notice.as_ref().and_then(|notice| notice.outcome.as_ref())
+        else {
+            return;
+        };
+        // The same filename can now point at another archive. Carry over
+        // only the catalog checksum from the completed job.
+        self.setup.set_path(Picker::Firmware, path);
+        self.setup.verification = setup::VerificationOptions {
+            checksum: sha1
+                .as_ref()
+                .map(|hash| base16ct::lower::encode_string(hash))
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        self.notice = None;
+    }
+
+    fn save_cache(&mut self) {
+        if self.setup.cache.trim() != self.saved_cache {
+            match zalivka::storage::config_directory().and_then(|dir| self.setup.save_cache(&dir)) {
+                Ok(()) => self.saved_cache = self.setup.cache.trim().to_owned(),
+                Err(error) => self.error("Could not save the firmware folder", error),
+            }
+        }
+    }
+
+    fn select_device(&mut self, ecid: u64) {
+        if self.job.is_some() || self.setup.ecid == Some(ecid) {
+            return;
+        }
+        self.setup.ecid = Some(ecid);
+        self.confirmation = None;
+        self.firmware = None;
+    }
+
+    fn set_local_ipsw(&mut self, local: bool) {
+        if self.job.is_some() || self.setup.use_local_ipsw == local {
+            return;
+        }
+        self.setup.use_local_ipsw = local;
+        self.confirmation = None;
+    }
+
+    fn stop(&mut self) {
+        if let Some(job) = &self.job
+            && let Err(error) = job.stop()
         {
+            self.error("Could not stop the operation", error);
+        }
+    }
+
+    fn request_close(&mut self) -> bool {
+        let Some(job) = &mut self.job else {
+            return true;
+        };
+        // Wait for buffered writes and the final journal entry before exiting.
+        if job.can_stop() {
+            job.close_when_done = true;
+            if job.completion.is_none() {
+                job.context.cancel();
+            }
+        } else {
+            self.notice = Some(Notice {
+                title: "Operation still in progress".into(),
+                detail: "Wait for the operation to finish before closing this window.".into(),
+                outcome: None,
+                journal_error: None,
+                tone: Tone::Neutral,
+                expires_at: Some(Instant::now() + NOTICE_LIFETIME),
+            });
+        }
+        false
+    }
+
+    fn request_confirmation(&mut self, action: Action) {
+        if !action.writes_device()
+            || self.job.is_some()
+            || self.picking
+            || self.setup.plan.is_some()
+        {
+            return;
+        }
+        if let Some(reason) = self.blocked_reason() {
             self.error("Operation unavailable", reason);
             return;
         }
-        if action == Action::Doctor || action.requires_admin() {
-            self.journal_open = true;
+        if let Some(target) = self.target() {
+            self.confirmation = Some(Confirmation {
+                action,
+                ecid: target.ecid,
+                accepted: false,
+            });
+        }
+    }
+
+    fn confirm(&mut self) {
+        if let Some(pending) = &self.confirmation
+            && pending.ready(self.target())
+        {
+            self.start(pending.action);
+        }
+    }
+
+    fn start(&mut self, action: Action) {
+        if self.job.is_some()
+            || self.picking
+            || (self.confirmation.is_some() && !action.writes_device())
+            || (self.setup.plan.is_some() && action != Action::Plan)
+        {
+            return;
+        }
+        let blocked = match action {
+            Action::Download => match self.selected_device() {
+                Err(reason) => Some(reason),
+                Ok(None) => Some("Select a Mac"),
+                Ok(Some(_)) => self.firmware_blocked(),
+            },
+            Action::Plan => self.setup.plan.as_ref().and_then(|plan| {
+                let connected = self.target().filter(|d| d.mode.can_restore()).map(|d| d.ecid);
+                plan.blocked_reason(connected)
+            }),
+            _ if action.writes_device() => self.blocked_reason(),
+            _ => None,
+        };
+        if let Some(reason) = blocked {
+            self.error("Operation unavailable", reason);
+            return;
+        }
+        // The confirmation is single-use and bound to the selected device and action.
+        if action.writes_device()
+            && !self
+                .confirmation
+                .take()
+                .is_some_and(|pending| pending.action == action && pending.ready(self.target()))
+        {
+            return;
         }
         self.next_job += 1;
         let id = self.next_job;
-        let mut setup = self.setup.clone();
-        if action == Action::EnterDfu {
-            // The USB-PD target is chosen by the host DFU port, before it has
-            // a USB ECID. Do not label this job with an unrelated selection.
-            setup.ecid.clear();
-        }
-        setup.release = self
-            .selected_firmware()
-            .and_then(|firmware| firmware.release.as_ref()?.as_ref().ok())
-            .cloned();
-        match Job::spawn(id, action, setup, &self.tx, ctx, self.windows_reboot_required) {
+        // Close the picker even if spawning fails, so the error is visible.
+        let plan = self.setup.plan.take();
+        let use_keys = action == Action::Verify
+            || (action == Action::Plan && plan.as_ref().is_some_and(|p| p.filesystems));
+        let setup = Setup {
+            ecid: self.setup.ecid,
+            use_local_ipsw: self.setup.use_local_ipsw,
+            ipsw: self.setup.ipsw.clone(),
+            cache: self.setup.cache.clone(),
+            verification: if use_keys {
+                self.setup.verification.clone()
+            } else {
+                Default::default()
+            },
+            plan,
+            release: self.selected_firmware().and_then(|result| result.as_ref().ok()).cloned(),
+        };
+        match Job::spawn(id, action, setup, &self.tx, self.windows_reboot_required) {
             Ok((job, path)) => {
+                if use_keys {
+                    self.setup.verification.aea_key.clear();
+                }
                 self.logs.clear();
                 self.log_path = Some(path);
                 self.notice = None;
+                self.last_job_paint = Instant::now();
                 self.job = Some(job);
                 self.collect_job_logs();
             }

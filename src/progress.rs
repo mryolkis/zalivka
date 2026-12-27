@@ -128,6 +128,14 @@ pub(crate) fn on_cancel(action: impl FnOnce() + Send + 'static) {
 pub enum Event {
     Log(Record),
     Transfer(Update),
+    /// Marks the start of the sequential ZIP entry transfers, after any
+    /// separate whole-archive checksum pass.
+    VerificationStarted {
+        entries: usize,
+        bytes: Option<u64>,
+    },
+    /// Host activity before, between and after restored's own checkpoints.
+    RestoreStage(&'static str),
     RestoreCompleted,
     ProvisioningWarning {
         message: String,
@@ -248,6 +256,10 @@ impl Progress {
         self.completed
     }
 
+    pub(crate) fn remaining(&self) -> Option<u64> {
+        self.total.map(|total| total.saturating_sub(self.completed))
+    }
+
     pub(crate) fn read_chunks(
         &mut self,
         reader: &mut impl io::Read,
@@ -256,10 +268,12 @@ impl Progress {
         let mut buffer = vec![0; MIB as usize];
         loop {
             check_cancelled()?;
-            let n = reader.read(&mut buffer)?;
-            if n == 0 {
-                return Ok(());
-            }
+            let n = match reader.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             consume(&buffer[..n])?;
             self.advance(n as u64);
         }
@@ -344,7 +358,7 @@ impl Progress {
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        // Interrupted requests and partial HTTP ranges also end their stream.
+        // Interrupted requests also end their stream.
         // A retry gets a new identity; do not leave the previous card behind.
         if !self.finished {
             self.finished = true;

@@ -24,8 +24,9 @@ mod test_mux;
 mod test_support;
 use test_mux::{syn_ack, tcp, version_packet};
 use test_support::{
-    Duplex, PacketLog, Scripted as MockMux, boolean, data_field, dictionary_field_mut, info_mut,
-    manifest_mut, number_field, scripted as mock_mux,
+    Duplex, FIXTURE_COMPONENTS, PacketLog, Scripted as MockMux, boolean, data_field,
+    dictionary_field_mut, identity, im4p, info_mut, manifest_mut, measurement_property,
+    measurement_ticket, number_field, scripted as mock_mux,
 };
 
 #[path = "protocols/asr.rs"]
@@ -61,87 +62,17 @@ fn device_info() -> DeviceInfo {
     d
 }
 
-fn im4p(kind: &[u8]) -> Vec<u8> {
-    let mut fields = img4::element(0x16, b"IM4P");
-    fields.extend(img4::element(0x16, kind));
-    fields.extend(img4::element(0x16, b"test"));
-    fields.extend(img4::element(4, b"firmware payload"));
-    img4::element(0x30, &fields)
-}
-
 fn ticket() -> Vec<u8> {
     img4::element(0x30, &img4::element(0x16, b"IM4M"))
 }
 
-const FIXTURE_COMPONENTS: [&str; 6] = [
-    "iBSS",
-    "iBEC",
-    "RestoreRamDisk",
-    "RestoreDeviceTree",
-    "RestoreKernelCache",
-    "OS",
-];
-
-fn identity() -> Identity {
-    let mut manifest = plist::Dictionary::new();
-    let bytes = im4p(b"test");
-    for name in FIXTURE_COMPONENTS {
-        manifest.insert(
-            name.into(),
-            wire::dict([
-                ("Trusted", true.into()),
-                ("Digest", Value::Data(Sha384::digest(&bytes).to_vec())),
-                (
-                    "Info",
-                    wire::dict([
-                        ("Path", format!("Firmware/{name}").into()),
-                        ("Personalize", true.into()),
-                        (
-                            "Img4PayloadType",
-                            match name {
-                                "iBSS" => "ibss",
-                                "iBEC" => "ibec",
-                                "RestoreRamDisk" => "rdsk",
-                                "RestoreDeviceTree" => "rdtr",
-                                "RestoreKernelCache" => "rkrn",
-                                _ => "test",
-                            }
-                            .into(),
-                        ),
-                        (
-                            "RestoreRequestRules",
-                            Value::Array(vec![wire::dict([
-                                ("Conditions", wire::dict([] as [(&str, Value); 0])),
-                                (
-                                    "Actions",
-                                    wire::dict([("EPRO", true.into()), ("ESEC", true.into())]),
-                                ),
-                            ])]),
-                        ),
-                    ]),
-                ),
-            ]),
-        );
+fn hardware_properties(chip: u64, board: u64, domain: u64) -> Vec<u8> {
+    use asn1_rs::ToDer;
+    let mut props = Vec::new();
+    for (name, number) in [(b"CHIP", chip), (b"BORD", board), (b"SDOM", domain)] {
+        props.extend(measurement_property(name, &number.to_der_vec().unwrap()));
     }
-    Identity::new(
-        0,
-        wire::dict([
-            ("ApChipID", "0x8103".into()),
-            ("ApBoardID", "0x0a".into()),
-            ("ApSecurityDomain", "0x01".into()),
-            ("UniqueBuildID", Value::Data(vec![1; 20])),
-            ("Manifest", Value::Dictionary(manifest)),
-            (
-                "Info",
-                wire::dict([
-                    ("DeviceClass", "j313ap".into()),
-                    ("RestoreBehavior", "Erase".into()),
-                    ("Variant", "Customer Erase Install (IPSW)".into()),
-                    ("MacOSVariant", "macOS Customer".into()),
-                ]),
-            ),
-        ]),
-    )
+    measurement_property(b"MANP", &img4::element(0x31, &props))
 }
 
 fn mock_restored(extra: impl IntoIterator<Item = Vec<u8>>) -> (Session, mux::MuxStream, PacketLog) {

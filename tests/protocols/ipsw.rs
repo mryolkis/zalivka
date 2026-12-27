@@ -1,4 +1,12 @@
 use super::*;
+use zalivka::ipsw::Behavior;
+
+#[path = "ipsw/manifests.rs"]
+mod manifests_tests;
+#[path = "ipsw/selection.rs"]
+mod selection_tests;
+#[path = "ipsw/verification.rs"]
+mod verification_tests;
 
 #[test]
 fn stored_filesystem_crc_is_checked_before_restore_and_after_validation_seeks() {
@@ -25,29 +33,96 @@ fn stored_filesystem_crc_is_checked_before_restore_and_after_validation_seeks() 
 
 #[test]
 fn deeply_nested_manifest_is_an_error_instead_of_a_process_abort() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let mut zip = zip::ZipWriter::new(file.reopen().unwrap());
-    zip.start_file(
-        "BuildManifest.plist",
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-    )
-    .unwrap();
-    write!(
-        zip,
-        "<plist>{}<string>x</string>{}</plist>",
-        "<array>".repeat(4096),
-        "</array>".repeat(4096)
-    )
-    .unwrap();
-    zip.finish().unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zalivka"))
-        .arg("inspect")
-        .arg(file.path())
-        .arg("--json")
-        .output()
+    let deep = format!("{}<string>x</string>{}", "<array>".repeat(4096), "</array>".repeat(4096));
+    for body in [
+        deep.clone(),
+        format!(
+            "<dict><key>BuildIdentities</key><array><dict><key>Manifest</key>\
+                 <dict><key>Skipped</key>{deep}</dict></dict></array></dict>"
+        ),
+        format!(
+            "<dict><key>BuildIdentities</key><array><dict><key>Info</key>\
+                 <dict><key>Extra</key>{deep}</dict></dict></array></dict>"
+        ),
+    ] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut zip = zip::ZipWriter::new(file.reopen().unwrap());
+        zip.start_file(
+            "BuildManifest.plist",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("nested too deeply"));
+        write!(zip, "<plist>{body}</plist>").unwrap();
+        zip.finish().unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_zalivka"))
+            .arg("inspect")
+            .arg(file.path())
+            .arg("--json")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains("nested too deeply"), "{error}");
+    }
+}
+
+#[test]
+fn inspection_matches_the_full_manifest_for_xml_and_binary_and_checks_the_entire_stream() {
+    let original = fixture(Some(recovery_identity()), false);
+    let value = Ipsw::open(original.path()).unwrap().manifest;
+    let mut binary = Vec::new();
+    value.to_writer_binary(&mut binary).unwrap();
+    let xml = wire::xml(&value).unwrap();
+    let mut padded = xml.clone();
+    padded.extend(std::iter::repeat_n(b' ', 512 * 1024));
+    let mut invalid = padded.clone();
+    invalid.extend_from_slice(b"<integer>7</integer>");
+    for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
+        let archive = |bytes: &[u8]| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut writer = zip::ZipWriter::new(file.reopen().unwrap());
+            writer
+                .start_file(
+                    "BuildManifest.plist",
+                    zip::write::SimpleFileOptions::default().compression_method(compression),
+                )
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+            writer.finish().unwrap();
+            file
+        };
+        for bytes in [&xml, &padded, &binary] {
+            let file = archive(bytes);
+            let full = Ipsw::open(file.path()).unwrap();
+            let (info, summaries) = Ipsw::inspect(file.path()).unwrap();
+            let expected = full.identity_summaries().collect::<Result<Vec<_>>>().unwrap();
+            assert_eq!(
+                serde_json::to_value(summaries).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&info).unwrap(),
+                serde_json::to_value(full.firmware_info().unwrap()).unwrap()
+            );
+            assert_eq!(
+                info.build_manifest_sha256,
+                base16ct::lower::encode_string(&sha2::Sha256::digest(bytes))
+            );
+            assert!(full.reopen().is_ok());
+        }
+        let file = archive(&invalid);
+        assert!(Ipsw::inspect(file.path()).is_err());
+        assert!(Ipsw::open(file.path()).is_err());
+
+        let file = archive(&padded);
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        let central = test_support::zip_entry_offset(&bytes, "BuildManifest.plist");
+        bytes[central + 16] ^= 1;
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(Ipsw::inspect(file.path()).is_err());
+        assert!(Ipsw::open(file.path()).is_err());
+    }
 }
 
 #[test]
@@ -108,6 +183,73 @@ fn ipsw_stream_preserves_stored_and_deflated_entries_across_block_boundaries() {
 }
 
 #[test]
+fn deflated_entries_must_match_their_declared_length_even_if_the_crc_matches() {
+    for size in [123, 512 * 1024] {
+        let file = fixture_compression(
+            None,
+            false,
+            &[("short.dmg", &vec![7; size])],
+            zip::CompressionMethod::Deflated,
+        );
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        let central = test_support::zip_entry_offset(&bytes, "short.dmg");
+        let local =
+            u32::from_le_bytes(bytes[central + 42..central + 46].try_into().unwrap()) as usize;
+        for declared in [size as u32 - 1, size as u32 + 1] {
+            for offset in [central + 24, local + 22] {
+                bytes[offset..offset + 4].copy_from_slice(&declared.to_le_bytes());
+            }
+            std::fs::write(file.path(), &bytes).unwrap();
+            let mut ipsw = Ipsw::open(file.path()).unwrap();
+            let mut written = Vec::new();
+            assert!(ipsw.stream("short.dmg", &mut written).is_err());
+            assert!(written.len() <= declared as usize);
+            assert!(ipsw.read("short.dmg").is_err());
+            assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
+        }
+    }
+}
+
+#[test]
+fn opening_a_manifest_checks_the_zip_size_even_when_the_plist_and_crc_are_valid() {
+    let file = fixture_compression(None, false, &[], zip::CompressionMethod::Deflated);
+    let ipsw = Ipsw::open(file.path()).unwrap();
+    let original = std::fs::read(file.path()).unwrap();
+    let central = test_support::zip_entry_offset(&original, "BuildManifest.plist");
+    let local =
+        u32::from_le_bytes(original[central + 42..central + 46].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(original[central + 24..central + 28].try_into().unwrap());
+    for wrong in [size - 1, size + 1] {
+        let mut bytes = original.clone();
+        for offset in [central + 24, local + 22] {
+            bytes[offset..offset + 4].copy_from_slice(&wrong.to_le_bytes());
+        }
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(ipsw.reopen().is_err());
+        assert!(Ipsw::open(file.path()).is_err());
+        assert!(Ipsw::inspect(file.path()).is_err());
+    }
+}
+
+#[test]
+fn independent_readers_reject_a_replaced_archive_even_with_the_same_manifest() {
+    let first =
+        fixture_compression(None, false, &[("extra", b"first")], zip::CompressionMethod::Stored);
+    let second =
+        fixture_compression(None, false, &[("extra", b"other")], zip::CompressionMethod::Stored);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("firmware.ipsw");
+    std::fs::copy(first.path(), &path).unwrap();
+    let mut ipsw = Ipsw::open(&path).unwrap();
+    std::fs::rename(&path, dir.path().join("old.ipsw")).unwrap();
+    std::fs::copy(second.path(), &path).unwrap();
+    assert_eq!(Ipsw::open(&path).unwrap().manifest, ipsw.manifest);
+    assert!(ipsw.image("extra").is_err());
+    assert!(ipsw.reopen().is_err());
+    assert_eq!(ipsw.read("extra").unwrap(), b"first");
+}
+
+#[test]
 fn reopening_an_ipsw_rejects_a_replaced_build_manifest() {
     let file = fixture(None, false);
     let ipsw = Ipsw::open(file.path()).unwrap();
@@ -115,6 +257,26 @@ fn reopening_an_ipsw_rejects_a_replaced_build_manifest() {
     let replacement = fixture(Some(recovery_identity()), false);
     std::fs::copy(replacement.path(), file.path()).unwrap();
     assert!(ipsw.reopen().err().unwrap().to_string().contains("BuildManifest changed"));
+}
+
+#[test]
+fn worker_readers_share_the_verified_manifest_and_detect_changes_of_the_same_size() {
+    for method in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
+        let file = fixture_compression(None, false, &[], method);
+        let mut ipsw = Ipsw::open(file.path()).unwrap();
+        let worker = ipsw.reopen().unwrap();
+        assert!(Arc::ptr_eq(&worker.manifest, &ipsw.manifest));
+        drop(worker);
+        let mut changed = (*ipsw.manifest).clone();
+        changed.as_dictionary_mut().unwrap()["ProductVersion"] = "12.0".into();
+        let replacement = test_support::ipsw(&changed, &[], method);
+        std::fs::copy(replacement.path(), file.path()).unwrap();
+        assert!(ipsw.reopen().err().unwrap().to_string().contains("BuildManifest changed"));
+
+        ipsw = Ipsw::open(file.path()).unwrap();
+        identities_mut(&mut ipsw).clear();
+        assert!(ipsw.reopen().err().unwrap().to_string().contains("BuildManifest changed"));
+    }
 }
 
 #[test]
@@ -181,8 +343,11 @@ fn metadata_variant_aliases_must_be_well_typed_and_consistent() {
     info_mut(&mut id.value).insert("RecoveryVariant".into(), "macOS Customer".into());
     assert!(id.summary().is_ok());
     assert!(id.is_macos().unwrap());
+    info_mut(&mut id.value).remove("MacOSVariant");
+    let file = fixture(Some(id), false);
+    let (_, ids) = Ipsw::inspect(file.path()).unwrap();
+    assert_eq!(ids[1].macos_variant.as_deref(), Some("macOS Customer"));
 }
-use zalivka::ipsw::Behavior;
 
 #[test]
 fn im4p_headers_resolve_boot_roles_and_stage_firmware_without_changing_the_manifest() {
@@ -397,10 +562,15 @@ fn restore_preflight_resolves_ambiguous_optional_boot_roles_before_upload() {
 #[test]
 fn restore_preflight_reads_each_boot_component_once_across_roles_and_stages() {
     let mut id = identity();
+    // A second name expects the same file with its own IMG4 tag.
+    manifest_mut(&mut id)
+        .insert("SharedFirmware".into(), component_entry("Firmware/iBSS", &im4p(b"nx26")));
     let sep = im4p(b"rsep");
     manifest_mut(&mut id).insert("RestoreSEP".into(), component_entry("Firmware/RestoreSEP", &sep));
     declare_type(&mut id, "RestoreSEP", "rsep");
-    for (name, stage1) in [("iBSS", true), ("iBEC", false), ("RestoreSEP", false)] {
+    for (name, stage1) in
+        [("iBSS", true), ("iBEC", false), ("RestoreSEP", false), ("SharedFirmware", true)]
+    {
         let info = info_mut(&mut manifest_mut(&mut id)[name]);
         info.insert("IsLoadedByiBoot".into(), true.into());
         info.insert("IsLoadedByiBootStage1".into(), stage1.into());
@@ -419,7 +589,7 @@ fn restore_preflight_reads_each_boot_component_once_across_roles_and_stages() {
     })
     .run(|| restore::preflight(&mut ipsw, &mut id))
     .unwrap();
-    for (stage, name) in [(0, "iBSS"), (1, "iBEC"), (1, "RestoreSEP")] {
+    for (stage, name) in [(0, "iBSS"), (1, "iBEC"), (1, "RestoreSEP"), (0, "SharedFirmware")] {
         assert!(stages[stage].contains(&restore::IBootStep::Component(name.into())));
     }
     let mut reads = reads.lock().unwrap();
@@ -435,6 +605,36 @@ fn restore_preflight_reads_each_boot_component_once_across_roles_and_stages() {
             "Firmware/iBSS",
         ]
     );
+    drop(reads);
+    manifest_mut(&mut id)["SharedFirmware"]
+        .as_dictionary_mut()
+        .unwrap()
+        .insert("Digest".into(), Value::Data(vec![0; 48]));
+    let error = restore::preflight(&mut ipsw, &mut id).unwrap_err();
+    assert!(error.to_string().contains("SharedFirmware"), "{error:#}");
+}
+
+#[test]
+fn preflight_requires_exact_im4p_length_even_when_the_manifest_digest_matches() {
+    for trailing in [true, false] {
+        let mut bytes = im4p(b"ibec");
+        if trailing {
+            bytes.push(0);
+        } else {
+            bytes.pop();
+        }
+        let mut id = identity();
+        manifest_mut(&mut id).insert("iBEC".into(), component_entry("Firmware/bad", &bytes));
+        let file = fixture_compression(
+            Some(id.clone()),
+            false,
+            &[("Firmware/bad", &bytes)],
+            zip::CompressionMethod::Deflated,
+        );
+        let mut ipsw = Ipsw::open(file.path()).unwrap();
+        let error = restore::preflight(&mut ipsw, &mut id).unwrap_err();
+        assert!(error.to_string().contains("not a complete IM4P"), "{error:#}");
+    }
 }
 
 #[test]
@@ -542,382 +742,6 @@ fn oversized_components_are_rejected_from_zip_metadata_before_reading() {
 }
 
 #[test]
-fn full_ipsw_verification_checks_all_streams_and_manifest_digests() {
-    for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
-        let file =
-            fixture_compression(None, false, &[("extra", b"unreferenced data")], compression);
-        let report = Ipsw::open(file.path())
-            .unwrap()
-            .verify_all_with_options(&Default::default())
-            .unwrap();
-        assert_eq!(report.entries, 8);
-        assert_eq!(report.manifest_digests, 6);
-        assert!(report.uncompressed_bytes > 6 * im4p(b"test").len() as u64);
-    }
-    let mut bad = identity();
-    manifest_mut(&mut bad)
-        .get_mut("OS")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("Digest".into(), Value::Data(vec![1; 48]));
-    let file = fixture(Some(bad), false);
-    assert!(
-        Ipsw::open(file.path())
-            .unwrap()
-            .verify_all_with_options(&Default::default())
-            .unwrap_err()
-            .to_string()
-            .contains("digest mismatch")
-    );
-    let file = fixture_files(None, false, &[("extra", b"unreferenced unique bytes")]);
-    let mut bytes = std::fs::read(file.path()).unwrap();
-    let offset = bytes.windows(25).position(|w| w == b"unreferenced unique bytes").unwrap();
-    bytes[offset] ^= 0xff;
-    std::fs::write(file.path(), bytes).unwrap();
-    assert!(
-        Ipsw::open(file.path())
-            .unwrap()
-            .verify_all_with_options(&Default::default())
-            .is_err()
-    );
-
-    let mut truncated_ftab = vec![0; 48];
-    truncated_ftab[36..40].copy_from_slice(b"ftab");
-    truncated_ftab[40..44].copy_from_slice(&1u32.to_le_bytes());
-    let file = fixture_files(None, false, &[("unreferenced.ftab", &truncated_ftab)]);
-    assert!(
-        Ipsw::open(file.path())
-            .unwrap()
-            .verify_all_with_options(&Default::default())
-            .is_err()
-    );
-}
-
-#[test]
-fn encrypted_aea_digests_are_explicitly_deferred_and_archive_hash_can_be_checked() {
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../fixtures/aea-verification.json")).unwrap();
-    use base64::Engine;
-    let encrypted = base64::engine::general_purpose::STANDARD
-        .decode(vectors["vectors"][0]["archive"].as_str().unwrap())
-        .unwrap();
-    let mut id = identity();
-    manifest_mut(&mut id)
-        .insert("BaseSystem".into(), component_entry("image.dmg.aea", b"decrypted content"));
-    let file = fixture_files(Some(id), false, &[("image.dmg.aea", &encrypted)]);
-    let report = Ipsw::open(file.path())
-        .unwrap()
-        .verify_all_with_options(&Default::default())
-        .unwrap();
-    assert_eq!(report.aea_content_digests_not_checked, ["image.dmg.aea"]);
-    assert!(!report.archive_checksum_verified);
-    let checksum =
-        base16ct::lower::encode_string(&sha2::Sha256::digest(std::fs::read(file.path()).unwrap()));
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zalivka"))
-        .arg("verify")
-        .arg(file.path())
-        .args(["--checksum", &checksum])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["archive_checksum_verified"], true);
-    assert_eq!(value["aea_content_digests_not_checked"][0], "image.dmg.aea");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zalivka"))
-        .arg("verify")
-        .arg(file.path())
-        .args(["--checksum", &"00".repeat(32)])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-}
-
-#[test]
-fn restore_digest_hashes_the_retagged_im4p_and_preserves_the_original_file() {
-    let raw = im4p(b"krnl");
-    let mut restore = raw.clone();
-    let offset = img4::type_offset(&raw).unwrap();
-    restore[offset..offset + 4].copy_from_slice(b"rkrn");
-    let mut id = identity();
-    let entries = manifest_mut(&mut id);
-    entries.insert("RestoreKernelCache".into(), component_entry("Firmware/real-kernel", &restore));
-    entries.insert("KernelCache".into(), component_entry("Firmware/real-kernel", &raw));
-    let file = fixture_files(Some(id.clone()), false, &[("Firmware/real-kernel", &raw)]);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    assert_eq!(ipsw.component(&id, "RestoreKernelCache").unwrap(), raw);
-    assert_eq!(ipsw.component(&id, "KernelCache").unwrap(), raw);
-    ipsw.verify_all_with_options(&Default::default()).unwrap();
-    let personalized = img4::personalize_with_metadata(
-        "RestoreKernelCache",
-        &raw,
-        &wire::dict([("ApImg4Ticket", Value::Data(ticket()))]),
-        &id.value,
-    )
-    .unwrap();
-    assert!(personalized.windows(restore.len()).any(|w| w == restore));
-    assert_eq!(img4::type_offset(&raw[..4]), None);
-    let mut corrupt = raw;
-    *corrupt.last_mut().unwrap() ^= 1;
-    let file = fixture_files(Some(id.clone()), false, &[("Firmware/real-kernel", &corrupt)]);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    assert!(ipsw.component(&id, "RestoreKernelCache").is_err());
-    assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
-}
-
-#[test]
-fn manifest_payload_types_drive_verification_and_personalization_for_new_component_names() {
-    let raw = im4p(b"krnl");
-    let offset = img4::type_offset(&raw).unwrap();
-    for component in ["RestoreKernelCache", "Ap,FutureRestoreEngine"] {
-        let mut expected = raw.clone();
-        expected[offset..offset + 4].copy_from_slice(b"nx26");
-        let mut entry = component_entry("Firmware/new-engine", &expected);
-        info_mut(&mut entry).insert("Img4PayloadType".into(), "nx26".into());
-        let mut id = identity();
-        if component == "RestoreKernelCache" {
-            let boot = manifest_mut(&mut id)["RestoreKernelCache"].clone();
-            manifest_mut(&mut id).insert("DeclaredBootKernel".into(), boot);
-        }
-        manifest_mut(&mut id).insert(component.into(), entry);
-        let file = fixture_files(Some(id.clone()), false, &[("Firmware/new-engine", &raw)]);
-        let original_archive = std::fs::read(file.path()).unwrap();
-        let mut ipsw = Ipsw::open(file.path()).unwrap();
-        restore::preflight(&mut ipsw, &mut id).unwrap();
-        assert_eq!(ipsw.component(&id, component).unwrap(), raw);
-        ipsw.verify_all_with_options(&Default::default()).unwrap();
-        let tss = wire::dict([("ApImg4Ticket", Value::Data(ticket()))]);
-        let personalized = ipsw.personalized(&id, component, &tss).unwrap();
-        let (image, _) = img4::parse(&personalized).unwrap();
-        let (_, body) = img4::parse(image.content).unwrap();
-        let (payload, _) = img4::parse(body).unwrap();
-        assert_eq!(payload.encoded, expected);
-        assert_eq!(std::fs::read(file.path()).unwrap(), original_archive);
-
-        let mut corrupt = raw.clone();
-        *corrupt.last_mut().unwrap() ^= 1;
-        let file = fixture_files(Some(id.clone()), false, &[("Firmware/new-engine", &corrupt)]);
-        let mut ipsw = Ipsw::open(file.path()).unwrap();
-        assert!(ipsw.component(&id, component).is_err());
-        assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
-        assert!(ipsw.personalized(&id, component, &tss).is_err());
-    }
-}
-
-#[test]
-fn shared_files_keep_distinct_manifest_payload_types_for_unknown_components() {
-    let raw = im4p(b"orig");
-    let offset = img4::type_offset(&raw).unwrap();
-    let mut id = identity();
-    for (name, tag) in [("FutureA", "nxa1"), ("FutureB", "nxb2")] {
-        let mut bytes = raw.clone();
-        bytes[offset..offset + 4].copy_from_slice(tag.as_bytes());
-        let mut entry = component_entry("Firmware/shared-future", &bytes);
-        info_mut(&mut entry).insert("Img4PayloadType".into(), tag.into());
-        manifest_mut(&mut id).insert(name.into(), entry);
-    }
-    let file = fixture_files(Some(id.clone()), false, &[("Firmware/shared-future", &raw)]);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    ipsw.verify_all_with_options(&Default::default()).unwrap();
-    for name in ["FutureA", "FutureB"] {
-        assert_eq!(ipsw.component(&id, name).unwrap(), raw);
-    }
-    // A component cannot borrow the retagged digest input of another component
-    // even when both refer to the same ZIP entry.
-    info_mut(&mut manifest_mut(&mut id)["FutureB"]).insert("Img4PayloadType".into(), "nxa1".into());
-    let file = fixture_files(Some(id.clone()), false, &[("Firmware/shared-future", &raw)]);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    assert!(ipsw.component(&id, "FutureA").is_ok());
-    assert!(ipsw.component(&id, "FutureB").is_err());
-    assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
-}
-
-#[test]
-fn malformed_manifest_payload_types_fail_before_restore_instead_of_using_legacy_tags() {
-    for invalid in [Value::Boolean(true), "".into(), "abc".into(), "abcde".into(), "éxy".into()] {
-        let mut id = identity();
-        info_mut(&mut manifest_mut(&mut id)["RestoreKernelCache"])
-            .insert("Img4PayloadType".into(), invalid);
-        let file = fixture(Some(id.clone()), false);
-        let mut ipsw = Ipsw::open(file.path()).unwrap();
-        let tss = wire::dict([("ApImg4Ticket", Value::Data(ticket()))]);
-        for error in [
-            restore::preflight(&mut ipsw, &mut id).unwrap_err(),
-            ipsw.validate_identity(&mut id).unwrap_err(),
-            ipsw.component(&id, "RestoreKernelCache").unwrap_err(),
-            ipsw.personalized(&id, "RestoreKernelCache", &tss).unwrap_err(),
-            ipsw.verify_all_with_options(&Default::default()).err().unwrap(),
-            img4::personalize_with_metadata("RestoreKernelCache", &im4p(b"krnl"), &tss, &id.value)
-                .unwrap_err(),
-        ] {
-            assert!(
-                format!("{error:#}").contains("RestoreKernelCache Info.Img4PayloadType"),
-                "{error:#}"
-            );
-        }
-    }
-}
-
-#[test]
-fn shared_files_keep_each_components_digest_algorithm_and_restore_tag() {
-    let raw = im4p(b"krnl");
-    let mut restored = raw.clone();
-    let offset = img4::type_offset(&raw).unwrap();
-    restored[offset..offset + 4].copy_from_slice(b"rkrn");
-    for kernel_digest in
-        [sha2::Sha256::digest(&restored).to_vec(), Sha384::digest(&restored).to_vec()]
-    {
-        let mut id = identity();
-        for (name, digest) in [
-            ("RestoreKernelCache", kernel_digest),
-            // This digest describes rkrn, although this component requires rdtr.
-            ("RestoreDeviceTree", Sha384::digest(&restored).to_vec()),
-        ] {
-            manifest_mut(&mut id).insert(
-                name.into(),
-                wire::dict([
-                    ("Digest", Value::Data(digest)),
-                    (
-                        "Info",
-                        wire::dict([
-                            ("Path", "Firmware/shared".into()),
-                            (
-                                "Img4PayloadType",
-                                if name == "RestoreKernelCache" {
-                                    "rkrn"
-                                } else {
-                                    "rdtr"
-                                }
-                                .into(),
-                            ),
-                        ]),
-                    ),
-                ]),
-            );
-        }
-        let file = fixture_files(Some(id.clone()), false, &[("Firmware/shared", &raw)]);
-        let mut ipsw = Ipsw::open(file.path()).unwrap();
-        assert_eq!(ipsw.component(&id, "RestoreKernelCache").unwrap(), raw);
-        assert!(ipsw.component(&id, "RestoreDeviceTree").is_err());
-        assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
-
-        let mut tree = raw.clone();
-        tree[offset..offset + 4].copy_from_slice(b"rdtr");
-        manifest_mut(&mut id)["RestoreDeviceTree"]
-            .as_dictionary_mut()
-            .unwrap()
-            .insert("Digest".into(), Value::Data(Sha384::digest(&tree).to_vec()));
-        let file = fixture_files(Some(id.clone()), false, &[("Firmware/shared", &raw)]);
-        let mut ipsw = Ipsw::open(file.path()).unwrap();
-        assert_eq!(ipsw.component(&id, "RestoreDeviceTree").unwrap(), raw);
-        ipsw.verify_all_with_options(&Default::default()).unwrap();
-    }
-}
-
-#[test]
-fn shared_bundles_match_each_authenticated_digest_and_reject_metadata_only_digests() {
-    let first = b"firmware payload";
-    let second = b"configuration";
-    let first_digest = sha1::Sha1::digest(first).to_vec();
-    let second_digest = sha2::Sha256::digest(second).to_vec();
-    let bundle = Value::Array(vec![
-        wire::dict([
-            ("Payload", Value::Data(first.to_vec())),
-            ("Digest", Value::Data(first_digest.clone())),
-        ]),
-        wire::dict([
-            ("Payload", Value::Data(second.to_vec())),
-            ("Digest", Value::Data(second_digest.clone())),
-        ]),
-        wire::dict([("Digest", Value::Data(vec![0; 32]))]),
-    ]);
-    for binary in [false, true] {
-        let mut bytes = Vec::new();
-        if binary {
-            bundle.to_writer_binary(&mut bytes).unwrap();
-        } else {
-            bytes = wire::xml(&bundle).unwrap();
-        }
-        for compression in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
-            let mut id = identity();
-            for (name, digest) in [
-                ("BundleFirmware", first_digest.clone()),
-                ("BundleConfiguration", second_digest.clone()),
-                ("WholeBundle", Sha384::digest(&bytes).to_vec()),
-            ] {
-                let mut entry = component_entry("shared.plist", &bytes);
-                entry
-                    .as_dictionary_mut()
-                    .unwrap()
-                    .insert("Digest".into(), Value::Data(digest));
-                manifest_mut(&mut id).insert(name.into(), entry);
-            }
-            let files = [("shared.plist", bytes.as_slice())];
-            let file = fixture_compression(Some(id.clone()), false, &files, compression);
-            let mut ipsw = Ipsw::open(file.path()).unwrap();
-            for name in ["BundleFirmware", "BundleConfiguration", "WholeBundle"] {
-                assert_eq!(ipsw.component(&id, name).unwrap(), bytes);
-            }
-            assert_eq!(
-                ipsw.verify_all_with_options(&Default::default()).unwrap().manifest_digests,
-                9
-            );
-
-            let mut invalid = component_entry("shared.plist", &bytes);
-            invalid
-                .as_dictionary_mut()
-                .unwrap()
-                .insert("Digest".into(), Value::Data(vec![0; 32]));
-            manifest_mut(&mut id).insert("MetadataOnly".into(), invalid);
-            let file = fixture_compression(Some(id.clone()), false, &files, compression);
-            let mut ipsw = Ipsw::open(file.path()).unwrap();
-            assert!(ipsw.component(&id, "MetadataOnly").is_err());
-            assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
-        }
-    }
-}
-
-#[test]
-fn empty_components_have_the_same_digest_in_memory_and_streaming() {
-    let mut id = identity();
-    manifest_mut(&mut id).insert("Empty".into(), component_entry("empty", b""));
-    let file = fixture_files(Some(id.clone()), false, &[("empty", b"")]);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    assert!(ipsw.component(&id, "Empty").unwrap().is_empty());
-    assert_eq!(ipsw.verify_all_with_options(&Default::default()).unwrap().manifest_digests, 7);
-}
-
-#[test]
-fn ftab_and_uarp_manifest_digests_validate_inner_payloads_across_stream_chunks() {
-    use zalivka::firmware::payload_ranges;
-    let payload = vec![0x35; 3 * 1024 * 1024 + 17];
-    let ftab = test_support::ftab(b"rkos", &[(*b"rkos", &payload, 0)]);
-    let mut uarp = test_support::uarp(2, 84, &payload);
-    uarp[48..52].copy_from_slice(b"DL01");
-    let mut id = identity();
-    let entries = manifest_mut(&mut id);
-    entries.insert("Timer,RTKitOS,1".into(), component_entry("Firmware/inner.ftab", &payload));
-    entries.insert(
-        "USBPortController1,USBFirmware".into(),
-        component_entry("Firmware/inner.uarp", &payload),
-    );
-    let file = fixture_files(
-        Some(id.clone()),
-        false,
-        &[("Firmware/inner.ftab", &ftab), ("Firmware/inner.uarp", &uarp)],
-    );
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    assert_eq!(ipsw.component(&id, "Timer,RTKitOS,1").unwrap(), ftab);
-    assert_eq!(ipsw.component(&id, "USBPortController1,USBFirmware").unwrap(), uarp);
-    ipsw.verify_all_with_options(&Default::default()).unwrap();
-    uarp[76..80].copy_from_slice(&u32::MAX.to_be_bytes());
-    assert!(payload_ranges(&uarp, uarp.len() as u64).is_err());
-    let mut bad = ftab;
-    bad[52..56].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(payload_ranges(&bad, bad.len() as u64).is_err());
-}
-
-#[test]
 #[ignore = "streams a sparse 5 GiB ZIP64 archive; run explicitly in release mode"]
 fn zip64_streams_five_gib_with_bounded_memory() {
     struct Sparse(std::fs::File);
@@ -970,217 +794,10 @@ fn zip64_streams_five_gib_with_bounded_memory() {
     assert!(report.uncompressed_bytes > size);
 }
 
-#[test]
-fn ipsw_identity_selection_and_stored_image_have_bounded_seeks() {
-    let file = fixture(None, false);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let mut id = ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap();
-    restore::preflight(&mut ipsw, &mut id).unwrap();
-    assert_eq!(ipsw.component(&id, "iBSS").unwrap(), im4p(b"test"));
-    let mut image = ipsw.image(id.path("OS").unwrap()).unwrap();
-    let mut data = vec![];
-    image.read_to_end(&mut data).unwrap();
-    assert_eq!(data, im4p(b"test"));
-    assert!(image.seek(SeekFrom::Start(image.size() + 1)).is_err());
-    image.seek(SeekFrom::End(-1)).unwrap();
-    let mut byte = [0];
-    image.read_exact(&mut byte).unwrap();
-    assert_eq!(byte, [b'd']);
-    assert_eq!(image.read(&mut byte).unwrap(), 0);
-}
-
-#[test]
-fn ipsw_ambiguity_mismatch_and_missing_component_are_errors() {
-    let extra = identity();
-    let file = fixture(Some(extra), false);
-    let ipsw = Ipsw::open(file.path()).unwrap();
-    assert!(ipsw.select_behavior(&device_info(), None, Behavior::Erase).is_err());
-    assert_eq!(
-        ipsw.select_behavior(&device_info(), Some(1), Behavior::Erase)
-            .unwrap()
-            .index,
-        1
-    );
-    let mut other = device_info();
-    other.board_id += 1;
-    assert!(ipsw.select_behavior(&other, Some(1), Behavior::Erase).is_err());
-    let file = fixture(None, true);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    assert!(restore::preflight(&mut ipsw, &mut identity()).is_err());
-}
-
-#[test]
-fn identity_selection_returns_an_owned_value_and_checks_later_entries() {
-    let file = fixture(None, false);
-    let ipsw = Ipsw::open(file.path()).unwrap();
-    let mut selected = ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap();
-    assert_eq!(selected.value, ipsw.identity(0).unwrap().value);
-    assert!(ipsw.identity(1).is_err());
-    let summaries = ipsw.identity_summaries().collect::<Result<Vec<_>>>().unwrap();
-    assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].chip_id, selected.summary().unwrap().chip_id);
-    selected
-        .value
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("ApChipID".into(), 0u64.into());
-    let unchanged = ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap();
-    assert_eq!(unchanged.summary().unwrap().chip_id, u64::from(device_info().chip_id));
-    assert_ne!(selected.value, unchanged.value);
-
-    let mut malformed = identity();
-    malformed
-        .value
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("ApChipID".into(), "invalid".into());
-    let file = fixture(Some(malformed), false);
-    let ipsw = Ipsw::open(file.path()).unwrap();
-    // Finding a match, even an explicitly selected one, must not hide a
-    // malformed later identity that the original full scan would reject.
-    for index in [None, Some(0)] {
-        assert!(ipsw.select_behavior(&device_info(), index, Behavior::Erase).is_err());
-    }
-}
-
-#[test]
-fn automatic_identity_selection_follows_declared_variant_links_in_any_order() {
-    let file = fixture(None, false);
-    for key in ["MacOSVariant", "RecoveryVariant"] {
-        let mut primary = identity();
-        let info = info_mut(&mut primary.value);
-        info.remove("MacOSVariant");
-        info.insert("Variant".into(), "OpaquePrimary".into());
-        info.insert(key.into(), "OpaqueCompanion".into());
-        let mut companion = recovery_identity();
-        info_mut(&mut companion.value).insert("Variant".into(), "OpaqueCompanion".into());
-        for reversed in [false, true] {
-            let mut ipsw = Ipsw::open(file.path()).unwrap();
-            let values = if reversed {
-                vec![companion.value.clone(), primary.value.clone()]
-            } else {
-                vec![primary.value.clone(), companion.value.clone()]
-            };
-            *identities_mut(&mut ipsw) = values;
-            let selected = ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap();
-            assert_eq!(selected.index, usize::from(reversed), "{key}");
-            assert_eq!(selected.summary().unwrap().variant, "OpaquePrimary");
-            let recovery = ipsw.recovery_identity(&device_info(), &selected).unwrap().unwrap();
-            assert_eq!(recovery.index, usize::from(!reversed), "{key}");
-            assert_eq!(recovery.summary().unwrap().variant, "OpaqueCompanion");
-        }
-    }
-}
-
 fn identities_mut(ipsw: &mut Ipsw) -> &mut Vec<Value> {
     Arc::make_mut(&mut ipsw.manifest).as_dictionary_mut().unwrap()["BuildIdentities"]
         .as_array_mut()
         .unwrap()
-}
-
-#[test]
-fn variant_links_do_not_hide_multiple_roots_or_choose_across_hardware() {
-    let file = fixture(Some(recovery_identity()), false);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let values = identities_mut(&mut ipsw);
-    values.push(identity().value);
-    assert!(ipsw.select_behavior(&device_info(), None, Behavior::Erase).is_err());
-    assert_eq!(
-        ipsw.select_behavior(&device_info(), Some(0), Behavior::Erase)
-            .unwrap()
-            .index,
-        0
-    );
-    assert_eq!(
-        ipsw.select_behavior(&device_info(), Some(2), Behavior::Erase)
-            .unwrap()
-            .index,
-        2
-    );
-
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let values = identities_mut(&mut ipsw);
-    // A reference from another board must not suppress this board's identity.
-    values[0]
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("ApBoardID".into(), "0x0b".into());
-    assert_eq!(ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap().index, 1);
-}
-
-#[test]
-fn cyclic_variant_links_require_an_explicit_identity() {
-    let file = fixture(Some(recovery_identity()), false);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let values = identities_mut(&mut ipsw);
-    info_mut(&mut values[1])
-        .insert("RecoveryVariant".into(), "Customer Erase Install (IPSW)".into());
-    let error = ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap_err();
-    assert!(error.to_string().contains("variant reference cycle"), "{error:#}");
-    assert!(ipsw.select_behavior(&device_info(), Some(0), Behavior::Erase).is_ok());
-}
-
-#[test]
-fn optional_recovery_identity_distinguishes_absence_from_ambiguity() {
-    let file = fixture(None, false);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let mut bridge = identity();
-    info_mut(&mut bridge.value).remove("MacOSVariant");
-    assert!(ipsw.recovery_identity(&device_info(), &bridge).unwrap().is_none());
-    assert!(ipsw.recovery_identity(&device_info(), &identity()).is_err());
-    let identities = identities_mut(&mut ipsw);
-    identities.push(recovery_identity().value);
-    // MacOSVariant explicitly links the companion identity; it is not another
-    // DFU entry point with the same restore behavior.
-    assert_eq!(ipsw.select_behavior(&device_info(), None, Behavior::Erase).unwrap().index, 0);
-    assert_eq!(
-        ipsw.select_behavior(&device_info(), Some(0), Behavior::Erase)
-            .unwrap()
-            .index,
-        0
-    );
-    assert_eq!(
-        ipsw.select_behavior(&device_info(), Some(1), Behavior::Erase)
-            .unwrap()
-            .index,
-        1
-    );
-    assert_eq!(ipsw.recovery_identity(&device_info(), &identity()).unwrap().unwrap().index, 1);
-    identities_mut(&mut ipsw).push(recovery_identity().value);
-    assert!(ipsw.recovery_identity(&device_info(), &identity()).is_err());
-}
-
-#[test]
-fn recovery_preflight_accepts_os_only_but_rejects_missing_or_invalid_paths() {
-    let mut id = recovery_identity();
-    let manifest = manifest_mut(&mut id);
-    manifest.retain(|key, _| key == "OS");
-    let file = fixture(Some(id), false);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let mut id = ipsw.recovery_identity(&device_info(), &identity()).unwrap().unwrap();
-    ipsw.validate_identity(&mut id).unwrap();
-    assert!(restore::preflight(&mut ipsw, &mut id).is_err());
-    for bad in ["Firmware/missing", "../OS"] {
-        manifest_mut(&mut id)
-            .insert("Other".into(), wire::dict([("Info", wire::dict([("Path", bad.into())]))]));
-        assert!(ipsw.validate_identity(&mut id).is_err());
-    }
-}
-
-#[test]
-fn preflight_rejects_corrupt_boot_components_and_invalid_digest_types() {
-    let file = fixture(None, false);
-    let mut ipsw = Ipsw::open(file.path()).unwrap();
-    let mut id = identity();
-    for digest in [Value::Data(vec![0; 48]), "invalid".into()] {
-        manifest_mut(&mut id)
-            .get_mut("iBEC")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
-            .insert("Digest".into(), digest);
-        assert!(restore::preflight(&mut ipsw, &mut id).is_err());
-    }
 }
 
 #[test]
@@ -1239,280 +856,4 @@ fn direct_stored_images_reject_inconsistent_sizes_and_physical_truncation() {
         .unwrap();
     assert_eq!(image.read(&mut []).unwrap(), 0);
     assert_eq!(image.read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
-}
-
-#[test]
-fn verification_reports_crc_only_files_and_each_identity_component() {
-    let mut id = identity();
-    manifest_mut(&mut id).insert(
-        "NoDigest".into(),
-        wire::dict([("Info", wire::dict([("Path", "unsigned.bin".into())]))]),
-    );
-    let file = fixture_files(
-        Some(id),
-        false,
-        &[("unsigned.bin", b"unsigned"), ("unreferenced.bin", b"extra")],
-    );
-    let report = Ipsw::open(file.path())
-        .unwrap()
-        .verify_all_with_options(&Default::default())
-        .unwrap();
-    assert!(!report.apple_signature_verified);
-    let unsigned = report.files.iter().find(|file| file.path == "unsigned.bin").unwrap();
-    assert!(unsigned.crc_only && unsigned.skipped_checks[0].contains("no digest"));
-    let unreferenced = report.files.iter().find(|file| file.path == "unreferenced.bin").unwrap();
-    assert!(unreferenced.crc_only && unreferenced.skipped_checks[0].contains("not referenced"));
-    let missing = report
-        .components
-        .iter()
-        .find(|component| component.component == "NoDigest")
-        .unwrap();
-    assert_eq!(missing.identity_index, 1);
-    assert!(!missing.digest_verified);
-    assert!(missing.algorithm.is_none());
-    assert_eq!(
-        report
-            .components
-            .iter()
-            .filter(|component| component.digest_verified)
-            .count(),
-        12
-    );
-}
-
-#[test]
-fn full_verification_checks_aea_plaintext_and_the_cli_accepts_explicit_keys() {
-    use base64::Engine;
-    let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../fixtures/aea-verification.json")).unwrap();
-    let decode = |value: &serde_json::Value| {
-        base64::engine::general_purpose::STANDARD
-            .decode(value.as_str().unwrap())
-            .unwrap()
-    };
-    let plaintext = decode(&vectors["plaintext"]);
-    let encrypted = decode(&vectors["vectors"][1]["archive"]);
-    let mut id = identity();
-    manifest_mut(&mut id).insert("BaseSystem".into(), component_entry("image.dmg.aea", &plaintext));
-    for method in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
-        let file =
-            fixture_compression(Some(id.clone()), false, &[("image.dmg.aea", &encrypted)], method);
-        let options = zalivka::aea::Options {
-            key: Some(
-                base16ct::mixed::decode_vec(vectors["key"].as_str().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-            ),
-            ..Default::default()
-        };
-        let report = Ipsw::open(file.path()).unwrap().verify_all_with_options(&options).unwrap();
-        assert!(report.aea_content_digests_not_checked.is_empty());
-        let aea = report.files.iter().find(|file| file.path == "image.dmg.aea").unwrap();
-        assert!(aea.aea.as_ref().unwrap().integrity_verified);
-        assert!(aea.aea.as_ref().unwrap().content_verified);
-        assert!(!aea.crc_only);
-        assert!(
-            report
-                .components
-                .iter()
-                .find(|entry| entry.component == "BaseSystem")
-                .unwrap()
-                .digest_verified
-        );
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_zalivka"))
-            .arg("verify")
-            .arg(file.path())
-            .args(["--aea-key", vectors["key"].as_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(json["aea_content_digests_not_checked"].as_array().unwrap().is_empty());
-        let mut wrong = id.clone();
-        manifest_mut(&mut wrong)
-            .get_mut("BaseSystem")
-            .unwrap()
-            .as_dictionary_mut()
-            .unwrap()
-            .insert("Digest".into(), Value::Data(vec![1; 48]));
-        let file =
-            fixture_compression(Some(wrong), false, &[("image.dmg.aea", &encrypted)], method);
-        assert!(Ipsw::open(file.path()).unwrap().verify_all_with_options(&options).is_err());
-    }
-}
-
-fn ticket_fixture(
-    identity: Identity,
-    measurements: &[(&[u8; 4], &[u8])],
-) -> tempfile::NamedTempFile {
-    use super::tss_tests::{hardware_properties, measurement_property, measurement_ticket};
-    let mut objects = hardware_properties(0x8103, 0x0a, 1);
-    for &(tag, digest) in measurements {
-        let field = measurement_property(b"DGST", &img4::element(4, digest));
-        objects.extend(measurement_property(tag, &img4::element(0x31, &field)));
-    }
-    let ticket = measurement_ticket(&objects);
-    let path = "Firmware/Manifests/restore/macOS Customer/apticket.j313ap.im4m";
-    fixture_files(Some(identity), false, &[(path, tss::ticket(&ticket).unwrap())])
-}
-
-#[test]
-fn shared_payload_tag_matches_either_digest_but_counts_once() {
-    let payload = im4p(b"test");
-    let sha256 = sha2::Sha256::digest(&payload).to_vec();
-    let sha384 = Sha384::digest(&payload).to_vec();
-    let mut id = identity();
-    let mut other = id.manifest().unwrap()["iBSS"].clone();
-    other
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("Digest".into(), Value::Data(sha256.clone()));
-    manifest_mut(&mut id).insert("OtherBootImage".into(), other);
-    for (digest, expected) in [(sha256, vec![1]), (sha384, vec![0, 1])] {
-        let file = ticket_fixture(id.clone(), &[(b"ibss", &digest)]);
-        let report = Ipsw::open(file.path())
-            .unwrap()
-            .verify_all_with_options(&Default::default())
-            .unwrap();
-        let ticket = &report.im4m_manifests[0];
-        assert_eq!(ticket.identity_indexes, expected);
-        assert_eq!(ticket.verified_digests, 1);
-        assert!(ticket.unmapped_payload_types.is_empty());
-    }
-}
-
-#[test]
-fn embedded_tickets_check_all_matching_identities_and_reject_mismatched_measurements() {
-    let digest = Sha384::digest(im4p(b"test"));
-    for corrupt in [false, true] {
-        let mut expected = digest.to_vec();
-        if corrupt {
-            expected[0] ^= 1;
-        }
-        let file = ticket_fixture(identity(), &[(b"ibss", &expected)]);
-        let result = Ipsw::open(file.path())
-            .unwrap()
-            .verify_all_with_options(&Default::default());
-        assert_eq!(result.is_ok(), !corrupt);
-        if let Ok(report) = result {
-            assert_eq!(report.im4m_manifests[0].identity_indexes, [0, 1]);
-            assert_eq!(report.im4m_manifests[0].verified_digests, 1);
-            assert!(!report.im4m_manifests[0].signature_verified);
-            for key in ["ApChipID", "ApBoardID"] {
-                let mut ipsw = Ipsw::open(file.path()).unwrap();
-                for id in identities_mut(&mut ipsw) {
-                    id.as_dictionary_mut().unwrap().remove(key);
-                }
-                assert!(ipsw.verify_all_with_options(&Default::default()).is_err());
-            }
-        }
-    }
-}
-
-#[test]
-fn real_apple_restore_and_cryptex_tickets_match_their_manifest_and_payloads() {
-    let manifest = Value::from_reader(Cursor::new(include_bytes!(
-        "../fixtures/ipsw-verification/BuildManifest-excerpt.plist"
-    )))
-    .unwrap();
-    let members: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(include_str!("../fixtures/ipsw-verification/members.json")).unwrap();
-    let fixture_data: std::collections::BTreeMap<&str, &[u8]> = std::collections::BTreeMap::from([
-        (
-            "Ap-BaseSystemTrustCache.im4p",
-            include_bytes!("../fixtures/ipsw-verification/Ap-BaseSystemTrustCache.im4p").as_slice(),
-        ),
-        (
-            "Cryptex1-AppTrustCache.im4p",
-            include_bytes!("../fixtures/ipsw-verification/Cryptex1-AppTrustCache.im4p").as_slice(),
-        ),
-        ("restore.im4m", include_bytes!("../fixtures/ipsw-verification/restore.im4m").as_slice()),
-        ("cryptex.im4m", include_bytes!("../fixtures/ipsw-verification/cryptex.im4m").as_slice()),
-    ]);
-    let files = members
-        .iter()
-        .map(|(path, source)| (path.as_str(), fixture_data[source.as_str()]))
-        .collect::<Vec<_>>();
-    for method in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
-        let file = test_support::ipsw(&manifest, &files, method);
-        let report = Ipsw::open(file.path())
-            .unwrap()
-            .verify_all_with_options(&Default::default())
-            .unwrap();
-        assert_eq!(report.manifest_digests, 2);
-        assert_eq!(report.components.len(), 4);
-        assert_eq!(report.im4m_manifests.len(), 2);
-        for ticket in report.im4m_manifests {
-            assert_eq!(ticket.identity_indexes, [0, 1]);
-            assert_eq!(ticket.verified_digests, 1);
-            assert!(!ticket.unmapped_payload_types.is_empty());
-            assert!(!ticket.signature_verified);
-            assert!(ticket.skipped_reason.is_none());
-        }
-    }
-    let ticket = img4::Manifest::parse(fixture_data["restore.im4m"]).unwrap();
-    assert_eq!(ticket.number(b"CHIP").unwrap(), Some(0x8103));
-    assert_eq!(ticket.number(b"BORD").unwrap(), Some(0x26));
-    let reference: serde_json::Value =
-        serde_json::from_str(include_str!("../fixtures/ipsw-verification/ipsw-reference.json"))
-            .unwrap();
-    use base64::Engine;
-    for name in ["restore", "cryptex"] {
-        let bytes = fixture_data[format!("{name}.im4m").as_str()];
-        let manifest = img4::Manifest::parse(bytes).unwrap();
-        let actual = manifest.digests().unwrap();
-        let expected = reference["manifests"][name]["images"].as_object().unwrap();
-        assert_eq!(actual.len(), expected.len());
-        for (tag, values) in expected {
-            let digest = base64::engine::general_purpose::STANDARD
-                .decode(values["DGST"].as_str().unwrap())
-                .unwrap();
-            let tag: &[u8; 4] = tag.as_bytes().try_into().unwrap();
-            assert_eq!(actual[tag], digest.as_slice());
-        }
-    }
-}
-
-#[test]
-fn embedded_ticket_selection_continues_past_a_different_identity_for_the_same_hardware() {
-    let mut id = identity();
-    let mut bytes = im4p(b"test");
-    let offset = img4::type_offset(&bytes).unwrap();
-    bytes[offset..offset + 4].copy_from_slice(b"ibss");
-    let digest = Sha384::digest(&bytes).to_vec();
-    manifest_mut(&mut id)
-        .get_mut("iBSS")
-        .unwrap()
-        .as_dictionary_mut()
-        .unwrap()
-        .insert("Digest".into(), Value::Data(digest.clone()));
-    let file = ticket_fixture(id, &[(b"ibss", &digest)]);
-    for key in ["MacOSVariant", "RecoveryVariant", "Variant"] {
-        let mut ipsw = Ipsw::open(file.path()).unwrap();
-        let info = info_mut(&mut identities_mut(&mut ipsw)[1]);
-        let variant = info.remove("MacOSVariant").unwrap();
-        info.insert(key.into(), variant);
-        let report = ipsw.verify_all_with_options(&Default::default()).unwrap();
-        assert_eq!(report.im4m_manifests[0].identity_indexes, [1]);
-    }
-}
-
-#[test]
-fn embedded_ticket_summary_is_conservative_across_identities_in_either_order() {
-    let digest = Sha384::digest(im4p(b"test"));
-    let mut partial = identity();
-    manifest_mut(&mut partial).remove("iBEC");
-    let file = ticket_fixture(partial, &[(b"ibss", &digest), (b"ibec", &digest)]);
-    for reversed in [false, true] {
-        let mut ipsw = Ipsw::open(file.path()).unwrap();
-        if reversed {
-            identities_mut(&mut ipsw).reverse();
-        }
-        let report = ipsw.verify_all_with_options(&Default::default()).unwrap();
-        let ticket = &report.im4m_manifests[0];
-        assert_eq!(ticket.identity_indexes, [0, 1]);
-        assert_eq!(ticket.verified_digests, 1);
-        assert_eq!(ticket.unmapped_payload_types, ["ibec"]);
-    }
 }

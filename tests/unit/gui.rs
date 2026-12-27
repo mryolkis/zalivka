@@ -1,6 +1,14 @@
 use super::*;
 use std::{fs::File, path::Path};
-use zalivka::device::Mode;
+
+#[path = "gui/firmware.rs"]
+mod firmware_tests;
+#[path = "gui/journal.rs"]
+mod journal_tests;
+#[path = "gui/progress.rs"]
+mod progress_tests;
+#[path = "gui/worker.rs"]
+mod worker_tests;
 
 fn english_app() -> App {
     let mut app = App::new();
@@ -11,15 +19,6 @@ fn english_app() -> App {
 fn running_app(action: Action) -> App {
     let mut app = english_app();
     app.job = Some(job(action));
-    app
-}
-
-fn dialog_app(action: Option<Action>) -> App {
-    let mut app = english_app();
-    app.setup.ecid = "2a".into();
-    app.devices.push(device(42, Mode::Dfu));
-    app.settings_open = action.is_none();
-    app.confirmation = action.map(|action| Confirmation { action, ecid: 42, accepted: false });
     app
 }
 
@@ -34,99 +33,6 @@ fn job(action: Action) -> Job {
     )
 }
 
-// These layout tests have no renderer to apply GPU texture updates.
-fn render_pass(
-    ctx: &egui::Context,
-    input: egui::RawInput,
-    contents: impl FnMut(&egui::Context),
-) -> egui::FullOutput {
-    let mut output = ctx.run_pass(input, contents);
-    output.textures_delta.clear();
-    output
-}
-
-fn screen_input(size: egui::Vec2) -> egui::RawInput {
-    egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-        ..Default::default()
-    }
-}
-
-fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
-    let button = |pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    vec![egui::Event::PointerMoved(pos), button(true), button(false)]
-}
-
-fn scroll_input(screen: egui::Rect, pos: egui::Pos2, delta: f32) -> egui::RawInput {
-    egui::RawInput {
-        screen_rect: Some(screen),
-        events: vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::MouseWheel {
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Unknown,
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, delta),
-                modifiers: egui::Modifiers::NONE,
-            },
-        ],
-        ..Default::default()
-    }
-}
-
-fn render_app(app: &mut App, ctx: &egui::Context, frame: u32) -> egui::FullOutput {
-    render_app_with_events(app, ctx, frame, vec![])
-}
-
-fn render_app_with_events(
-    app: &mut App,
-    ctx: &egui::Context,
-    frame: u32,
-    events: Vec<egui::Event>,
-) -> egui::FullOutput {
-    render_pass(
-        ctx,
-        egui::RawInput {
-            time: Some(f64::from(frame) / 60.0),
-            events,
-            ..screen_input(egui::vec2(1020.0, 800.0))
-        },
-        |ctx| {
-            let mut frame = eframe::Frame::_new_kittest();
-            eframe::App::logic(app, ctx, &mut frame);
-            ctx.root_ui(|ui| eframe::App::ui(app, ui, &mut frame));
-        },
-    )
-}
-
-#[test]
-fn startup_keeps_a_normal_window_and_clears_with_the_selected_background() {
-    for preference in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
-        let ctx = egui::Context::default();
-        configure(&ctx);
-        theme::apply_preference(&ctx, preference);
-        let mut app = english_app();
-        app.scanning = true;
-        for frame in 0..3 {
-            let output = render_app(&mut app, &ctx, frame);
-            let maximizes = output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::Maximized(_)));
-            assert!(!maximizes, "{preference:?}, frame {frame}");
-            let visuals = ctx.global_style().visuals.clone();
-            let clear = eframe::App::clear_color(&app, &visuals);
-            assert_eq!(clear, visuals.panel_fill.to_normalized_gamma_f32());
-            assert_eq!(clear[3], 1.0);
-        }
-    }
-}
-
 #[test]
 fn byte_units_localize_in_the_gui_and_stay_english_in_logs() {
     let mut app = english_app();
@@ -138,7 +44,7 @@ fn byte_units_localize_in_the_gui_and_stay_english_in_logs() {
         (1_572_864, "1.5 МиБ", "1.5 MiB"),
         (1_073_741_824, "1.00 ГиБ", "1.00 GiB"),
     ] {
-        assert_eq!(widgets::human_bytes(bytes), display);
+        assert_eq!(human_bytes(bytes), display);
         assert_eq!(progress::human_bytes(bytes), log);
     }
 }
@@ -148,100 +54,49 @@ fn interface_languages_change_labels_while_diagnostics_remain_english() {
     for (language, settings, journal, language_label) in
         [("en", "Settings", "Journal", "Language"), ("ru", "Настройки", "Журнал", "Язык")]
     {
-        let ctx = egui::Context::default();
-        configure(&ctx);
         let mut app = english_app();
         app.localization.select(language);
-        app.scanning = true;
-        app.journal_open = true;
-        app.journal_line(Record::new(Level::Info, "proxy:auth", "Authentication complete"));
-        let mut output = render_app(&mut app, &ctx, 0);
-        for frame in 1..4 {
-            output = render_app(&mut app, &ctx, frame);
-        }
-        let labels: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) => Some(text.galley.text()),
-                _ => None,
-            })
-            .collect();
-        assert!(labels.contains(&settings), "{language}: {labels:?}");
-        assert!(labels.contains(&journal), "{language}: {labels:?}");
-        assert!(labels.iter().any(|text| text.contains("Authentication complete")));
-        assert_eq!(app.logs[0].message, "Authentication complete");
-        app.settings_open = true;
-        for frame in 4..7 {
-            output = render_app(&mut app, &ctx, frame);
-        }
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == language_label)));
+        let _language = app.localization.enter();
+        push_log(&mut app.logs, Record::new(Level::Info, "proxy:auth", "Authentication complete"));
+        assert_eq!(tr("Settings"), settings);
+        assert_eq!(tr("Journal"), journal);
+        assert_eq!(tr("Language"), language_label);
+        assert!(app.journal_text(false).contains("Authentication complete"));
     }
 }
 
 #[test]
-fn active_operations_wait_for_updates_instead_of_redrawing_at_monitor_refresh_rate() {
-    for action in [Action::Restore, Action::Download, Action::Verify] {
-        for fraction in [None, Some(0.5)] {
-            let mut app = english_app();
-            let mut job = job(action);
-            job.overall_fraction = fraction;
-            let mut update = transfer(1, "Filesystem");
-            update.total = fraction.map(|_| 100);
-            job.output(Output::State(progress::Event::Transfer(update)));
-            app.job = Some(job);
-            app.journal_open = true;
-            app.journal_line(Record::new(Level::Info, "test", "Transfer in progress"));
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            // Let egui's initial scrollbar animations finish before checking idle paints.
-            for frame in 0..30 {
-                let output = render_app(&mut app, &ctx, frame);
-                if frame == 29 {
-                    let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-                    assert!(
-                        delay >= Duration::from_millis(400),
-                        "{action:?}, fraction={fraction:?}: redraw in {delay:?}; causes={:?}",
-                        ctx.repaint_causes()
-                    );
-                    assert!(
-                        delay <= Duration::from_millis(500),
-                        "active progress must still refresh: {delay:?}"
-                    );
-                }
-            }
-        }
-    }
+fn active_operations_drain_state_without_redrawing_every_tick() {
+    let mut app = running_app(Action::Restore);
+    let stage = "Reconnecting to the Mac";
+    app.tx
+        .send(Event::Progress(7, progress::Event::RestoreStage(stage)))
+        .unwrap();
+    app.last_job_paint = Instant::now();
+    assert!(!app.tick());
+    assert_eq!(app.job.as_ref().unwrap().phase(), stage);
+    app.last_job_paint = Instant::now() - UI_REFRESH_INTERVAL;
+    assert!(app.tick());
+    assert!(!app.tick());
 }
 
 #[test]
 fn scanning_devices_does_not_start_a_continuous_animation() {
     let mut app = english_app();
     app.scanning = true;
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    for frame in 0..12 {
-        let output = render_app(&mut app, &ctx, frame);
-        if frame == 11 {
-            assert!(
-                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
-                    >= Duration::from_millis(400)
-            );
-        }
-    }
+    assert!(!app.tick());
+    assert!(!app.tick());
 }
 
 #[test]
 fn hotplug_during_a_scan_remains_pending_after_its_old_result() {
     let mut app = english_app();
-    let ctx = egui::Context::default();
     app.scanning = true;
     app.usb_scan_pending = true;
-    app.detect(&ctx);
+    app.detect();
     assert!(app.usb_scan_pending, "an in-flight scan must not consume a new USB event");
     app.tx.send(Event::Scan(Ok(vec![]))).unwrap();
-    app.poll(&ctx);
+    app.poll();
     assert!(!app.scanning);
     assert!(app.usb_scan_pending, "the next scan must observe the USB change");
 }
@@ -258,40 +113,6 @@ fn hotplug_retries_cover_interface_startup_then_restore_the_fallback_interval() 
     assert_eq!(app.scan_interval(), SCAN_INTERVAL);
 }
 
-#[test]
-fn throttled_background_paints_do_not_delay_input_or_drop_worker_updates() {
-    let mut app = running_app(Action::Restore);
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    let mut journal_button = None;
-    for frame in 0..12 {
-        let output = render_app(&mut app, &ctx, frame);
-        journal_button = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "Journal" => {
-                Some(text.pos + egui::vec2(4.0, 4.0))
-            }
-            _ => None,
-        });
-    }
-    let pos = journal_button.expect("journal button");
-    app.tx
-        .send(Event::Worker(
-            7,
-            Output::State(progress::Event::Checkpoint {
-                name: "writing_filesystem".into(),
-                complete: false,
-            }),
-        ))
-        .unwrap();
-    let _ = render_app_with_events(&mut app, &ctx, 12, click_events(pos));
-    assert!(app.journal_open, "clicks must be applied in the input frame");
-    assert_eq!(app.job.as_ref().unwrap().phase(), "Stage: writing filesystem");
-}
-
-fn worker_line(event: progress::Event) -> String {
-    format!("{event:?}")
-}
-
 fn send_worker(app: &mut App, event: progress::Event) {
     if let progress::Event::Log(record) = event {
         let job = app.job.as_ref().unwrap();
@@ -299,23 +120,13 @@ fn send_worker(app: &mut App, event: progress::Event) {
         journal.record(record);
         journal.flush();
     } else {
-        app.tx.send(Event::Worker(7, Output::State(event))).unwrap();
+        app.tx.send(Event::Progress(7, event)).unwrap();
     }
-    app.poll(&egui::Context::default());
+    app.poll();
 }
 
 fn report_progress(app: &mut App, operation: u64, progress: i64) {
     send_worker(app, progress::Event::OperationProgress { operation, progress });
-}
-
-fn report_weights(app: &mut App, weights: &[(u64, u64)], completed: &[(u64, u64)]) {
-    send_worker(
-        app,
-        progress::Event::OperationWeights {
-            weights: weights.to_vec(),
-            progresses: completed.to_vec(),
-        },
-    );
 }
 
 fn overall(app: &App) -> Option<f32> {
@@ -330,20 +141,14 @@ fn reboot_completion(success: bool) -> worker::Completion {
     }
 }
 
-fn finished(success: bool) -> Output {
-    Output::Finished(worker::Completion { success, ..Default::default() })
+fn finished(id: u64, success: bool) -> Event {
+    Event::Finished(id, worker::Completion { success, ..Default::default() })
 }
 
 fn connect_worker(app: &mut App) -> std::sync::Arc<std::sync::Mutex<worker::Completion>> {
     let job = app.job.as_mut().unwrap();
-    let (context, completion) = Job::worker_context(
-        job.id,
-        &job.journal,
-        &app.tx,
-        &egui::Context::default(),
-        app.windows_reboot_required,
-    )
-    .unwrap();
+    let (context, completion) =
+        Job::worker_context(job.id, &job.journal, &app.tx, app.windows_reboot_required).unwrap();
     if job.context.cancelled() {
         context.cancel();
     }
@@ -354,7 +159,7 @@ fn connect_worker(app: &mut App) -> std::sync::Arc<std::sync::Mutex<worker::Comp
 fn finish_worker(app: &mut App, completion: worker::Completion) {
     let job = app.job.as_ref().unwrap();
     let completion = completion.finish(job.action, job.started, &job.context, &job.journal);
-    app.tx.send(Event::Worker(job.id, Output::Finished(completion))).unwrap();
+    app.tx.send(Event::Finished(job.id, completion)).unwrap();
 }
 
 fn record_completion(app: &mut App, success: bool) {
@@ -365,25 +170,32 @@ fn record_completion(app: &mut App, success: bool) {
 }
 
 #[test]
-fn a_state_burst_leaves_time_for_rendering_without_losing_events() {
-    let mut app = running_app(Action::Doctor);
-    for index in 0..600 {
-        app.tx
-            .send(Event::Worker(
-                7,
-                Output::State(progress::Event::Checkpoint {
-                    name: format!("stage_{index}"),
-                    complete: false,
-                }),
-            ))
-            .unwrap();
+fn firmware_folder_persists_without_recording_credentials_or_local_selections() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Setup::load_cache(dir.path()).is_empty());
+    let mut setup = Setup {
+        ipsw: "selected.ipsw".into(),
+        ..Default::default()
+    };
+    setup.verification.aea_key = "01".repeat(32);
+    setup.verification.online = true;
+    setup.set_path(Picker::Cache, Path::new("Мои прошивки"));
+    setup.save_cache(dir.path()).unwrap();
+    assert_eq!(Setup::load_cache(dir.path()), "Мои прошивки");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    setup.cache.clear();
+    setup.save_cache(dir.path()).unwrap();
+    assert!(Setup::load_cache(dir.path()).is_empty());
+}
+
+fn ready_host() -> drivers::HostStatus {
+    drivers::HostStatus {
+        apple_service_installed: false,
+        apple_service_running: false,
+        apple_driver_installed: true,
+        apple_kis_driver_installed: true,
+        compatible_usb_driver: false,
     }
-    let ctx = egui::Context::default();
-    app.poll(&ctx);
-    assert_eq!(app.job.as_ref().unwrap().phase(), "Stage: stage 255");
-    app.poll(&ctx);
-    app.poll(&ctx);
-    assert_eq!(app.job.as_ref().unwrap().phase(), "Stage: stage 599");
 }
 
 fn device(ecid: u64, mode: Mode) -> DeviceInfo {
@@ -400,6 +212,7 @@ fn device(ecid: u64, mode: Mode) -> DeviceInfo {
         sep_nonce: vec![],
     }
 }
+
 #[test]
 fn erase_confirmation_is_bound_to_target_and_explicit_consent() {
     let mut p = Confirmation {
@@ -417,13 +230,12 @@ fn erase_confirmation_is_bound_to_target_and_explicit_consent() {
     p.action = Action::Revive;
     assert!(p.ready(Some(&device(42, Mode::Dfu))));
 }
+
 #[test]
-fn native_restore_options_preserve_authorization_and_transcript() {
+fn gui_restore_options_keep_the_ecid_and_transcript_without_authorization_files() {
     let setup = Setup {
-        ecid: "2a".into(),
+        ecid: Some(42),
         cache: "cache".into(),
-        tokens: "tokens.plist".into(),
-        connect_data: "connect.data".into(),
         ..Setup::default()
     };
     let options = setup.restore_options(Path::new("run.jsonl")).unwrap();
@@ -431,8 +243,8 @@ fn native_restore_options_preserve_authorization_and_transcript() {
     assert_eq!(options.ecid, 42);
     assert_eq!(options.firmware_dir.as_deref(), Some(Path::new("cache")));
     assert_eq!(options.transcript.as_deref(), Some(Path::new("run.jsonl")));
-    assert_eq!(options.authorization_tokens.as_deref(), Some(Path::new("tokens.plist")));
-    assert_eq!(options.apple_connect_data.as_deref(), Some(Path::new("connect.data")));
+    assert!(options.authorization_tokens.is_none());
+    assert!(options.apple_connect_data.is_none());
     for action in [
         Action::Doctor,
         Action::PrepareWindows,
@@ -441,7 +253,17 @@ fn native_restore_options_preserve_authorization_and_transcript() {
     ] {
         Setup::default().validate(action).unwrap();
     }
-    assert!(Setup::default().validate(Action::Download).is_err());
+}
+
+#[test]
+fn download_and_writes_require_a_nonzero_device_id() {
+    for ecid in [None, Some(0)] {
+        let setup = Setup { ecid, ..Default::default() };
+        for action in [Action::Download, Action::Revive, Action::Restore] {
+            assert!(setup.validate(action).is_err());
+        }
+        assert!(setup.restore_options(Path::new("run.jsonl")).is_err());
+    }
 }
 
 #[test]
@@ -449,7 +271,7 @@ fn selected_release_is_carried_into_automatic_restore_but_not_local_restore() {
     let file = tempfile::Builder::new().suffix(".ipsw").tempfile().unwrap();
     let release = selected_release();
     let mut setup = Setup {
-        ecid: "2a".into(),
+        ecid: Some(42),
         release: Some(release.clone()),
         ipsw: file.path().display().to_string(),
         ..Setup::default()
@@ -467,7 +289,7 @@ fn udev_setup_needs_no_mac_and_keeps_the_administrator_prompt_until_completion()
     assert!(!operation.can_stop());
     assert_eq!(operation.phase(), "Approve the Linux administrator prompt");
     let completion = worker::Completion { success: true, ..Default::default() };
-    let notice = completion.notice(Action::InstallUdev);
+    let notice = completion.into_notice(Action::InstallUdev);
     assert_eq!(notice.title, "USB access configured");
     assert_eq!(notice.detail, "Reconnect the USB cable to apply the new access rules.");
     assert_eq!(notice.tone, Tone::Success);
@@ -475,65 +297,11 @@ fn udev_setup_needs_no_mac_and_keeps_the_administrator_prompt_until_completion()
 }
 
 #[test]
-fn linux_settings_offer_usb_access_rules_without_a_connected_device() {
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    let mut app = english_app();
-    app.settings_open = true;
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1000.0));
-    let mut reached = false;
-    for _ in 0..20 {
-        let output = render_pass(&ctx, scroll_input(screen, screen.center(), -60.0), |ctx| {
-            app.settings(ctx)
-        });
-        if let Some(rect) = visible_text_rect(&output, "Install USB access rules") {
-            reached |= screen.contains_rect(rect);
-        }
-    }
-    assert_eq!(reached, cfg!(target_os = "linux"));
-    assert!(app.devices.is_empty());
-    assert!(app.job.is_none());
-}
-
-#[test]
-fn completion_waits_for_pending_logs_without_blocking_the_gui() {
-    let mut app = english_app();
-    let operation = job(Action::Doctor);
-    let journal = operation.journal.clone();
-    app.job = Some(operation);
-    {
-        let mut journal = journal.lock().unwrap();
-        journal.record(Record::new(Level::Error, "test", "last operation error"));
-    }
-    record_completion(&mut app, false);
-    let (ready, locked) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let holder = std::thread::spawn(move || {
-        let _locked = journal.lock().unwrap();
-        ready.send(()).unwrap();
-        let _ = released.recv_timeout(Duration::from_secs(2));
-    });
-    locked.recv().unwrap();
-    app.poll(&egui::Context::default());
-    let still_running = app.job.is_some();
-    let completed = app.job.as_mut().unwrap();
-    assert!(completed.completion.is_some());
-    assert!(completed.stop().is_err());
-    assert!(!completed.context.cancelled());
-    let _ = release.send(());
-    holder.join().unwrap();
-    assert!(still_running, "completion must wait until the journal has been drained");
-    app.poll(&egui::Context::default());
-    assert!(app.job.is_none());
-    assert!(app.journal_text(true).contains("last operation error"));
-}
-
-#[test]
 fn local_firmware_is_required_and_has_no_cache_option() {
     let file = tempfile::Builder::new().suffix(".IPSW").tempfile().unwrap();
     let mut setup = Setup {
         use_local_ipsw: true,
-        ecid: "2a".into(),
+        ecid: Some(42),
         ipsw: file.path().display().to_string(),
         cache: "cache".into(),
         ..Setup::default()
@@ -545,29 +313,49 @@ fn local_firmware_is_required_and_has_no_cache_option() {
     assert!(setup.validate(Action::Revive).is_err());
     assert!(setup.validate(Action::Verify).is_err());
 }
+
 #[test]
 fn disconnected_or_recovery_target_blocks_a_write() {
     let mut app = english_app();
-    app.host = Ok(Some(drivers::HostStatus {
-        apple_service_installed: false,
-        apple_service_running: false,
-        apple_driver_installed: true,
-        apple_kis_driver_installed: true,
-        compatible_usb_driver: false,
-    }));
-    app.setup.ecid = "2a".into();
+    app.host = Ok(Some(ready_host()));
+    app.setup.ecid = Some(42);
     assert!(app.blocked_reason().is_some());
     app.devices.push(device(42, Mode::Recovery));
     assert!(app.blocked_reason().is_some());
     app.devices[0].mode = Mode::Dfu;
+    assert_eq!(app.blocked_reason(), Some("Finding firmware…"));
+    set_selected_release(&mut app);
     assert!(app.blocked_reason().is_none());
     app.setup.use_local_ipsw = true;
     assert!(app.blocked_reason().is_some());
 }
+
+#[test]
+fn duplicate_ecids_block_download_and_device_actions_even_with_a_cached_release() {
+    let mut app = english_app();
+    app.setup.ecid = Some(42);
+    let first = device(42, Mode::Dfu);
+    app.devices.push(first.clone());
+    set_selected_release(&mut app);
+    app.apply_event(Event::Scan(Ok(vec![first.clone(), device(42, Mode::PortDfu)])));
+    assert!(app.target().is_none());
+    assert!(app.firmware.is_none());
+    for action in [Action::Download, Action::Revive, Action::Restore] {
+        app.start(action);
+        assert!(app.job.is_none());
+        assert_eq!(
+            app.notice.as_ref().unwrap().detail,
+            "Multiple devices report the selected ECID. Disconnect the extra device."
+        );
+    }
+    app.apply_event(Event::Scan(Ok(vec![first])));
+    assert_eq!(app.target().unwrap().ecid, 42);
+}
+
 #[test]
 fn windows_conflicts_and_failed_checks_block_restore_before_worker_start() {
     let mut app = english_app();
-    app.setup.ecid = "2a".into();
+    app.setup.ecid = Some(42);
     app.devices.push(device(42, Mode::Dfu));
     let host = drivers::HostStatus {
         apple_service_installed: true,
@@ -577,30 +365,31 @@ fn windows_conflicts_and_failed_checks_block_restore_before_worker_start() {
         compatible_usb_driver: false,
     };
     app.host = Ok(Some(host.clone()));
-    app.start(Action::Revive, &egui::Context::default());
+    app.start(Action::Revive);
     assert!(app.job.is_none());
     assert!(app.notice.as_ref().unwrap().detail.contains("Apple Mobile Device Service"));
     app.host = Ok(Some(drivers::HostStatus { apple_service_running: false, ..host }));
+    set_selected_release(&mut app);
     assert!(app.blocked_reason().is_none());
     app.host = Err("service access denied".into());
     assert!(app.blocked_reason().is_some());
     app.windows_reboot_required = true;
     assert!(app.blocked_reason().unwrap().contains("Restart"));
 }
+
 #[test]
 fn scan_results_keep_host_and_usb_failures_independent() {
     let mut app = english_app();
-    let ctx = egui::Context::default();
     app.scanning = true;
     app.checking_host = true;
     app.tx.send(Event::Scan(Ok(vec![device(42, Mode::Dfu)]))).unwrap();
-    app.poll(&ctx);
+    app.poll();
     assert!(!app.scanning);
     assert_eq!(app.target().unwrap().ecid, 42);
     assert!(app.scan_error.is_none());
     assert!(app.checking_host, "USB discovery must not wait for DriverStore");
     app.tx.send(Event::Host(Err("service access denied".into()))).unwrap();
-    app.poll(&ctx);
+    app.poll();
     assert!(!app.checking_host);
     assert_eq!(app.target().unwrap().ecid, 42);
     assert_eq!(app.host.as_ref().unwrap_err(), "service access denied");
@@ -609,11 +398,11 @@ fn scan_results_keep_host_and_usb_failures_independent() {
     app.scanning = true;
     app.checking_host = true;
     app.tx.send(Event::Host(Ok(None))).unwrap();
-    app.poll(&ctx);
+    app.poll();
     assert!(app.scanning, "readiness must not finish the USB scan");
     assert!(!app.checking_host);
     app.tx.send(Event::Scan(Err("USB access denied".into()))).unwrap();
-    app.poll(&ctx);
+    app.poll();
     assert!(!app.scanning);
     assert!(app.devices.is_empty());
     assert_eq!(app.scan_error.as_deref(), Some("USB access denied"));
@@ -621,580 +410,33 @@ fn scan_results_keep_host_and_usb_failures_independent() {
 }
 
 #[test]
+fn distinguishes_scan_failure_from_an_empty_bus_or_a_pending_selection() {
+    let mut app = english_app();
+    app.host = Ok(Some(ready_host()));
+    for (scan, reason) in [
+        (Err("USB access denied".into()), "Could not check USB"),
+        (Ok(vec![]), "Connect a Mac in DFU mode"),
+        (Ok(vec![device(42, Mode::Dfu), device(43, Mode::Dfu)]), "Select a Mac"),
+        (Ok(vec![device(42, Mode::Dfu)]), "Finding firmware…"),
+    ] {
+        app.apply_event(Event::Scan(scan));
+        assert_eq!(app.blocked_reason(), Some(reason));
+    }
+}
+
+#[test]
 fn unsupported_dfu_modes_show_the_actual_reason_in_the_device_card() {
     for (mode, pid) in [("Port DFU", "05ac:f014"), ("KIS", "05ac:1881")] {
-        let ctx = egui::Context::default();
-        configure(&ctx);
         let mut app = english_app();
         app.scanning = true;
         app.tx
             .send(Event::Scan(Err(format!("{mode} ({pid}) detected; transport not supported"))))
             .unwrap();
-        app.poll(&ctx);
-        let output = render_pass(&ctx, egui::RawInput::default(), |ctx| {
-            ctx.root_ui(|ui| {
-                app.prepare_device_card(ui).end(ui);
-            });
-        });
-        assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains(pid))
-        }));
-        assert!(!output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "No Mac connected")
-        }));
+        app.poll();
+        assert!(app.scan_error.as_deref().unwrap().contains(pid));
         assert!(app.blocked_reason().is_some());
         assert!(app.devices.is_empty());
     }
-}
-
-#[test]
-fn stale_worker_events_do_not_enter_a_new_journal() {
-    for active in [false, true] {
-        let mut app = english_app();
-        if active {
-            app.job = Some(job(Action::Restore));
-        }
-        for output in [
-            Output::State(progress::Event::Log(Record::new(Level::Error, "test", "stale error"))),
-            Output::State(progress::Event::RestoreCompleted),
-            Output::State(progress::Event::RebootRequired),
-            Output::State(progress::Event::ProvisioningWarning {
-                message: "stale activation warning".into(),
-            }),
-            finished(true),
-        ] {
-            app.tx.send(Event::Worker(999, output)).unwrap();
-        }
-        app.poll(&egui::Context::default());
-        assert!(app.logs.is_empty());
-        assert!(app.notice.is_none());
-        assert!(!app.windows_reboot_required);
-        if let Some(job) = app.job {
-            assert!(job.completion.is_none());
-            assert!(!job.restore_completed);
-        }
-    }
-}
-
-#[test]
-fn structured_journal_filters_details_and_saves_each_record_once() {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let mut app = english_app();
-    let operation = job(Action::Restore);
-    operation.journal.lock().unwrap().log = std::io::BufWriter::new(log.reopen().unwrap());
-    app.job = Some(operation);
-    for (level, message) in [
-        (Level::Trace, "binary dump"),
-        (Level::Debug, "protocol details"),
-        (Level::Info, "Error: this text is informational"),
-        (Level::Warning, "retry"),
-        (Level::Error, "connection failed"),
-    ] {
-        send_worker(&mut app, progress::Event::Log(Record::new(level, "test", message)));
-    }
-    assert_eq!(app.logs.len(), 5);
-    assert_eq!(app.logs[2].level, Level::Info);
-    assert!(!app.journal_text(app.log_details).contains("binary dump"));
-    assert!(!app.journal_text(app.log_details).contains("protocol details"));
-    assert!(app.journal_text(app.log_details).contains("connection failed"));
-    app.log_details = true;
-    assert!(app.journal_text(app.log_details).contains("binary dump"));
-    assert!(app.journal_text(app.log_details).contains("protocol details"));
-    send_worker(
-        &mut app,
-        progress::Event::Transfer(progress::Update {
-            id: 1,
-            stage: "ASR".into(),
-            completed: 0,
-            total: Some(100),
-            bytes_per_second: 0.0,
-            elapsed_seconds: 0.0,
-            finished: false,
-        }),
-    );
-    assert_eq!(app.logs.len(), 5);
-    let saved = std::fs::read_to_string(log.path()).unwrap();
-    assert_eq!(saved.lines().count(), 5);
-    assert!(saved.contains("TRACE"));
-    assert!(saved.contains("protocol details"));
-    assert!(!saved.contains("ZALIVKA_EVENT "));
-}
-
-fn finish_with_duplicates(app: &mut App) {
-    record_completion(app, true);
-    for _ in 0..2 {
-        app.tx.send(Event::Worker(7, finished(true))).unwrap();
-    }
-    app.poll(&egui::Context::default());
-    assert!(app.job.is_none());
-}
-
-fn app_with_read_only_journal(action: Action) -> (App, tempfile::NamedTempFile) {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let operation = job(action);
-    operation.journal.lock().unwrap().log =
-        std::io::BufWriter::new(File::open(log.path()).unwrap());
-    let mut app = english_app();
-    app.log_path = Some(log.path().into());
-    app.job = Some(operation);
-    (app, log)
-}
-
-#[test]
-fn failed_journal_writes_keep_worker_state_and_report_partial_logging() {
-    let (mut app, log) = app_with_read_only_journal(Action::Restore);
-    send_worker(
-        &mut app,
-        progress::Event::Log(Record::new(Level::Debug, "test", "original record")),
-    );
-    assert!(app.log_path.is_none());
-    assert!(app.journal_open);
-    assert!(app.notice.as_ref().unwrap().title.contains("incomplete"));
-    assert!(app.logs[0].message.contains("original record"));
-    assert!(app.logs.iter().any(|record| record.level == Level::Warning
-        && record.message.contains("Disk journal incomplete")));
-    assert!(!app.job.as_ref().unwrap().can_stop());
-    send_worker(&mut app, progress::Event::Log(Record::new(Level::Info, "test", "next record")));
-    assert_eq!(app.logs.back().unwrap().message, "next record");
-    send_worker(&mut app, progress::Event::RestoreCompleted);
-    assert!(!app.job.as_ref().unwrap().can_stop());
-    finish_with_duplicates(&mut app);
-    let notice = app.notice.as_ref().unwrap();
-    assert_eq!(notice.title, Action::Restore.labels().completed);
-    assert_eq!(notice.tone, Tone::Neutral);
-    assert!(notice.journal_error.is_some());
-    assert!(notice.expires_at.is_none());
-    assert!(std::fs::read(log.path()).unwrap().is_empty());
-}
-
-#[test]
-fn a_failure_writing_the_final_record_cannot_report_a_complete_journal() {
-    let (mut app, _log) = app_with_read_only_journal(Action::Verify);
-    finish_with_duplicates(&mut app);
-    assert!(app.log_path.is_none());
-    assert!(app.journal_open);
-    let notice = app.notice.as_ref().unwrap();
-    assert_eq!(notice.title, Action::Verify.labels().completed);
-    assert_eq!(notice.tone, Tone::Neutral);
-    assert!(notice.journal_error.is_some());
-    assert!(notice.expires_at.is_none());
-}
-
-#[test]
-fn native_completion_follows_final_events_and_journal_writes() {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let mut app = english_app();
-    let ctx = egui::Context::default();
-    let operation = job(Action::Restore);
-    operation.journal.lock().unwrap().log = std::io::BufWriter::new(log.reopen().unwrap());
-    app.job = Some(operation);
-    app.poll(&ctx);
-    assert!(app.notice.is_none());
-    assert!(app.job.as_ref().unwrap().completion.is_none());
-    app.tx.send(Event::Worker(999, finished(true))).unwrap();
-    send_worker(
-        &mut app,
-        progress::Event::Log(Record::new(Level::Warning, "test", "final worker message")),
-    );
-    assert!(app.notice.is_none());
-    record_completion(&mut app, true);
-    app.poll(&ctx);
-    assert!(app.job.is_none());
-    let notice = app.notice.as_ref().unwrap();
-    assert_eq!(notice.tone, Tone::Success);
-    assert_eq!(notice.title, Action::Restore.labels().completed);
-    assert_eq!(notice.detail, progress::MAC_STARTUP_HINT);
-    assert!(
-        std::fs::read_to_string(log.path())
-            .unwrap()
-            .contains("final worker message")
-    );
-}
-
-#[test]
-fn completion_carries_reboot_and_journal_errors_without_earlier_gui_updates() {
-    for action in [Action::PrepareWindows, Action::ResetDrivers] {
-        let mut app = running_app(action);
-        app.tx
-            .send(Event::Worker(7, Output::Finished(reboot_completion(true))))
-            .unwrap();
-        // The terminal result cannot be replaced by a conflicting duplicate.
-        app.tx.send(Event::Worker(7, finished(false))).unwrap();
-        assert!(!app.windows_reboot_required);
-        app.poll(&egui::Context::default());
-        assert!(app.job.is_none());
-        assert!(app.windows_reboot_required);
-        assert_eq!(app.notice.as_ref().unwrap().title, "Restart Windows");
-    }
-
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let mut app = running_app(Action::Verify);
-    app.log_path = Some(log.path().into());
-    app.tx
-        .send(Event::Worker(
-            7,
-            Output::Finished(worker::Completion {
-                success: true,
-                journal_error: Some("journal thread stopped".into()),
-                ..Default::default()
-            }),
-        ))
-        .unwrap();
-    app.poll(&egui::Context::default());
-    assert!(app.job.is_none());
-    assert!(app.log_path.is_none());
-    assert!(app.journal_open);
-    let notice = app.notice.as_ref().unwrap();
-    assert_eq!(notice.title, Action::Verify.labels().completed);
-    assert_eq!(notice.tone, Tone::Neutral);
-    assert_eq!(notice.journal_error.as_deref(), Some("journal thread stopped"));
-    assert!(notice.expires_at.is_none());
-}
-
-#[test]
-fn completion_uses_context_cancellation_without_a_separate_gui_flag() {
-    let mut app = running_app(Action::Doctor);
-    let state = connect_worker(&mut app);
-    let context = app.job.as_ref().unwrap().context.clone();
-    std::thread::spawn(move || context.cancel()).join().unwrap();
-    let mut completion = std::mem::take(&mut *state.lock().unwrap());
-    completion.success = true;
-    finish_worker(&mut app, completion);
-    app.poll(&egui::Context::default());
-    assert!(app.job.is_none());
-    let notice = app.notice.as_ref().unwrap();
-    assert_eq!(notice.title, "Operation stopped");
-    assert_eq!(notice.tone, Tone::Neutral);
-    assert_eq!(app.logs.back().unwrap().level, Level::Info);
-    assert!(app.logs.back().unwrap().message.starts_with("Operation stopped; elapsed="));
-}
-
-#[test]
-fn final_record_failure_is_carried_in_the_result_before_the_gui_polls() {
-    let (mut app, _log) = app_with_read_only_journal(Action::Verify);
-    record_completion(&mut app, true);
-    let event = app.rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    let Event::Worker(7, Output::Finished(completion)) = &event else {
-        panic!("expected the completed worker result");
-    };
-    assert!(completion.success, "a journal failure must preserve the operation result");
-    assert!(completion.journal_error.is_some());
-    let notice = completion.notice(Action::Verify);
-    assert_eq!(notice.title, Action::Verify.labels().completed);
-    assert_eq!(notice.tone, Tone::Neutral);
-    assert!(notice.expires_at.is_none());
-    assert!(app.notice.is_none());
-    assert!(app.log_path.is_some());
-    app.tx.send(event).unwrap();
-    app.poll(&egui::Context::default());
-    assert!(app.job.is_none());
-    assert!(app.log_path.is_none());
-    assert!(app.notice.as_ref().unwrap().journal_error.is_some());
-}
-
-#[test]
-fn gui_verifies_an_ipsw_directly_and_keeps_trace_hidden_by_default() {
-    use std::io::Write;
-    let file = tempfile::Builder::new().suffix(".ipsw").tempfile().unwrap();
-    let mut zip = zip::ZipWriter::new(file.reopen().unwrap());
-    zip.start_file("BuildManifest.plist", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    let manifest = zalivka::wire::dict([
-        ("SupportedProductTypes", plist::Value::Array(vec!["MacBookPro17,1".into()])),
-        (
-            "BuildIdentities",
-            plist::Value::Array(vec![zalivka::wire::dict([(
-                "Manifest",
-                zalivka::wire::dict([] as [(&str, plist::Value); 0]),
-            )])]),
-        ),
-    ]);
-    manifest.to_writer_xml(&mut zip).unwrap();
-    zip.start_file("payload", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    zip.write_all(&[0, 1, 255]).unwrap();
-    zip.finish().unwrap();
-    let mut app = english_app();
-    app.setup.ipsw = file.path().display().to_string();
-    let ctx = egui::Context::default();
-    app.start(Action::Verify, &ctx);
-    assert!(
-        app.job.is_some(),
-        "verification did not start: {:?}",
-        app.notice.as_ref().map(|notice| (&notice.title, &notice.detail))
-    );
-    let path = app.log_path.clone().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while app.job.is_some() && Instant::now() < deadline {
-        app.poll(&ctx);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(app.job.is_none());
-    assert_eq!(app.notice.as_ref().unwrap().tone, Tone::Success);
-    assert_eq!(app.logs.front().unwrap().source, "session");
-    assert!(!app.log_details);
-    assert!(!app.journal_text(false).contains("ipsw:zip"));
-    assert!(app.journal_text(true).contains("ipsw:zip"));
-    let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains("TRACE"));
-    assert!(saved.contains("IPSW verified"));
-    assert!(!saved.contains("ZALIVKA_EVENT "));
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn trace_bursts_do_not_evict_the_visible_operation_history() {
-    let mut app = english_app();
-    app.journal_line(Record::new(Level::Info, "restore", "Restore stage"));
-    for index in 0..8000 {
-        app.journal_line(Record::new(Level::Trace, "fdr:conn", index));
-    }
-    assert_eq!(app.logs.len(), 4000);
-    assert!(app.journal_text(false).contains("Restore stage"));
-    assert!(app.journal_text(true).contains("7999"));
-}
-
-#[test]
-fn completion_notice_preserves_cancel_failure_reboot_and_success_priority() {
-    use worker::Completion;
-    for action in [Action::Restore, Action::Revive] {
-        for success in [false, true] {
-            let notice = Completion {
-                success,
-                cancelled: true,
-                reboot_required: true,
-                ..Completion::default()
-            }
-            .notice(action);
-            assert_eq!(notice.title, "Operation stopped");
-            assert!(notice.detail.is_empty());
-            assert_eq!(notice.tone, Tone::Neutral);
-            assert!(notice.expires_at.is_some());
-        }
-    }
-    for action in [Action::Restore, Action::PrepareWindows, Action::ResetDrivers] {
-        let notice = reboot_completion(false).notice(action);
-        assert_eq!(notice.tone, Tone::Error);
-        assert!(notice.title.ends_with(": error"));
-        assert!(notice.expires_at.is_none());
-    }
-    let notice = reboot_completion(true).notice(Action::ResetDrivers);
-    assert_eq!(notice.title, "Restart Windows");
-    assert_eq!(notice.tone, Tone::Neutral);
-    assert!(notice.expires_at.is_none());
-    for action in [
-        Action::Restore,
-        Action::Revive,
-        Action::Download,
-        Action::Verify,
-        Action::Doctor,
-        Action::PrepareWindows,
-        Action::ResetDrivers,
-    ] {
-        let notice = Completion { success: true, ..Completion::default() }.notice(action);
-        assert_eq!(notice.title, action.labels().completed);
-        assert_eq!(notice.tone, Tone::Success);
-        assert!(notice.expires_at.is_some());
-        let expected_detail = match action {
-            Action::Restore | Action::Revive => progress::MAC_STARTUP_HINT,
-            Action::ResetDrivers => "Reconnect the Mac and enter DFU mode.",
-            _ => "",
-        };
-        assert_eq!(notice.detail, expected_detail);
-    }
-}
-
-#[test]
-fn provisioning_warning_survives_completion_and_journal_eviction() {
-    for action in [Action::Restore, Action::Revive] {
-        let mut app = running_app(action);
-        let state = connect_worker(&mut app);
-        let message = "Could not obtain Apple certificates. Connect the Mac to Wi-Fi or Ethernet and complete activation.";
-        app.job.as_ref().unwrap().context.run(|| {
-            progress::Event::ProvisioningWarning { message: message.into() }.emit();
-        });
-        send_worker(&mut app, progress::Event::RestoreCompleted);
-        for index in 0..4001 {
-            app.journal_line(Record::new(Level::Info, "test", format!("message {index}")));
-        }
-        let mut completion = std::mem::take(&mut *state.lock().unwrap());
-        completion.success = true;
-        let notice = completion.notice(action);
-        assert_eq!(notice.tone, Tone::Neutral);
-        assert!(notice.title.contains("check activation"));
-        assert_eq!(notice.detail, message);
-        assert!(notice.expires_at.is_none());
-        assert_eq!(overall(&app), Some(1.0));
-        completion.success = false;
-        assert_eq!(completion.notice(action).tone, Tone::Error);
-        completion.success = true;
-        completion.cancelled = true;
-        assert_eq!(completion.notice(action).title, "Operation stopped");
-        completion.cancelled = false;
-        finish_worker(&mut app, completion);
-        // A duplicate incomplete result cannot erase the worker's warning.
-        app.tx.send(Event::Worker(7, finished(true))).unwrap();
-        app.poll(&egui::Context::default());
-        assert!(app.job.is_none());
-        assert_eq!(app.notice.as_ref().unwrap().detail, message);
-        assert_eq!(app.logs.back().unwrap().level, Level::Warning);
-    }
-}
-
-#[test]
-fn completion_records_label_duration_without_adding_it_to_notifications() {
-    for (action, expected_detail, expected_record) in [
-        (
-            Action::ResetDrivers,
-            "Reconnect the Mac and enter DFU mode.",
-            "USB driver reset complete; elapsed=00:00:01",
-        ),
-        (Action::Verify, "", "IPSW verified; elapsed=00:00:01"),
-    ] {
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let mut operation = job(action);
-        operation.journal.lock().unwrap().log = std::io::BufWriter::new(log.reopen().unwrap());
-        operation.started = Instant::now() - Duration::from_secs(1);
-        let mut app = english_app();
-        app.job = Some(operation);
-        record_completion(&mut app, true);
-        for _ in 0..2 {
-            app.tx.send(Event::Worker(7, finished(true))).unwrap();
-        }
-        app.poll(&egui::Context::default());
-        assert!(app.job.is_none());
-        assert_eq!(app.notice.as_ref().unwrap().detail, expected_detail);
-        assert_eq!(app.logs.back().unwrap().message, expected_record);
-        let saved = std::fs::read_to_string(log.path()).unwrap();
-        assert!(saved.contains(expected_record));
-        assert_eq!(saved.lines().count(), 1);
-    }
-}
-
-#[test]
-fn worker_state_survives_journal_eviction_and_protects_restore_from_stopping() {
-    let mut app = running_app(Action::Restore);
-    assert!(!app.job.as_ref().unwrap().can_stop());
-    app.journal_line(Record::new(Level::Info, "test", "Restore complete"));
-    app.journal_line(Record::new(
-        Level::Warning,
-        "test",
-        "Restart Windows before restoring the Mac.",
-    ));
-    app.tx
-        .send(Event::Worker(
-            7,
-            Output::State(progress::Event::Log(Record::new(
-                Level::Info,
-                "test",
-                worker_line(progress::Event::RestoreCompleted),
-            ))),
-        ))
-        .unwrap();
-    app.poll(&egui::Context::default());
-    assert!(!app.job.as_ref().unwrap().can_stop());
-    assert!(!app.windows_reboot_required);
-
-    report_progress(&mut app, 28, 50);
-    assert_eq!(overall(&app), None);
-    report_progress(&mut app, 28, -1);
-    assert_eq!(overall(&app), None);
-    send_worker(
-        &mut app,
-        progress::Event::Checkpoint {
-            name: "update_firmware".into(),
-            complete: false,
-        },
-    );
-    assert_eq!(app.job.as_ref().unwrap().phase(), "Stage: update firmware");
-    send_worker(&mut app, progress::Event::RestoreCompleted);
-    for index in 0..4001 {
-        app.journal_line(Record::new(Level::Info, "test", format!("message {index}")));
-    }
-    assert_eq!(app.logs.len(), 4000);
-    let job = app.job.as_mut().unwrap();
-    assert_eq!(
-        worker::Completion { success: true, ..Default::default() }
-            .notice(job.action)
-            .detail,
-        progress::MAC_STARTUP_HINT
-    );
-    assert!(!job.can_stop());
-    assert!(job.stop().is_err());
-    job.action = Action::PrepareWindows;
-    assert!(!job.can_stop());
-    job.action = Action::ResetDrivers;
-    assert!(!job.can_stop());
-    assert_eq!(reboot_completion(true).notice(job.action).title, "Restart Windows");
-    send_worker(&mut app, progress::Event::RebootRequired);
-    assert!(app.windows_reboot_required);
-}
-
-#[test]
-fn driver_reset_waits_for_completion_and_prompts_to_reconnect_or_reboot() {
-    let job = job(Action::ResetDrivers);
-    assert!(!job.can_stop());
-    let notice = worker::Completion { success: true, ..Default::default() }.notice(job.action);
-    assert_eq!(notice.title, Action::ResetDrivers.labels().completed);
-    assert!(notice.detail.contains("enter DFU mode"));
-    assert_eq!(reboot_completion(true).notice(job.action).title, "Restart Windows");
-    assert_eq!(reboot_completion(false).notice(job.action).tone, Tone::Error);
-}
-
-#[test]
-fn transfer_events_preserve_phase_order_and_stderr_never_changes_progress() {
-    let mut app = running_app(Action::Restore);
-    let update = progress::Update {
-        id: 1,
-        stage: "ASR".into(),
-        completed: 100,
-        total: Some(100),
-        bytes_per_second: 10.0,
-        elapsed_seconds: 10.0,
-        finished: true,
-    };
-    send_worker(&mut app, progress::Event::Transfer(update.clone()));
-    assert!(app.job.as_ref().unwrap().transfers.is_empty());
-    report_progress(&mut app, 28, 50);
-    assert!(!app.job.as_ref().unwrap().transfers.contains_key(&1));
-    assert_eq!(overall(&app), None);
-    send_worker(&mut app, progress::Event::RestoreCompleted);
-    let line = worker_line(progress::Event::Transfer(update));
-    send_worker(&mut app, progress::Event::Log(Record::new(Level::Info, "test", line.clone())));
-    assert!(app.job.as_ref().unwrap().transfers.is_empty());
-    assert!(!app.job.as_ref().unwrap().can_stop());
-    assert_eq!(app.job.as_ref().unwrap().phase(), "Restore complete");
-    assert_eq!(app.logs.back().unwrap().message, line);
-}
-
-fn active_job_labels(app: &mut App, theme: egui::Theme) -> (Vec<String>, usize) {
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    ctx.set_theme(theme);
-    let output = render_pass(&ctx, screen_input(egui::vec2(1000.0, 2000.0)), |ctx| {
-        ctx.root_ui(|ui| {
-            egui::CentralPanel::default().show(ui, |ui| app.active_job(ui));
-        });
-    });
-    let labels = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-            _ => None,
-        })
-        .collect();
-    let cards = output
-        .shapes
-        .iter()
-        .filter(|shape| {
-            matches!(&shape.shape,
-                egui::Shape::Rect(rect) if rect.rect.width() > 500.0 && rect.rect.height() > 50.0
-                    && rect.fill == ctx.global_style().visuals.window_fill
-            )
-        })
-        .count();
-    (labels, cards)
 }
 
 fn transfer(id: u64, stage: &str) -> progress::Update {
@@ -1209,911 +451,6 @@ fn transfer(id: u64, stage: &str) -> progress::Update {
     }
 }
 
-#[test]
-fn only_current_transfers_render_cards_regardless_of_device_progress_order() {
-    for transfer_first in [false, true] {
-        let mut app = running_app(Action::Restore);
-        let mut update = transfer(1, "ASR filesystem transfer");
-        let mut events = vec![
-            progress::Event::Transfer(update.clone()),
-            progress::Event::OperationProgress { operation: 13, progress: 9 },
-        ];
-        if !transfer_first {
-            events.reverse();
-        }
-        for event in events {
-            send_worker(&mut app, event);
-        }
-        assert_eq!(app.job.as_ref().unwrap().transfers.len(), 1);
-        for theme in [egui::Theme::Dark, egui::Theme::Light] {
-            let (labels, cards) = active_job_labels(&mut app, theme);
-            assert_eq!(cards, 2, "summary plus one transfer: {theme:?}");
-            assert!(!labels.iter().any(|label| label == "Overall restore progress (estimate)"));
-            assert!(labels.iter().any(|label| label == "ASR filesystem transfer"));
-            assert!(labels.iter().any(|label| label == "60%"));
-            assert!(labels.iter().any(|label| label == "Transferred: 60 B of 100 B"));
-            assert!(labels.iter().any(|label| label == "Speed"));
-            assert!(labels.iter().any(|label| label == "Time remaining"));
-            assert!(!labels.iter().any(|label| label == "9%" || label == "Operation 13"));
-        }
-        // The transfer ends independently of the device's current percentage.
-        update.finished = true;
-        send_worker(&mut app, progress::Event::Transfer(update));
-        assert!(app.job.as_ref().unwrap().transfers.is_empty());
-        for theme in [egui::Theme::Dark, egui::Theme::Light] {
-            assert_eq!(active_job_labels(&mut app, theme).1, 1);
-        }
-    }
-}
-
-#[test]
-fn identical_names_never_merge_transfers_or_hide_retries() {
-    let mut app = running_app(Action::Restore);
-    let mut first = transfer(1, "Same name");
-    let mut second = first.clone();
-    second.id = 2;
-    let third = transfer(3, "Same name");
-    for update in [&first, &second, &third] {
-        send_worker(&mut app, progress::Event::Transfer(update.clone()));
-    }
-    assert_eq!(app.job.as_ref().unwrap().transfers.len(), 3);
-    for theme in [egui::Theme::Dark, egui::Theme::Light] {
-        assert_eq!(active_job_labels(&mut app, theme).1, 4);
-    }
-    first.finished = true;
-    send_worker(&mut app, progress::Event::Transfer(first.clone()));
-    let retry = transfer(4, "Same name");
-    send_worker(&mut app, progress::Event::Transfer(retry.clone()));
-    send_worker(&mut app, progress::Event::Transfer(first));
-    let transfers = &app.job.as_ref().unwrap().transfers;
-    assert_eq!(transfers.len(), 3);
-    assert_eq!(transfers[&2].update, second);
-    assert_eq!(transfers[&4].update, retry);
-    send_worker(&mut app, progress::Event::RestoreCompleted);
-    assert!(app.job.as_ref().unwrap().transfers.is_empty());
-}
-
-#[test]
-fn overall_progress_uses_device_weights_and_waits_for_confirmed_completion() {
-    let mut app = running_app(Action::Restore);
-    assert_eq!(overall(&app), None);
-    report_weights(&mut app, &[(12, 1), (13, 8), (55, 1)], &[]);
-    assert_eq!(overall(&app), Some(0.0));
-    report_progress(&mut app, 13, 25);
-    assert_eq!(overall(&app), Some(0.2));
-    report_progress(&mut app, 55, 100);
-    assert_eq!(overall(&app), Some(0.3));
-    assert!(app.job.as_ref().unwrap().transfers.is_empty());
-    // New, invalid and restarted subtasks cannot make the total regress.
-    for (operation, progress) in [(79, 0), (13, -2), (13, 5), (55, 0)] {
-        report_progress(&mut app, operation, progress);
-        assert_eq!(overall(&app), Some(0.3));
-    }
-    send_worker(
-        &mut app,
-        progress::Event::Checkpoint {
-            name: "format_media".into(),
-            complete: true,
-        },
-    );
-    assert_eq!(overall(&app), Some(0.3));
-    report_progress(&mut app, 12, 100);
-    assert_eq!(overall(&app), Some(0.4));
-    report_progress(&mut app, 13, 100);
-    assert_eq!(overall(&app), Some(0.99));
-    // A finished checkpoint or a human-readable line is not final confirmation.
-    send_worker(
-        &mut app,
-        progress::Event::Checkpoint {
-            name: "cleanup_send_final_status".into(),
-            complete: true,
-        },
-    );
-    send_worker(
-        &mut app,
-        progress::Event::Log(Record::new(Level::Info, "restore", "Restore complete")),
-    );
-    assert_eq!(overall(&app), Some(0.99));
-    send_worker(&mut app, progress::Event::RestoreCompleted);
-    assert_eq!(overall(&app), Some(1.0));
-}
-
-#[test]
-fn overall_progress_keeps_updates_received_before_their_weights() {
-    let mut app = running_app(Action::Restore);
-    report_progress(&mut app, 28, 80);
-    assert_eq!(overall(&app), None);
-    report_weights(&mut app, &[(28, 100), (99, 100)], &[]);
-    assert_eq!(overall(&app), Some(0.4));
-    report_weights(&mut app, &[(99, 100)], &[]);
-    report_weights(&mut app, &[(28, 100)], &[]);
-    assert_eq!(overall(&app), Some(0.8));
-    send_worker(&mut app, progress::Event::RestoreCompleted);
-    assert_eq!(overall(&app), Some(1.0));
-}
-
-#[test]
-fn overall_progress_uses_completed_weight_units_and_apples_integer_rounding() {
-    let mut app = running_app(Action::Restore);
-    report_weights(&mut app, &[(13, 1800), (18, 200)], &[(13, 450)]);
-    // 450 / 2000 is 22.5%; Apple truncates the overall percentage to 22.
-    assert_eq!(overall(&app), Some(0.22));
-    for progress in [0, 10, -2, 101] {
-        report_progress(&mut app, 13, progress);
-        assert_eq!(overall(&app), Some(0.22));
-    }
-    report_progress(&mut app, 18, -1);
-    assert_eq!(overall(&app), Some(0.32));
-    assert!(!app.job.as_ref().unwrap().restore_completed);
-    report_progress(&mut app, 13, 26);
-    assert_eq!(overall(&app), Some(0.33));
-
-    // Each contribution is truncated before the sum, not after it.
-    let mut app = running_app(Action::Restore);
-    report_weights(&mut app, &[(1, 3), (2, 7)], &[]);
-    for operation in [1, 2] {
-        report_progress(&mut app, operation, 50);
-    }
-    assert_eq!(overall(&app), Some(0.4));
-}
-
-#[test]
-fn overall_progress_replays_real_mac_messages_without_inventing_missing_operations() {
-    let traces: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
-        serde_json::from_str(include_str!("../fixtures/restored-progress-26A434.json")).unwrap();
-    for (name, action, expected) in [
-        ("erase", Action::Restore, 0.99),
-        // The device advertises operations 13 and 14 during this Revive, but
-        // never reports their progress. They must not be guessed complete.
-        ("update", Action::Revive, 0.41),
-    ] {
-        let mut app = running_app(action);
-        for event in &traces[name] {
-            let decoded = match event["event"].as_str().unwrap() {
-                "operation_weights" => progress::Event::OperationWeights {
-                    weights: serde_json::from_value(event["weights"].clone()).unwrap(),
-                    progresses: vec![],
-                },
-                "operation_progress" => progress::Event::OperationProgress {
-                    operation: event["operation"].as_u64().unwrap(),
-                    progress: event["progress"].as_i64().unwrap(),
-                },
-                name => panic!("unexpected fixture event {name}"),
-            };
-            send_worker(&mut app, decoded);
-        }
-        let job = app.job.as_ref().unwrap();
-        assert_eq!(job.overall_fraction, Some(expected), "{name}");
-        assert!(!job.restore_completed);
-        assert!(!job.can_stop());
-        send_worker(&mut app, progress::Event::RestoreCompleted);
-        assert_eq!(overall(&app), Some(1.0));
-    }
-}
-
-#[test]
-fn atomic_progress_received_before_weights_is_retained_without_confirming_success() {
-    let mut app = running_app(Action::Restore);
-    report_progress(&mut app, 12, -1);
-    assert_eq!(overall(&app), None);
-    report_weights(&mut app, &[(12, 300), (18, 200)], &[]);
-    assert_eq!(overall(&app), Some(0.6));
-    assert!(!app.job.as_ref().unwrap().restore_completed);
-}
-
-#[test]
-fn checkpoints_and_operation_completion_preserve_an_active_transfer() {
-    let mut app = running_app(Action::Restore);
-    report_weights(&mut app, &[(999, 1)], &[]);
-    send_worker(&mut app, progress::Event::Transfer(transfer(1, "Current transfer")));
-    for complete in [false, true] {
-        send_worker(
-            &mut app,
-            progress::Event::Checkpoint { name: "unlisted_step".into(), complete },
-        );
-        assert_eq!(app.job.as_ref().unwrap().transfers.len(), 1);
-        assert_eq!(overall(&app), Some(0.0));
-    }
-    report_progress(&mut app, 999, 100);
-    assert_eq!(overall(&app), Some(0.99));
-    assert_eq!(app.job.as_ref().unwrap().transfers.len(), 1);
-}
-
-#[test]
-fn dialogs_stay_open_and_escape_cancels_without_starting_a_job() {
-    for (theme, action) in [egui::Theme::Dark, egui::Theme::Light].into_iter().flat_map(|theme| {
-        [None, Some(Action::Revive), Some(Action::Restore)].map(|action| (theme, action))
-    }) {
-        let ctx = egui::Context::default();
-        configure(&ctx);
-        ctx.set_theme(egui::ThemePreference::System);
-        let mut app = dialog_app(action);
-        for _ in 0..3 {
-            let _ = render_pass(
-                &ctx,
-                egui::RawInput {
-                    system_theme: Some(theme),
-                    ..Default::default()
-                },
-                |ctx| {
-                    app.settings(ctx);
-                    app.confirmation(ctx);
-                },
-            );
-            assert_eq!(ctx.theme(), theme);
-            assert_eq!(app.settings_open, action.is_none());
-            assert_eq!(app.confirmation.is_some(), action.is_some());
-        }
-        let input = egui::RawInput {
-            system_theme: Some(theme),
-            events: vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        };
-        let _ = render_pass(&ctx, input, |ctx| {
-            app.settings(ctx);
-            app.confirmation(ctx);
-        });
-        assert!(!app.settings_open);
-        assert!(app.confirmation.is_none());
-        assert!(app.job.is_none());
-    }
-}
-#[test]
-fn stalled_transfer_hides_speed_and_eta() {
-    let now = Instant::now();
-    let mut t = worker::Transfer {
-        update: progress::Update {
-            id: 1,
-            stage: "BaseSystem".into(),
-            completed: 1048576,
-            total: Some(3145728),
-            bytes_per_second: 1048576.0,
-            elapsed_seconds: 1.0,
-            finished: false,
-        },
-        received: now,
-    };
-    assert_eq!(t.remaining(now), Some(2));
-    assert_eq!(t.speed(now + Duration::from_secs(3)), 0.0);
-    assert_eq!(t.remaining(now + Duration::from_secs(3)), None);
-    t.update.finished = true;
-    assert_eq!(t.remaining(now), None);
-}
-
-#[test]
-fn main_panels_render_in_both_themes_without_light_surfaces_in_dark_mode() {
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    let mut app = english_app();
-    app.journal_open = true;
-    app.logs.push_back(Record::new(Level::Error, "test", "example"));
-    for theme in [egui::Theme::Dark, egui::Theme::Light] {
-        ctx.set_theme(theme);
-        let output = render_pass(&ctx, screen_input(egui::vec2(1020.0, 1100.0)), |ctx| {
-            ctx.root_ui(|ui| {
-                app.header(ui);
-                app.journal(ui);
-                egui::CentralPanel::default().show(ui, |ui| {
-                    app.prepare_device_card(ui).end(ui);
-                    app.prepare_firmware_card(ui).end(ui);
-                    app.actions(ui, false);
-                });
-            });
-        });
-        let surfaces: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| {
-                if let egui::Shape::Rect(rect) = &shape.shape
-                    && rect.rect.width() > 500.0
-                    && rect.rect.height() > 50.0
-                {
-                    Some(rect.fill)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert!(surfaces.len() >= 3, "main panels were not painted");
-        assert!(
-            surfaces
-                .iter()
-                .all(|color| color.r() < 64 && color.g() < 64 && color.b() < 64)
-                == (theme == egui::Theme::Dark)
-        );
-        assert!(app.job.is_none());
-    }
-}
-
-fn visible_text_rect(output: &egui::FullOutput, value: &str) -> Option<egui::Rect> {
-    output.shapes.iter().find_map(|shape| {
-        if let egui::Shape::Text(text) = &shape.shape
-            && text.galley.text() == value
-        {
-            let rect = text.galley.rect.translate(text.pos.to_vec2());
-            if shape.clip_rect.expand(1.0).contains_rect(rect) {
-                return Some(rect);
-            }
-        }
-        None
-    })
-}
-
-#[test]
-fn ordinary_notifications_expire_after_five_seconds_and_replacements_restart_the_timer() {
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    let mut app = english_app();
-    app.scanning = true;
-    let before = Instant::now();
-    app.job = Some(job(Action::Doctor));
-    app.tx.send(Event::Worker(7, finished(true))).unwrap();
-    let mut output = egui::FullOutput::default();
-    for frame in 0..30 {
-        output = render_app(&mut app, &ctx, frame);
-    }
-    let deadline = app.notice.as_ref().unwrap().expires_at.unwrap();
-    assert!(deadline >= before + Duration::from_secs(5));
-    assert!(deadline <= Instant::now() + Duration::from_secs(5));
-    assert!(
-        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay >= Duration::from_millis(400),
-        "waiting for notification expiry must not cause continuous redraws; causes={:?}",
-        ctx.repaint_causes()
-    );
-
-    app.notice.as_mut().unwrap().expires_at = Some(Instant::now());
-    let _ = render_app(&mut app, &ctx, 30);
-    assert!(app.notice.is_none());
-
-    for (frame, action) in [(31, Action::Verify), (32, Action::Doctor)] {
-        let before = Instant::now();
-        app.job = Some(job(action));
-        app.tx.send(Event::Worker(7, finished(true))).unwrap();
-        let _ = render_app(&mut app, &ctx, frame);
-        let notice = app.notice.as_mut().unwrap();
-        assert_eq!(notice.title, action.labels().completed);
-        let deadline = notice.expires_at.unwrap();
-        assert!(deadline >= before + Duration::from_secs(5));
-        assert!(deadline <= Instant::now() + Duration::from_secs(5));
-        notice.expires_at = Some(Instant::now());
-    }
-
-    app.error("Error", "Critical message");
-    for frame in 33..36 {
-        let _ = render_app(&mut app, &ctx, frame);
-        let notice = app.notice.as_ref().unwrap();
-        assert_eq!(notice.tone, Tone::Error);
-        assert!(notice.expires_at.is_none());
-    }
-}
-
-#[test]
-fn notifications_keep_content_in_place_and_their_actions_work_in_small_windows() {
-    for theme in [egui::Theme::Light, egui::Theme::Dark] {
-        for size in [egui::vec2(1280.0, 900.0), egui::vec2(480.0, 360.0)] {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            ctx.set_theme(theme);
-            let mut app = english_app();
-            app.journal_line(Record::new(Level::Error, "test", "Error details"));
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
-            let baseline = render_pass(&ctx, input.clone(), |ctx| ctx.root_ui(|ui| app.view(ui)));
-            let heading = visible_text_rect(&baseline, "Mac restore").unwrap();
-            for tone in [Tone::Neutral, Tone::Success, Tone::Error] {
-                app.notice = Some(Notice {
-                    title: "Notice".into(),
-                    detail: "Message details. ".repeat(50),
-                    journal_error: None,
-                    tone,
-                    expires_at: None,
-                });
-                let mut output = egui::FullOutput::default();
-                for _ in 0..3 {
-                    output = render_pass(&ctx, input.clone(), |ctx| ctx.root_ui(|ui| app.view(ui)));
-                }
-                assert_eq!(visible_text_rect(&output, "Mac restore"), Some(heading));
-                for label in ["Notice", "×"] {
-                    let rect = visible_text_rect(&output, label)
-                        .unwrap_or_else(|| panic!("{label} clipped at {size:?}, {theme:?}"));
-                    assert!(screen.contains_rect(rect));
-                }
-                let click = |pos| egui::RawInput {
-                    events: click_events(pos),
-                    ..input.clone()
-                };
-                if tone == Tone::Error {
-                    let pos = visible_text_rect(&output, "Open journal").unwrap().center();
-                    output = render_pass(&ctx, click(pos), |ctx| ctx.root_ui(|ui| app.view(ui)));
-                    assert!(app.journal_open);
-                }
-                let pos = visible_text_rect(&output, "×").unwrap().center();
-                let _ = render_pass(&ctx, click(pos), |ctx| ctx.root_ui(|ui| app.view(ui)));
-                assert!(app.notice.is_none());
-            }
-        }
-    }
-}
-
-#[test]
-fn small_windows_keep_content_visible_and_all_steps_reachable_with_the_journal_open() {
-    for language in ["en", "ru"] {
-        for size in [egui::vec2(1020.0, 630.0), egui::vec2(700.0, 480.0), egui::vec2(480.0, 360.0)]
-        {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            let mut app = english_app();
-            app.localization.select(language);
-            let (heading_label, control_labels, labels) = {
-                let _language = app.localization.enter();
-                use zalivka::localization::text;
-                (
-                    text("Mac restore"),
-                    ["Copy", "Open logs folder", "Hide", "Technical details"].map(text),
-                    ["Device", "Firmware", "Start Revive", "Erase and restore"].map(text),
-                )
-            };
-            app.journal_open = true;
-            app.host = Ok(Some(drivers::HostStatus {
-                apple_service_installed: false,
-                apple_service_running: false,
-                apple_driver_installed: false,
-                apple_kis_driver_installed: false,
-                compatible_usb_driver: false,
-            }));
-            for _ in 0..20 {
-                app.journal_line(Record::new(Level::Error, "test", "Journal check"));
-            }
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            let mut output = egui::FullOutput::default();
-            // Also exercise shrinking a window after egui has saved a taller journal.
-            for frame_size in [egui::vec2(1280.0, 1000.0), size, size, size] {
-                output = render_pass(&ctx, screen_input(frame_size), |ctx| {
-                    ctx.root_ui(|ui| app.view(ui))
-                });
-            }
-            let heading = visible_text_rect(&output, &heading_label)
-                .unwrap_or_else(|| panic!("{language}: main content hidden at {size:?}"));
-            assert!(screen.contains_rect(heading));
-            for label in &control_labels {
-                assert!(
-                    visible_text_rect(&output, label).is_some(),
-                    "journal control {label} clipped at {size:?}"
-                );
-            }
-            let [copy, folder, hide, details] = control_labels
-                .each_ref()
-                .map(|label| visible_text_rect(&output, label).unwrap());
-            assert!(folder.right() < copy.left() && copy.right() < hide.left());
-            assert!((folder.center().y - hide.center().y).abs() < 1.0);
-            assert!(screen.right() - hide.right() < 60.0);
-            assert!(
-                folder.left() > details.right() || folder.top() >= details.bottom(),
-                "{language}: journal actions overlap the details filter at {size:?}: folder={folder:?}, details={details:?}"
-            );
-            assert!(
-                visible_text_rect(
-                    &output,
-                    if language == "ru" {
-                        "Сохранить журнал"
-                    } else {
-                        "Save journal"
-                    }
-                )
-                .is_none()
-            );
-            let journal_rows: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| {
-                    if let egui::Shape::Text(text) = &shape.shape
-                        && text.galley.text().contains("Journal check")
-                    {
-                        let rect = text.galley.rect.translate(text.pos.to_vec2());
-                        return Some((rect, shape.clip_rect));
-                    }
-                    None
-                })
-                .collect();
-            assert!(
-                journal_rows
-                    .iter()
-                    .any(|(rect, clip)| rect.top() >= clip.top() && rect.bottom() <= clip.bottom()),
-                "journal rows hidden at {size:?}: {journal_rows:?}"
-            );
-            let mut reached = [false; 4];
-            // In the smallest viewport, 35-point wheel steps can skip a fully
-            // visible heading between frames. Sample the same range in fine steps.
-            for _ in 0..350 {
-                for (reached, label) in reached.iter_mut().zip(&labels) {
-                    *reached |= visible_text_rect(&output, label).is_some();
-                }
-                if reached.iter().all(|reached| *reached) {
-                    break;
-                }
-                output = render_pass(&ctx, scroll_input(screen, heading.center(), -5.0), |ctx| {
-                    ctx.root_ui(|ui| app.view(ui))
-                });
-            }
-            for (reached, label) in reached.into_iter().zip(labels) {
-                assert!(reached, "cannot scroll to {label} at {size:?}");
-            }
-            assert!(app.job.is_none());
-        }
-    }
-}
-
-#[test]
-fn journal_keeps_restore_buttons_visible_without_scrolling_in_both_languages() {
-    for language in ["en", "ru"] {
-        for size in [egui::vec2(1280.0, 790.0), egui::vec2(700.0, 480.0), egui::vec2(480.0, 360.0)]
-        {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            let mut app = english_app();
-            app.localization.select(language);
-            app.journal_open = true;
-            app.scanning = true;
-            app.journal_line(Record::new(Level::Error, "test", "Journal check"));
-            let mut output = egui::FullOutput::default();
-            for _ in 0..4 {
-                output =
-                    render_pass(&ctx, screen_input(size), |ctx| ctx.root_ui(|ui| app.view(ui)));
-            }
-            let labels = if language == "ru" {
-                ["Начать Revive", "Стереть и восстановить"]
-            } else {
-                ["Start Revive", "Erase and restore"]
-            };
-            for label in labels {
-                assert!(
-                    visible_text_rect(&output, label).is_some(),
-                    "{language}: {label} hidden at {size:?}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn journal_geometry_stays_stable_while_the_window_height_changes() {
-    for language in ["en", "ru"] {
-        for width in [480.0, 1280.0] {
-            for (empty, long) in [(true, false), (false, false), (false, true)] {
-                let ctx = egui::Context::default();
-                configure(&ctx);
-                let mut app = english_app();
-                app.localization.select(language);
-                app.journal_open = true;
-                app.scanning = true;
-                if !empty {
-                    for _ in 0..40 {
-                        let message = if long {
-                            format!("Journal row {}", "long ".repeat(100))
-                        } else {
-                            "Journal row".into()
-                        };
-                        app.journal_line(Record::new(Level::Info, "test", message));
-                    }
-                }
-                let mut previous: Option<(f32, egui::Rect)> = None;
-                for height in
-                    [1000.0, 800.0, 701.0, 700.0, 699.0, 630.0, 480.0, 360.0, 800.0, 1000.0]
-                {
-                    let mut rects = Vec::new();
-                    for _ in 0..5 {
-                        let output =
-                            render_pass(&ctx, screen_input(egui::vec2(width, height)), |ctx| {
-                                ctx.root_ui(|ui| {
-                                    let id = ui.scope_id().with_salt(egui::IdSalt::new("journal"));
-                                    app.view(ui);
-                                    rects.push(
-                                        egui::containers::panel::PanelState::load(ctx, id)
-                                            .unwrap()
-                                            .outer_rect,
-                                    );
-                                })
-                            });
-                        if !empty {
-                            assert!(
-                                output.shapes.iter().any(|shape| {
-                                    if let egui::Shape::Text(text) = &shape.shape
-                                        && text.galley.text().contains("Journal row")
-                                    {
-                                        let rect = text.galley.rect.translate(text.pos.to_vec2());
-                                        return rect.top() >= shape.clip_rect.top()
-                                            && rect.bottom() <= shape.clip_rect.bottom();
-                                    }
-                                    false
-                                }),
-                                "no complete journal row: {language}, {width}x{height}, long={long}, panel={:?}, rows={:?}",
-                                rects.last(),
-                                output
-                                    .shapes
-                                    .iter()
-                                    .filter_map(|shape| {
-                                        if let egui::Shape::Text(text) = &shape.shape
-                                            && text.galley.text().contains("Journal row")
-                                        {
-                                            return Some((
-                                                text.galley.rect.translate(text.pos.to_vec2()),
-                                                shape.clip_rect,
-                                            ));
-                                        }
-                                        None
-                                    })
-                                    .collect::<Vec<_>>()
-                            );
-                        }
-                    }
-                    for pair in rects.windows(2) {
-                        assert!(
-                            (pair[0].height() - pair[1].height()).abs() < 1.0,
-                            "journal height oscillates: {language}, width={width}, height={height}, empty={empty}: {rects:?}"
-                        );
-                    }
-                    let rect = *rects.last().unwrap();
-                    if let Some((previous_height, previous_rect)) = previous
-                        && (height - previous_height).abs() <= 1.0
-                    {
-                        assert!(
-                            (rect.height() - previous_rect.height()).abs() <= 1.0,
-                            "a one-point window resize jumps the journal: {previous_rect:?} -> {rect:?}"
-                        );
-                    }
-                    previous = Some((height, rect));
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn journal_toolbar_centers_its_labels_and_buttons_in_one_or_two_rows() {
-    for language in ["en", "ru"] {
-        for width in [480.0, 700.0, 1280.0] {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            let mut app = english_app();
-            app.localization.select(language);
-            app.journal_open = true;
-            app.scanning = true;
-            app.journal_line(Record::new(Level::Info, "test", "Journal row"));
-            let labels = {
-                let _language = app.localization.enter();
-                ["Journal", "Technical details", "Open logs folder", "Copy", "Hide"]
-                    .map(zalivka::localization::text)
-            };
-            let mut panel = egui::Rect::NOTHING;
-            for height in [1000.0, 701.0, 699.0, 480.0] {
-                let output = render_pass(&ctx, screen_input(egui::vec2(width, height)), |ctx| {
-                    ctx.root_ui(|ui| {
-                        let id = ui.scope_id().with_salt(egui::IdSalt::new("journal"));
-                        app.view(ui);
-                        panel =
-                            egui::containers::panel::PanelState::load(ctx, id).unwrap().outer_rect;
-                    })
-                });
-                let [title, details, folder, copy, hide] = labels.each_ref().map(|label| {
-                    output
-                        .shapes
-                        .iter()
-                        .find_map(|shape| {
-                            if let egui::Shape::Text(text) = &shape.shape
-                                && text.galley.text() == label
-                            {
-                                let rect = text.galley.rect.translate(text.pos.to_vec2());
-                                if panel.contains_rect(rect) {
-                                    return Some(rect);
-                                }
-                            }
-                            None
-                        })
-                        .unwrap_or_else(|| panic!("{language}, {width}x{height}: missing {label}"))
-                });
-                assert!((title.center().y - details.center().y).abs() < 1.0);
-                for button in [folder, copy, hide] {
-                    assert!((button.center().y - folder.center().y).abs() < 1.0);
-                    let background = output
-                        .shapes
-                        .iter()
-                        .filter_map(|shape| {
-                            if let egui::Shape::Rect(rect) = &shape.shape
-                                && rect.rect.contains_rect(button)
-                                && rect.rect.height() <= 40.0
-                            {
-                                return Some(rect.rect);
-                            }
-                            None
-                        })
-                        .min_by(|a, b| a.area().total_cmp(&b.area()))
-                        .unwrap();
-                    assert!(
-                        background.height() >= 27.0,
-                        "compressed journal button: {background:?}"
-                    );
-                    assert!((background.center().y - button.center().y).abs() < 1.0);
-                }
-                let separator = output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| {
-                        if let egui::Shape::LineSegment { points, .. } = &shape.shape
-                            && (points[1].x - points[0].x).abs() > panel.width() - 2.0
-                            && (points[1].y - points[0].y).abs() < 0.1
-                            && points[0].y > title.bottom()
-                            && points[0].y < panel.bottom()
-                        {
-                            return Some(points[0].y);
-                        }
-                        None
-                    })
-                    .expect("journal toolbar separator");
-                let controls_center = (title.center().y + folder.center().y) * 0.5;
-                let header_center = (panel.top() + 1.0 + separator) * 0.5;
-                assert!(
-                    (controls_center - header_center).abs() < 1.5,
-                    "toolbar is not centered: {language}, {width}x{height}: controls={controls_center}, header={header_center}, panel={panel:?}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn narrow_cards_keep_text_and_controls_inside_their_bounds() {
-    for width in [480.0, 700.0, 840.0, 1020.0, 1280.0] {
-        for automatic in [false, true] {
-            let ctx = egui::Context::default();
-            configure(&ctx);
-            let mut app = english_app();
-            app.setup.use_local_ipsw = !automatic;
-            app.setup.ecid = "2a".into();
-            app.devices.push(device(42, Mode::Recovery));
-            app.scanning = true;
-            app.firmware = Some(FirmwareSelection {
-                device: app.devices[0].clone(),
-                request: 0,
-                release: Some(Err("offline".into())),
-            });
-            for scanning in [false, true, false] {
-                app.scanning = scanning;
-                let output = render_pass(&ctx, screen_input(egui::vec2(width, 1600.0)), |ctx| {
-                    ctx.root_ui(|ui| app.view(ui))
-                });
-                for shape in &output.shapes {
-                    if let egui::Shape::Text(text) = &shape.shape {
-                        assert_ne!(text.galley.text(), "Searching…");
-                        let rect = text.galley.rect.translate(text.pos.to_vec2());
-                        assert!(
-                            shape.clip_rect.expand(1.0).contains_rect(rect),
-                            "clipped {} at width {width}, automatic={automatic}: {rect:?} outside {:?}",
-                            text.galley.text(),
-                            shape.clip_rect,
-                        );
-                    }
-                }
-                let card_rect = |title| {
-                    let heading = visible_text_rect(&output, title).unwrap();
-                    output
-                        .shapes
-                        .iter()
-                        .find_map(|shape| match &shape.shape {
-                            egui::Shape::Rect(rect)
-                                if rect.rect.height() > 60.0
-                                    && rect.fill == ctx.global_style().visuals.window_fill
-                                    && rect.rect.contains(heading.center()) =>
-                            {
-                                Some(rect.rect)
-                            }
-                            _ => None,
-                        })
-                        .unwrap()
-                };
-                let device = card_rect("Device");
-                let firmware = card_rect("Firmware");
-                let actions = card_rect("Action");
-                assert!((device.width() - firmware.width()).abs() < 1.0);
-                assert!((device.left() - actions.left()).abs() < 1.0);
-                assert!((firmware.right() - actions.right()).abs() < 1.0);
-                if width >= 840.0 {
-                    assert!((device.top() - firmware.top()).abs() < 1.0);
-                    assert!(
-                        (device.bottom() - firmware.bottom()).abs() < 1.0,
-                        "unequal card heights at width {width}, automatic={automatic}: {device:?}, {firmware:?}"
-                    );
-                    assert!(device.right() < firmware.left());
-                } else {
-                    assert!((device.width() - actions.width()).abs() < 1.0);
-                    assert!(device.bottom() < firmware.top());
-                }
-                let revive = visible_text_rect(&output, "Start Revive").unwrap();
-                let restore = visible_text_rect(&output, "Erase and restore").unwrap();
-                assert!(!revive.intersects(restore));
-                if width <= 700.0 {
-                    assert!(revive.bottom() < restore.top());
-                } else {
-                    assert!((revive.top() - restore.top()).abs() < 1.0);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn small_dialogs_scroll_to_their_controls() {
-    for action in [None, Some(Action::Revive), Some(Action::Restore)] {
-        let ctx = egui::Context::default();
-        configure(&ctx);
-        let mut app = dialog_app(action);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 360.0));
-        let label = match action {
-            None => "USB diagnostics",
-            Some(Action::Revive) => "Start Revive",
-            _ => "Erase Mac",
-        };
-        let mut reached = false;
-        let mut compact_folder_row = false;
-        for frame in 0..30 {
-            let output = render_pass(&ctx, scroll_input(screen, screen.center(), -20.0), |ctx| {
-                app.settings(ctx);
-                app.confirmation(ctx);
-            });
-            if let Some(rect) = visible_text_rect(&output, label) {
-                reached |= screen.contains_rect(rect);
-            }
-            if action.is_none() {
-                if frame >= 3 {
-                    for label in ["Settings", "Done"] {
-                        let rect = visible_text_rect(&output, label)
-                            .unwrap_or_else(|| panic!("settings header {label} scrolled away"));
-                        assert!(screen.contains_rect(rect));
-                    }
-                }
-                if let (Some(title), Some(field), Some(button)) = (
-                    visible_text_rect(&output, "Firmware folder"),
-                    visible_text_rect(&output, "Default"),
-                    visible_text_rect(&output, "Browse"),
-                ) {
-                    assert!(field.top() - title.bottom() < 34.0);
-                    assert!(button.top() - title.bottom() < 34.0);
-                    assert!((field.center().y - button.center().y).abs() < 10.0);
-                    compact_folder_row = true;
-                }
-            }
-        }
-        assert!(reached, "dialog control {label} is unreachable");
-        assert!(action.is_some() || compact_folder_row);
-        assert!(app.job.is_none());
-    }
-}
-
-fn firmware_card_text(app: &mut App, ctx: &egui::Context) -> String {
-    let output = render_pass(ctx, screen_input(egui::vec2(700.0, 640.0)), |ctx| {
-        ctx.root_ui(|ui| {
-            egui::CentralPanel::default().show(ui, |ui| app.prepare_firmware_card(ui).end(ui));
-        });
-    });
-    output
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.text()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn selected_release() -> catalog::Release {
     catalog::Release {
         product_type: "MacBookAir10,1".into(),
@@ -2125,103 +462,6 @@ fn selected_release() -> catalog::Release {
 }
 
 #[test]
-fn automatic_firmware_shows_selection_and_clears_it_after_disconnect() {
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    let mut app = english_app();
-    assert!(firmware_card_text(&mut app, &ctx).contains("Connect a Mac"));
-    assert!(app.firmware.is_none());
-    assert_eq!(app.next_firmware_request, 0);
-
-    app.setup.ecid = "2a".into();
-    app.devices.push(device(42, Mode::Dfu));
-    app.next_firmware_request = 1;
-    app.firmware = Some(FirmwareSelection {
-        device: app.devices[0].clone(),
-        request: 1,
-        release: None,
-    });
-    assert!(firmware_card_text(&mut app, &ctx).contains("Finding firmware"));
-    app.tx.send(Event::Firmware(1, Ok(selected_release()))).unwrap();
-    app.poll(&ctx);
-    let text = firmware_card_text(&mut app, &ctx);
-    for value in ["26.0.1", "25A362", "MacBookAir10,1"] {
-        assert!(text.contains(value), "missing {value}: {text}");
-    }
-    // USB scanning can refresh nonces without changing the firmware model.
-    app.devices[0].ap_nonce = vec![1; 32];
-    app.tx.send(Event::Scan(Ok(app.devices.clone()))).unwrap();
-    app.poll(&ctx);
-    assert!(firmware_card_text(&mut app, &ctx).contains("26.0.1"));
-    assert_eq!(app.next_firmware_request, 1);
-
-    app.tx.send(Event::Scan(Ok(vec![]))).unwrap();
-    app.poll(&ctx);
-    assert!(app.firmware.is_none());
-    let text = firmware_card_text(&mut app, &ctx);
-    assert!(text.contains("Connect a Mac"));
-    assert!(!text.contains("26.0.1"));
-    app.tx.send(Event::Firmware(1, Ok(selected_release()))).unwrap();
-    app.poll(&ctx);
-    assert!(app.firmware.is_none());
-}
-
-#[test]
-fn firmware_lookup_ignores_superseded_requests_and_surfaces_network_failure() {
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    let mut app = english_app();
-    app.setup.ecid = "2a".into();
-    app.devices.push(device(42, Mode::Dfu));
-    app.next_firmware_request = 2;
-    app.firmware = Some(FirmwareSelection {
-        device: app.devices[0].clone(),
-        request: 2,
-        release: None,
-    });
-    app.tx.send(Event::Firmware(1, Ok(selected_release()))).unwrap();
-    app.poll(&ctx);
-    assert!(app.firmware.as_ref().unwrap().release.is_none());
-    app.tx.send(Event::Firmware(2, Err("offline".into()))).unwrap();
-    app.poll(&ctx);
-    let text = firmware_card_text(&mut app, &ctx);
-    assert!(text.contains("Could not find compatible firmware"));
-    assert!(text.contains("Retry"));
-    assert!(!text.contains("26.0.1"));
-    assert_eq!(app.next_firmware_request, 2);
-
-    // A result for the previous hardware must not be applied after a mode change,
-    // even if no new lookup has started yet (for example, while using local IPSW).
-    app.devices[0].mode = Mode::Recovery;
-    app.tx.send(Event::Firmware(2, Ok(selected_release()))).unwrap();
-    app.poll(&ctx);
-    assert!(app.firmware.is_none());
-}
-
-#[test]
-fn phase_labels_follow_the_current_language_and_completion_is_terminal() {
-    let mut operation = job(Action::Restore);
-    operation.output(Output::State(progress::Event::Checkpoint {
-        name: "writing_filesystem".into(),
-        complete: false,
-    }));
-    assert_eq!(operation.phase(), "Stage: writing filesystem");
-    let mut localizer = zalivka::localization::Localizer::load();
-    localizer.select("ru");
-    {
-        let _language = localizer.enter();
-        assert_eq!(operation.phase(), "Этап: writing filesystem");
-        operation.output(Output::State(progress::Event::RestoreCompleted));
-        operation.output(Output::State(progress::Event::Checkpoint {
-            name: "late_checkpoint".into(),
-            complete: false,
-        }));
-        assert_eq!(operation.phase(), "Восстановление завершено");
-    }
-    assert_eq!(operation.phase(), "Restore complete");
-}
-
-#[test]
 fn entering_dfu_needs_no_ecid_or_firmware_and_keeps_the_macos_prompt_until_completion() {
     Setup::default().validate(Action::EnterDfu).unwrap();
     let operation = job(Action::EnterDfu);
@@ -2230,7 +470,7 @@ fn entering_dfu_needs_no_ecid_or_firmware_and_keeps_the_macos_prompt_until_compl
     assert!(!operation.can_stop());
     assert_eq!(operation.phase(), "Approve the macOS administrator prompt");
     let completion = worker::Completion { success: true, ..Default::default() };
-    let notice = completion.notice(Action::EnterDfu);
+    let notice = completion.into_notice(Action::EnterDfu);
     assert_eq!(notice.title, "Mac entered DFU mode");
     assert_eq!(notice.tone, Tone::Success);
 }
@@ -2238,33 +478,151 @@ fn entering_dfu_needs_no_ecid_or_firmware_and_keeps_the_macos_prompt_until_compl
 #[test]
 fn dfu_completion_rescans_without_retaining_an_unrelated_ecid() {
     let mut app = english_app();
-    app.setup.ecid = "2a".into();
+    app.usb_scan_pending = false;
+    app.setup.ecid = Some(42);
     app.devices.push(device(42, Mode::Recovery));
     let mut operation = job(Action::EnterDfu);
-    operation.output(Output::State(progress::Event::Checkpoint {
+    operation.progress(progress::Event::Checkpoint {
         name: "Waiting for DFU".into(),
         complete: false,
-    }));
+    });
     assert_eq!(operation.phase(), "Waiting for the Mac to enter DFU mode");
-    operation.output(Output::Finished(worker::Completion { success: true, ..Default::default() }));
     app.job = Some(operation);
-    app.poll(&egui::Context::default());
-    assert!(app.setup.ecid.is_empty());
+    app.apply_event(finished(7, true));
+    app.poll();
+    assert!(app.setup.ecid.is_none());
     assert!(app.firmware.is_none());
-    assert!(app.last_scan.elapsed() >= SCAN_INTERVAL);
     assert!(app.usb_scan_pending);
 }
 
 #[test]
-fn dfu_button_is_visible_without_a_detected_mac_only_on_macos() {
-    let ctx = egui::Context::default();
-    configure(&ctx);
+fn preview_follows_the_connected_mac_without_changing_the_restore_target() {
+    let mut app = english_app();
+    for (mode, ids, expected) in [
+        (Mode::Dfu, "ECID:2a CPID:6030 BDID:04", Some("Mac15,6")),
+        (Mode::PortDfu, "ECID:2b CPID:0022 BDID:2A813200", Some("Mac16,10")),
+        (Mode::Recovery, "ECID:2c CPID:8012 BDID:0c", Some("MacBookPro15,2")),
+        (Mode::Dfu, "ECID:2d CPID:6030 BDID:ff", None),
+    ] {
+        app.apply_event(Event::Scan(Ok(vec![DeviceInfo::parse(ids, mode).unwrap()])));
+        assert_eq!(app.preview_model().map(|mac| mac.identifier), expected);
+        assert_eq!(app.setup.ecid, Some(0x2a));
+    }
+}
+
+#[test]
+fn ordinary_notifications_expire_and_replacements_restart_the_timer() {
     let mut app = english_app();
     app.scanning = true;
-    let mut output = render_app(&mut app, &ctx, 0);
-    for frame in 1..3 {
-        output = render_app(&mut app, &ctx, frame);
+    for action in [Action::Verify, Action::Doctor] {
+        let before = Instant::now();
+        app.job = Some(job(action));
+        app.tx.send(finished(7, true)).unwrap();
+        assert!(app.tick());
+        let notice = app.notice.as_mut().unwrap();
+        assert_eq!(notice.title, action.labels().completed);
+        let deadline = notice.expires_at.unwrap();
+        assert!(deadline >= before + Duration::from_secs(5));
+        assert!(deadline <= Instant::now() + Duration::from_secs(5));
+        notice.expires_at = Some(Instant::now());
     }
-    assert_eq!(visible_text_rect(&output, "Enter DFU mode").is_some(), cfg!(target_os = "macos"));
-    assert!(app.job.is_none());
+
+    assert!(app.tick());
+    assert!(app.notice.is_none());
+    app.error("Error", "Critical message");
+    app.tick();
+    let notice = app.notice.as_ref().unwrap();
+    assert_eq!(notice.tone, Tone::Error);
+    assert!(notice.expires_at.is_none());
+}
+
+#[test]
+fn firmware_source_switches_without_a_device_or_job() {
+    let mut app = english_app();
+    for local in [true, false] {
+        app.set_local_ipsw(local);
+        assert_eq!(app.setup.use_local_ipsw, local);
+        assert!(app.job.is_none());
+        assert!(app.target().is_none());
+    }
+}
+
+fn set_selected_release(app: &mut App) {
+    app.firmware_request = 1;
+    app.firmware = Some(FirmwareSelection {
+        device: device_key(app.target().unwrap()),
+        release: Some(Ok(selected_release())),
+    });
+}
+
+fn app_with_release() -> App {
+    let mut app = english_app();
+    app.apply_event(Event::Scan(Ok(vec![device(42, Mode::Dfu)])));
+    app.host = Ok(Some(ready_host()));
+    set_selected_release(&mut app);
+    app
+}
+
+#[test]
+fn device_actions_require_confirmation_for_the_specific_operation() {
+    for action in [Action::Revive, Action::Restore] {
+        let mut app = app_with_release();
+        app.request_confirmation(action);
+        let pending = app.confirmation.as_ref().unwrap();
+        assert_eq!(pending.action, action);
+        assert_eq!(pending.ecid, 42);
+        assert!(!pending.accepted);
+        app.confirm();
+        assert!(app.job.is_none());
+        app.confirmation.as_mut().unwrap().accepted = true;
+        let other = if action == Action::Revive {
+            Action::Restore
+        } else {
+            Action::Revive
+        };
+        app.start(other);
+        assert!(app.job.is_none());
+        assert!(app.confirmation.is_none());
+    }
+}
+
+#[test]
+fn changing_device_mode_or_firmware_invalidates_consent() {
+    let pending = || {
+        let mut app = app_with_release();
+        app.request_confirmation(Action::Restore);
+        app.confirmation.as_mut().unwrap().accepted = true;
+        app
+    };
+    for devices in [
+        vec![],
+        vec![device(43, Mode::Dfu)],
+        vec![device(42, Mode::PortDfu)],
+        vec![DeviceInfo { chip_id: 0x8112, ..device(42, Mode::Dfu) }],
+        vec![DeviceInfo { board_id: 0x27, ..device(42, Mode::Dfu) }],
+        vec![device(42, Mode::Dfu), device(42, Mode::Dfu)],
+    ] {
+        let mut app = pending();
+        app.apply_event(Event::Scan(Ok(devices)));
+        assert!(app.confirmation.is_none());
+        assert!(app.selected_firmware().is_none());
+    }
+    let mut app = pending();
+    let mut same = device(42, Mode::Dfu);
+    same.ap_nonce = vec![1; 32];
+    app.apply_event(Event::Scan(Ok(vec![same, device(43, Mode::Dfu)])));
+    assert!(app.confirmation.as_ref().unwrap().accepted);
+    app.select_device(43);
+    assert!(app.confirmation.is_none());
+    assert!(app.selected_firmware().is_none());
+
+    let mut app = pending();
+    app.set_local_ipsw(true);
+    assert!(app.confirmation.is_none());
+
+    let mut app = pending();
+    let mut updated = selected_release();
+    updated.build = "updated".into();
+    app.apply_event(Event::Firmware(1, Ok(updated)));
+    assert!(app.confirmation.is_none());
 }

@@ -1,4 +1,4 @@
-//! Console, fonts and opening folders through the host desktop.
+//! Console and folder integration with the host desktop.
 use anyhow::{Context, Result};
 use std::{
     path::Path,
@@ -14,12 +14,6 @@ pub fn attach_parent_console() {
             windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
     }
-}
-
-#[cfg(windows)]
-pub fn system_font() -> Option<Vec<u8>> {
-    let windows = std::env::var_os("WINDIR")?;
-    std::fs::read(std::path::PathBuf::from(windows).join("Fonts/segoeui.ttf")).ok()
 }
 
 pub fn open_directory(directory: &Path) -> Result<()> {

@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-Build Zalivka with Cargo. Defaults to a release build with the GUI enabled.
+Build Zalivka with Cargo. Defaults to a release build with GPUI enabled.
 .PARAMETER DebugBuild
 Build the debug profile instead of release.
 .PARAMETER CliOnly
 Build without the GUI feature.
 .PARAMETER Check
-Run formatting, Clippy, and tests before building.
+Run formatting, Clippy, and tests with all features on the host. This requires
+the GPUI build dependencies even when the final build uses -CliOnly.
 .PARAMETER Target
 Rust target triple (for example, aarch64-pc-windows-msvc).
 .PARAMETER OutputDirectory
@@ -76,13 +77,11 @@ try {
         & $cargo.Source fmt --all -- --check
         if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed.' }
 
-        $checkTarget = @()
-        if ($Target) { $checkTarget = @('--target', $Target) }
-
-        & $cargo.Source clippy --locked @checkTarget --all-targets --all-features -- -D warnings
+        # A cross-compiled test executable cannot generally run on this host.
+        & $cargo.Source clippy --locked --all-targets --all-features -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw 'Clippy failed.' }
 
-        & $cargo.Source test --locked @checkTarget --all-features
+        & $cargo.Source test --locked --all-features
         if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
     }
 

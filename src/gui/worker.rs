@@ -1,10 +1,9 @@
 //! Native background operations, typed progress and a complete disk journal.
 use super::journal::Journal;
-use super::{Action, Event, Level, Notice, Record, Setup, Tone, UI_REFRESH_INTERVAL, progress};
+use super::{Action, Event, Level, Notice, Outcome, Record, Setup, Tone, progress};
 use anyhow::{Context, Result};
-use eframe::egui;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc::Sender},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,12 +24,41 @@ pub(super) struct Job {
     pub(super) context: progress::Context,
     pub(super) journal: Arc<Mutex<Journal>>,
     pub(super) completion: Option<Completion>,
+    pub(super) close_when_done: bool,
     pub(super) restore_completed: bool,
     pub(super) transfers: BTreeMap<u64, Transfer>,
+    verification: Option<VerificationProgress>,
     overall_operations: BTreeMap<u64, Operation>,
     pub(super) overall_fraction: Option<f32>,
+    restore_stage: Option<&'static str>,
     checkpoint: Option<String>,
     pub(super) last_activity: Instant,
+}
+
+struct VerificationProgress {
+    entries: usize,
+    finished: usize,
+    bytes: Option<u64>,
+    read: u64,
+}
+
+impl VerificationProgress {
+    fn advance(&mut self, update: &progress::Update) -> f32 {
+        let read = self.read.saturating_add(update.completed);
+        let fraction = if let Some(total) = self.bytes.filter(|total| *total > 0) {
+            read as f32 / total as f32
+        } else {
+            // ZIP data descriptors can leave the uncompressed total unknown.
+            (self.finished as f32 + update.fraction().unwrap_or_default())
+                / self.entries.max(1) as f32
+        };
+        if update.finished {
+            self.finished += 1;
+            self.read = read;
+        }
+        // Ticket comparisons and the report still follow the last ZIP entry.
+        fraction.min(0.99)
+    }
 }
 
 #[derive(Default)]
@@ -70,11 +98,6 @@ impl Transfer {
     }
 }
 
-pub(super) enum Output {
-    State(progress::Event),
-    Finished(Completion),
-}
-
 /// The worker owns the outcome. The journal and GUI derive their presentation
 /// from this same result, including errors discovered while writing its tail.
 #[derive(Default)]
@@ -84,6 +107,7 @@ pub(super) struct Completion {
     pub(super) reboot_required: bool,
     pub(super) warning: Option<String>,
     pub(super) journal_error: Option<String>,
+    pub(super) outcome: Option<Outcome>,
 }
 
 impl Job {
@@ -101,18 +125,39 @@ impl Job {
             context,
             journal,
             completion: None,
+            close_when_done: false,
             restore_completed: false,
             transfers: BTreeMap::new(),
+            verification: None,
             overall_operations: BTreeMap::new(),
             overall_fraction: None,
+            restore_stage: None,
             checkpoint: None,
             last_activity: now,
         }
     }
 
     pub(super) fn phase(&self) -> String {
+        if let Some(state) = &self.verification {
+            return if state.finished < state.entries {
+                trf(
+                    "Checking file {current} of {total}",
+                    &[&(state.finished + 1).to_string(), &state.entries.to_string()],
+                )
+            } else {
+                tr("Finishing verification…")
+            };
+        }
+        if matches!(self.action, Action::Verify | Action::Download | Action::Plan)
+            && let Some(transfer) = self.transfers.values().next_back()
+        {
+            return match transfer.update.stage.as_str() {
+                "IPSW verification" => tr("Checking archive checksum…"),
+                stage => tr(stage),
+            };
+        }
         if self.restore_completed {
-            return tr("Restore complete");
+            return tr(self.action.labels().completed);
         }
         let action = self.action;
         if let Some(name) = &self.checkpoint {
@@ -122,9 +167,14 @@ impl Job {
                 trf("Stage: {}", &[&name.replace('_', " ")])
             };
         }
+        if let Some(stage) = self.restore_stage {
+            return tr(stage);
+        }
         tr(match action {
             Action::InstallUdev => "Approve the Linux administrator prompt",
             Action::EnterDfu => "Approve the macOS administrator prompt",
+            Action::Inspect => "Reading IPSW metadata",
+            Action::Plan => "Checking boot components",
             _ if action.requires_admin() => "Approve the Windows administrator prompt",
             _ => "Preparing",
         })
@@ -142,7 +192,7 @@ impl Job {
         Ok(())
     }
 
-    pub(super) fn pending_logs(&self) -> Option<(Vec<Record>, Option<String>)> {
+    pub(super) fn pending_logs(&self) -> Option<(VecDeque<Record>, Option<String>)> {
         // Rendering never waits for disk I/O in the journal thread.
         let mut journal = match self.journal.try_lock() {
             Ok(journal) => journal,
@@ -152,24 +202,28 @@ impl Job {
         Some(journal.drain())
     }
 
-    pub(super) fn output(&mut self, output: Output) {
-        match output {
-            Output::State(event) => self.worker_event(event),
-            Output::Finished(completion) => {
-                self.completion.get_or_insert(completion);
-            }
-        }
-    }
-
-    fn worker_event(&mut self, event: progress::Event) {
+    pub(super) fn progress(&mut self, event: progress::Event) {
         self.last_activity = Instant::now();
         match event {
-            progress::Event::Transfer(update) if update.finished => {
-                self.transfers.remove(&update.id);
+            progress::Event::VerificationStarted { entries, bytes } => {
+                self.verification =
+                    Some(VerificationProgress { entries, finished: 0, bytes, read: 0 });
+                self.overall_fraction = Some(0.0);
             }
             progress::Event::Transfer(update) => {
-                let transfer = Transfer { update, received: self.last_activity };
-                self.transfers.insert(transfer.update.id, transfer);
+                if let Some(state) = &mut self.verification {
+                    self.overall_fraction = Some(state.advance(&update));
+                }
+                if update.finished {
+                    self.transfers.remove(&update.id);
+                } else {
+                    let transfer = Transfer { update, received: self.last_activity };
+                    self.transfers.insert(transfer.update.id, transfer);
+                }
+            }
+            progress::Event::RestoreStage(stage) => {
+                self.restore_stage = Some(stage);
+                self.checkpoint = None;
             }
             progress::Event::RestoreCompleted => {
                 self.restore_completed = true;
@@ -177,8 +231,12 @@ impl Job {
                 self.transfers.clear();
             }
             progress::Event::Checkpoint { name, complete: false } => self.checkpoint = Some(name),
-            progress::Event::Checkpoint { complete: true, .. }
-            | progress::Event::Log(_)
+            progress::Event::Checkpoint { name, complete: true } => {
+                if self.restore_stage.is_some() && self.checkpoint.as_ref() == Some(&name) {
+                    self.checkpoint = None;
+                }
+            }
+            progress::Event::Log(_)
             | progress::Event::ProvisioningWarning { .. }
             | progress::Event::RebootRequired => {}
             progress::Event::OperationWeights { weights, progresses } => {
@@ -235,7 +293,6 @@ impl Job {
         id: u64,
         journal: &Arc<Mutex<Journal>>,
         tx: &Sender<Event>,
-        ctx: &egui::Context,
         reboot_required: bool,
     ) -> Result<(progress::Context, Arc<Mutex<Completion>>)> {
         let log_journal = journal.clone();
@@ -243,25 +300,21 @@ impl Job {
             Arc::new(Mutex::new(Completion { reboot_required, ..Completion::default() }));
         let completion_events = completion.clone();
         let events = tx.clone();
-        let repaint = ctx.clone();
         let context = progress::Context::new(move |event| {
-            if let progress::Event::Log(record) = event {
-                if !lock(&log_journal).record(record) {
-                    return;
+            match event {
+                progress::Event::Log(record) => return lock(&log_journal).record(record),
+                progress::Event::ProvisioningWarning { ref message } => {
+                    lock(&completion_events).warning = Some(message.clone());
                 }
-            } else {
-                lock(&completion_events).observe(&event);
-                let _ = events.send(Event::Worker(id, Output::State(event)));
+                progress::Event::RebootRequired => lock(&completion_events).reboot_required = true,
+                _ => {}
             }
-            repaint.request_repaint_after(UI_REFRESH_INTERVAL);
+            let _ = events.send(Event::Progress(id, event));
         });
         let journal = journal.clone();
-        let repaint = ctx.clone();
         let context = context
             .with_async_logs(move || {
-                if lock(&journal).flush() {
-                    repaint.request_repaint_after(UI_REFRESH_INTERVAL);
-                }
+                lock(&journal).flush();
             })
             .context("starting journal thread")?;
         Ok((context, completion))
@@ -272,7 +325,6 @@ impl Job {
         action: Action,
         setup: Setup,
         tx: &Sender<Event>,
-        ctx: &egui::Context,
         reboot_required: bool,
     ) -> Result<(Self, PathBuf)> {
         let directory = storage::log_directory()?;
@@ -284,18 +336,18 @@ impl Job {
         setup.validate(action)?;
         let mut journal = Journal::new(storage::create_output(&path)?);
         let mut message = format!("Starting {}; version={}", labels.title, zalivka::VERSION);
-        if !setup.ecid.is_empty() {
-            message.push_str("; ECID=");
-            message.push_str(&setup.ecid);
+        if let Some(ecid) = setup.ecid
+            && (action.writes_device() || action == Action::Download)
+        {
+            message.push_str(&format!("; ECID={ecid:016x}"));
         }
         journal.record(Record::new(Level::Info, "session", message));
         journal.flush();
         let journal = Arc::new(Mutex::new(journal));
-        let (context, completion) = Self::worker_context(id, &journal, tx, ctx, reboot_required)?;
+        let (context, completion) = Self::worker_context(id, &journal, tx, reboot_required)?;
         let job = Self::new(id, action, context.clone(), journal.clone());
         let started = job.started;
         let tx = tx.clone();
-        let ctx = ctx.clone();
         std::thread::Builder::new()
             .name(format!("zalivka-{}", labels.log_name))
             .spawn(move || {
@@ -320,9 +372,9 @@ impl Job {
                 });
                 let mut completion = std::mem::take(&mut *lock(&completion));
                 completion.success = result.is_ok();
+                completion.outcome = result.ok().flatten();
                 let completion = completion.finish(action, started, &context, &journal);
-                let _ = tx.send(Event::Worker(id, Output::Finished(completion)));
-                ctx.request_repaint();
+                let _ = tx.send(Event::Finished(id, completion));
             })
             .context("starting native operation")?;
         Ok((job, path))
@@ -338,16 +390,6 @@ impl Drop for Job {
 }
 
 impl Completion {
-    fn observe(&mut self, event: &progress::Event) {
-        match event {
-            progress::Event::ProvisioningWarning { message } => {
-                self.warning = Some(message.clone())
-            }
-            progress::Event::RebootRequired => self.reboot_required = true,
-            _ => {}
-        }
-    }
-
     pub(super) fn finish(
         mut self,
         action: Action,
@@ -368,63 +410,91 @@ impl Completion {
             self.journal_error.get_or_insert_with(|| error.to_string());
         }
         self.cancelled = context.cancelled();
-        if let Some(error) = lock(journal).error() {
+        if let Some(error) = &lock(journal).error {
             self.journal_error.get_or_insert_with(|| error.clone());
         }
     }
 
-    pub(super) fn notice(&self, action: Action) -> Notice {
+    fn status(&self, action: Action) -> (String, &str, Tone) {
         let labels = action.labels();
-        let (title, detail, mut tone) = if self.cancelled {
-            ("Operation stopped".into(), String::new(), Tone::Neutral)
-        } else if !self.success {
-            (format!("{}: error", labels.title), "See the journal for details.".into(), Tone::Error)
-        } else if matches!(action, Action::PrepareWindows | Action::ResetDrivers)
-            && self.reboot_required
-        {
-            (
-                "Restart Windows".into(),
-                "Driver installed. Restart Windows before restoring the Mac.".into(),
-                Tone::Neutral,
-            )
-        } else if action.writes_device()
-            && let Some(warning) = &self.warning
-        {
-            (format!("{}: check activation", labels.completed), warning.into(), Tone::Neutral)
-        } else {
-            let detail = match action {
-                Action::Restore | Action::Revive => progress::MAC_STARTUP_HINT,
-                Action::ResetDrivers => "Reconnect the Mac and enter DFU mode.",
-                Action::InstallUdev => "Reconnect the USB cable to apply the new access rules.",
-                _ => "",
-            };
-            (labels.completed.into(), detail.into(), Tone::Success)
-        };
-        if self.journal_error.is_some() && tone == Tone::Success {
-            tone = Tone::Neutral;
+        if self.cancelled {
+            return ("Operation stopped".into(), "", Tone::Neutral);
         }
+        if !self.success {
+            return (
+                format!("{}: error", labels.title),
+                "See the journal for details.",
+                Tone::Error,
+            );
+        }
+        if matches!(action, Action::PrepareWindows | Action::ResetDrivers) && self.reboot_required {
+            return (
+                "Restart Windows".into(),
+                "Driver installed. Restart Windows before restoring the Mac.",
+                Tone::Neutral,
+            );
+        }
+        if action.writes_device()
+            && let Some(warning) = self.warning.as_deref()
+        {
+            return (format!("{}: check activation", labels.completed), warning, Tone::Neutral);
+        }
+        match &self.outcome {
+            Some(Outcome::Verified(summary)) if summary.partial() => {
+                return ("IPSW verification incomplete".into(), "", Tone::Neutral);
+            }
+            Some(Outcome::Planned { plan, .. })
+                if plan
+                    .filesystem_checks
+                    .as_ref()
+                    .is_some_and(|checks| checks.iter().any(|file| file.incomplete())) =>
+            {
+                return ("Filesystem checks incomplete".into(), "", Tone::Neutral);
+            }
+            _ => {}
+        }
+        let detail = match action {
+            Action::Restore | Action::Revive => progress::MAC_STARTUP_HINT,
+            Action::ResetDrivers => "Reconnect the Mac and enter DFU mode.",
+            Action::InstallUdev => "Reconnect the USB cable to apply the new access rules.",
+            _ => "",
+        };
+        let report_missing = matches!(self.outcome.as_ref().and_then(Outcome::report), Some(None));
+        let tone = if self.journal_error.is_some() || report_missing {
+            Tone::Neutral
+        } else {
+            Tone::Success
+        };
+        (labels.completed.into(), detail, tone)
+    }
+
+    pub(super) fn into_notice(self, action: Action) -> Notice {
+        let (title, detail, tone) = self.status(action);
+        let detail = detail.to_owned();
+        let outcome = self.outcome.filter(|_| self.success && !self.cancelled);
+        let expires_at = (self.journal_error.is_none()
+            && !matches!(outcome, Some(Outcome::Downloaded { .. } | Outcome::Planned { .. }))
+            && (tone == Tone::Success || self.cancelled))
+            .then(|| Instant::now() + super::NOTICE_LIFETIME);
         Notice {
             title,
             detail,
-            journal_error: self.journal_error.clone(),
+            outcome,
+            journal_error: self.journal_error,
             tone,
-            expires_at: (self.journal_error.is_none() && (tone == Tone::Success || self.cancelled))
-                .then(|| Instant::now() + super::NOTICE_LIFETIME),
+            expires_at,
         }
     }
 
     fn record(&self, action: Action, started: Instant) -> Record {
-        let notice = self.notice(action);
-        let mut message = format!(
-            "{}; elapsed={}",
-            notice.title,
-            super::widgets::elapsed_text(started.elapsed().as_secs())
-        );
-        if let Some(error) = &notice.journal_error {
+        let (title, _, tone) = self.status(action);
+        let mut message =
+            format!("{title}; elapsed={}", super::elapsed_text(started.elapsed().as_secs()));
+        if let Some(error) = &self.journal_error {
             message.push_str(&format!("; Disk journal incomplete: {error}"));
         }
         Record::new(
-            match notice.tone {
+            match tone {
                 Tone::Error => Level::Error,
                 Tone::Neutral if !self.cancelled => Level::Warning,
                 _ => Level::Info,
@@ -454,7 +524,7 @@ mod tests {
             );
             assert_eq!(completion.success, success);
             assert!(completion.journal_error.is_some());
-            let notice = completion.notice(Action::Verify);
+            let notice = completion.into_notice(Action::Verify);
             assert_eq!(notice.tone, if success { Tone::Neutral } else { Tone::Error });
             assert!(notice.journal_error.is_some());
         }

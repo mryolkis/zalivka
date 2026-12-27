@@ -2,8 +2,10 @@
 *.ipsw
 *.part
 /artifacts/
+/dist/
 /scripts/runs/
 /.cache/
+__pycache__/
 .DS_Store
 Thumbs.db
 Desktop.ini

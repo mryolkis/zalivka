@@ -1,7 +1,7 @@
 //! Apple's IM4P / IMG4 envelopes, using ASN.1 headers without copying image bodies.
 use anyhow::{Context, Result, ensure};
 use asn1_rs::{Class, FromDer, Header, Length, Tag, ToDer};
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 mod manifest;
 pub use manifest::Manifest;
 
@@ -50,7 +50,7 @@ pub fn parse(data: &[u8]) -> Result<(Der<'_>, &[u8])> {
 }
 
 /// Parse the complete header even when only a prefix of the body is available.
-fn content_range(data: &[u8]) -> Result<Range<usize>> {
+pub(crate) fn content_range(data: &[u8]) -> Result<Range<usize>> {
     let (rest, header) =
         Header::from_der(data).map_err(|error| anyhow::anyhow!("invalid DER header: {error}"))?;
     let start = data.len() - rest.len();
@@ -85,38 +85,48 @@ pub fn empty_local_policy() -> Vec<u8> {
 }
 
 pub fn personalize(payload: &[u8], ticket: &[u8]) -> Result<Vec<u8>> {
-    personalized_image(None, payload, ticket, &[])
+    personalized_image(None, payload.into(), ticket, &[])
 }
 
 fn personalized_image(
     tag: Option<[u8; 4]>,
-    payload: &[u8],
+    payload: Cow<'_, [u8]>,
     ticket: &[u8],
     metadata: &[u8],
 ) -> Result<Vec<u8>> {
-    sequence(payload, "component is not a DER sequence")?;
-    let kind = im4p_type_range(payload)?;
+    sequence(&payload, "component is not a DER sequence")?;
+    let kind = im4p_type_range(&payload)?;
     im4m_body(ticket)?;
-    let tag = tag.unwrap_or(payload[kind.clone()].try_into()?);
     let manifest_header = encoded_header(header(0xa0, ticket.len()));
-    // Size and write the same parts, copying the firmware body only once.
-    let parts: [&[u8]; 7] = [
-        b"\x16\x04IMG4",
-        &payload[..kind.start],
-        &tag,
-        &payload[kind.end..],
-        &manifest_header,
-        ticket,
-        metadata,
-    ];
-    let length = parts
+    let magic = b"\x16\x04IMG4";
+    let suffix = [manifest_header.as_slice(), ticket, metadata];
+    let length = suffix
         .iter()
-        .try_fold(0usize, |n, part| n.checked_add(part.len()))
+        .try_fold(payload.len() + magic.len(), |n, part| n.checked_add(part.len()))
         .context("IMG4 length overflow")?;
-    let image_header = encoded_header(header(0x30, length));
-    let mut image = Vec::with_capacity(image_header.len() + length);
-    image.extend_from_slice(&image_header);
-    for part in parts {
+    let mut prefix = encoded_header(header(0x30, length));
+    let size = length.checked_add(prefix.len()).context("IMG4 length overflow")?;
+    prefix.extend_from_slice(magic);
+    let offset = prefix.len();
+    let mut image = match payload {
+        Cow::Borrowed(bytes) => {
+            let mut image = Vec::with_capacity(size);
+            image.extend_from_slice(&prefix);
+            image.extend_from_slice(bytes);
+            image
+        }
+        Cow::Owned(mut bytes) => {
+            // The archive reader owns this allocation. Make room for the
+            // envelope without retaining a second copy of the firmware.
+            bytes.try_reserve_exact(size - bytes.len())?;
+            bytes.splice(..0, prefix);
+            bytes
+        }
+    };
+    if let Some(tag) = tag {
+        image[offset + kind.start..offset + kind.end].copy_from_slice(&tag);
+    }
+    for part in suffix {
         image.extend_from_slice(part);
     }
     Ok(image)
@@ -187,9 +197,18 @@ pub fn personalize_with_metadata(
     tss: &plist::Value,
     identity: &plist::Value,
 ) -> Result<Vec<u8>> {
+    personalize_component(component, payload.into(), tss, identity)
+}
+
+pub(crate) fn personalize_component(
+    component: &str,
+    payload: Cow<'_, [u8]>,
+    tss: &plist::Value,
+    identity: &plist::Value,
+) -> Result<Vec<u8>> {
     let entry = crate::wire::optional(identity, &["Manifest", component])?;
     let tag = component_tag(component, entry)?
-        .or_else(|| payload_type(payload))
+        .or_else(|| payload_type(&payload))
         .with_context(|| {
             format!("cannot resolve IMG4 payload type for {component}: no manifest override or valid IM4P header")
         })?;
@@ -226,6 +245,17 @@ pub(crate) fn component_tag(
 pub fn payload_type(prefix: &[u8]) -> Option<[u8; 4]> {
     let offset = type_offset(prefix)?;
     prefix.get(offset..offset + 4)?.try_into().ok()
+}
+
+/// Check the DER envelope using the first block and the full ZIP entry size.
+/// The caller must still check the actual stream length, CRC and digest.
+pub(crate) fn check_boot_header(prefix: &[u8], length: u64, name: &str) -> Result<()> {
+    let range = content_range(prefix).with_context(|| format!("invalid boot component {name}"))?;
+    ensure!(
+        range.end as u64 == length && payload_type(prefix).is_some(),
+        "boot component {name} is not a complete IM4P payload"
+    );
+    Ok(())
 }
 
 /// Locate the four tag bytes from a prefix; the image body may be gigabytes long.

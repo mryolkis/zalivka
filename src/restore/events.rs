@@ -109,7 +109,10 @@ pub(super) fn log_checkpoint(
 pub(super) fn record_message(log: &mut Option<impl Write>, message: &Value) -> Option<Record> {
     let output = log.as_mut()?;
     let result = (|| -> Result<()> {
-        serde_json::to_writer(&mut *output, message)?;
+        // JSON emits many tiny writes, especially for plist data arrays. Keep
+        // the durability boundary at one message without a syscall per token.
+        let mut output = std::io::BufWriter::new(output);
+        serde_json::to_writer(&mut output, message)?;
         output.write_all(b"\n")?;
         output.flush()?;
         Ok(())

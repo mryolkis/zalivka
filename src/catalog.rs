@@ -1,13 +1,14 @@
 //! Apple's IPSW catalogs contain the model lookup and latest restore URL/hash.
 use crate::{
     device::{DeviceInfo, Mode, decode_hex},
-    ipsw::{Behavior, Ipsw},
+    ipsw::{Behavior, FirmwareInfo, Ipsw},
     net, wire,
 };
 use anyhow::{Context, Result, ensure};
 use plist::Value;
 use std::{
     collections::BTreeMap,
+    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -106,8 +107,11 @@ fn resolve_product(catalog: &Value, product_type: &str) -> Result<Release> {
 }
 
 pub fn latest(device: &DeviceInfo) -> Result<Release> {
+    // Both catalogs use the same host. Reuse its TLS connection when possible.
+    let agent = net::agent();
     latest_with(device, |url| {
-        let mut response = net::get(url).context("downloading Apple IPSW catalog")?;
+        let mut response =
+            net::get_with_agent(url, &agent).context("downloading Apple IPSW catalog")?;
         let bytes = crate::storage::read_limited(
             response.body_mut().as_reader(),
             MAX_CATALOG,
@@ -163,6 +167,11 @@ pub fn obtain(
     behavior: Behavior,
     release: Option<&Release>,
 ) -> Result<Ipsw> {
+    let release = selected_release(device, release)?;
+    ensure_cached(&release, device, directory, identity, behavior)
+}
+
+fn selected_release(device: &DeviceInfo, release: Option<&Release>) -> Result<Release> {
     crate::log!(
         Info,
         "firmware",
@@ -179,7 +188,18 @@ pub fn obtain(
         release.version,
         release.build
     );
-    ensure_cached(&release, device, directory, identity, behavior)
+    Ok(release)
+}
+
+/// A separate download must provide the archive named by the catalog, even
+/// when an earlier download has already created a file with the right name.
+pub fn fetch(device: &DeviceInfo, directory: &Path, release: Option<&Release>) -> Result<PathBuf> {
+    let release = selected_release(device, release)?;
+    let (path, file) = open_release(&release, directory, true)?;
+    let (firmware, ids) = Ipsw::inspect_file(&path, file)?;
+    check_release(&release, &firmware)?;
+    Ipsw::behavior_index(ids.into_iter().map(Ok), device, None, Behavior::Erase)?;
+    Ok(path)
 }
 
 pub fn ensure_cached(
@@ -189,6 +209,20 @@ pub fn ensure_cached(
     identity: Option<usize>,
     behavior: Behavior,
 ) -> Result<Ipsw> {
+    // Restore verifies the components it consumes. Keep this path free of
+    // an extra multi-gigabyte scan when reusing an existing archive.
+    let (path, file) = open_release(release, directory, false)?;
+    let ipsw = Ipsw::from_file(&path, file)?;
+    check_release(release, &ipsw.firmware_info()?)?;
+    Ipsw::behavior_index(ipsw.identity_summaries(), device, identity, behavior)?;
+    Ok(ipsw)
+}
+
+fn open_release(
+    release: &Release,
+    directory: &Path,
+    verify_cached: bool,
+) -> Result<(PathBuf, File)> {
     net::validate_apple_url(&release.url)?;
     ensure!(valid_build_identifier(&release.build), "invalid firmware build identifier");
     std::fs::create_dir_all(directory).context("creating firmware cache")?;
@@ -199,30 +233,32 @@ pub fn ensure_cached(
         release.build,
         base16ct::lower::encode_string(&release.sha1)
     ));
-    if path.exists() {
-        // Restore verifies the components it uses; do not reread the entire
-        // cached archive just to check its catalog checksum again.
+    let file = if path.try_exists()? {
         crate::log!(Info, "firmware", "Using cached firmware: {}", path.display());
+        if verify_cached {
+            net::verified_file(&path, &release.sha1)
+                .context("checking cached IPSW against the Apple catalog")?
+        } else {
+            File::open(&path).context("opening cached IPSW")?
+        }
     } else {
         crate::log!(Info, "firmware", "Downloading firmware: {}", path.display());
-        net::download_verified(&release.url, &path, &release.sha1)?;
-    }
-    let ipsw = Ipsw::open(&path)?;
-    ipsw.select_behavior(device, identity, behavior)?;
+        net::downloaded_file(&release.url, &path, &release.sha1)?
+    };
+    Ok((path, file))
+}
+
+fn check_release(release: &Release, firmware: &FirmwareInfo) -> Result<()> {
     ensure!(
-        wire::get(&ipsw.manifest, &["SupportedProductTypes"])?
-            .as_array()
-            .is_some_and(|types| types
-                .iter()
-                .any(|value| value.as_string() == Some(release.product_type.as_str()))),
+        firmware.products.contains(&release.product_type),
         "downloaded IPSW does not support the catalog's selected model"
     );
     ensure!(
-        wire::string(&ipsw.manifest, &["ProductVersion"])? == release.version
-            && wire::string(&ipsw.manifest, &["ProductBuildVersion"])? == release.build,
+        firmware.version.as_ref() == Some(&release.version)
+            && firmware.build.as_ref() == Some(&release.build),
         "downloaded IPSW version/build differs from Apple's catalog"
     );
-    Ok(ipsw)
+    Ok(())
 }
 
 #[cfg(test)]

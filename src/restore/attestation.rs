@@ -33,7 +33,7 @@ pub(super) struct Attestation {
 }
 
 impl Attestation {
-    pub(super) fn new(id: &Identity, device: &DeviceInfo, ticket: &Value) -> Result<Self> {
+    pub(super) fn level(id: &Identity) -> Result<u64> {
         let info = wire::get(&id.value, &["Info"])?;
         let mode = wire::number_or(info, &["RestoreAttestationMode"], 0)?;
         ensure!(mode <= 8, "unsupported RestoreAttestationMode {mode}");
@@ -41,15 +41,18 @@ impl Attestation {
         // Apple's legacy levels 1..4 correspond to levels 5..8 during
         // authentication. Levels 6+ also require an ibss measurement tag;
         // level 8 requires the LocalBoot bit to be both measured and clear.
-        let level = if !enabled {
+        Ok(if !enabled {
             0
         } else if mode < 5 {
             mode + 4
         } else {
             mode
-        };
+        })
+    }
+
+    pub(super) fn new(id: &Identity, device: &DeviceInfo, ticket: &Value) -> Result<Self> {
         Ok(Self {
-            level,
+            level: Self::level(id)?,
             phase: Phase::Waiting,
             device: device.clone(),
             ticket_digest: Sha384::digest(tss::ticket(ticket)?).to_vec(),

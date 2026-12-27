@@ -3,7 +3,7 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[path = "fdr_lab.rs"]
@@ -12,7 +12,13 @@ mod fdr_lab;
 fn pac_server(script: &str) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}/proxy.pac", listener.local_addr().unwrap());
+    // WinHTTP can reuse a previous test's PAC if Windows reassigns its port.
+    // Keep the URL stable within this test only, including the cached lookup.
+    let id = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let url = format!("http://{}/proxy-{id}.pac", listener.local_addr().unwrap());
     let script = script.to_owned();
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);

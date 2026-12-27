@@ -5,6 +5,7 @@ pub(crate) mod tls;
 pub use assets::AssetClient;
 pub(crate) use assets::wrapped_key_request;
 pub use download::{download, download_verified, verify_file};
+pub(crate) use download::{downloaded_file, verified_file};
 
 use anyhow::{Context, Result, ensure};
 use std::{sync::Arc, time::Duration};
@@ -194,7 +195,11 @@ pub(crate) fn validate_apple_uri(uri: &Uri) -> Result<()> {
 }
 
 pub fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
-    let response = fetch(Request::get(url).body(Vec::new())?, &agent())?;
+    get_with_agent(url, &agent())
+}
+
+pub(crate) fn get_with_agent(url: &str, agent: &ureq::Agent) -> Result<Response<ureq::Body>> {
+    let response = fetch(Request::get(url).body(Vec::new())?, agent)?;
     ensure!(response.status().is_success(), "Apple HTTPS request returned {}", response.status());
     Ok(response)
 }
@@ -226,6 +231,11 @@ pub(crate) fn send_http(
     })
 }
 
+// Signed asset URLs can contain access tokens in their query string.
+fn log_target(uri: &Uri) -> String {
+    format!("{}{}", uri.host().unwrap_or_default(), uri.path())
+}
+
 pub(crate) fn send_http_via(
     agent: &ureq::Agent,
     request: &Request<Vec<u8>>,
@@ -236,7 +246,7 @@ pub(crate) fn send_http_via(
         "http",
         "{} {}; body={} B",
         request.method(),
-        request.uri(),
+        log_target(request.uri()),
         request.body().len()
     );
     // A redirect or a failed connection may need the request again. Borrow the
@@ -293,7 +303,13 @@ fn redirect_request(
     location: &str,
 ) -> Result<()> {
     let next = redirect_url(&request.uri().to_string(), location)?;
-    crate::log!(Trace, "http", "Redirect {status}: {} -> {next}", request.uri());
+    crate::log!(
+        Trace,
+        "http",
+        "Redirect {status}: {} -> {}",
+        log_target(request.uri()),
+        log_target(&next)
+    );
     // redirect_url has already validated both origins as HTTPS on port 443.
     let same_origin = next
         .host()
